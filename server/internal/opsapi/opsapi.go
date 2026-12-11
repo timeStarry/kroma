@@ -35,7 +35,7 @@ func Handler(st *store.Store, eng engine.Engine, reg *metrics.Registry) http.Han
 			status = http.StatusServiceUnavailable
 		} else if err := st.Ping(ctx); err != nil {
 			resp["ok"] = false
-			resp["db"] = err.Error()
+			resp["db"] = "db_unavailable"
 			status = http.StatusServiceUnavailable
 		}
 
@@ -45,7 +45,7 @@ func Handler(st *store.Store, eng engine.Engine, reg *metrics.Registry) http.Han
 			status = http.StatusServiceUnavailable
 		} else if err := eng.HealthCheck(ctx); err != nil {
 			resp["ok"] = false
-			resp["engine"] = err.Error()
+			resp["engine"] = "engine_unavailable"
 			status = http.StatusServiceUnavailable
 		}
 

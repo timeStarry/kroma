@@ -100,24 +100,24 @@ var (
 		cnName string
 		absDef bool
 	}{
-		{regexp.MustCompile(`(?i)^(?:曝光|exposure)\s*(?:(加|增加|提|提高|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)\s*(?:ev)?$`), "tone.exposure", "曝光", false},
-		{regexp.MustCompile(`(?i)^(?:色温|temp|temperature)\s*(?:(加|增加|提高|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)\s*k?$`), "wb.temp", "色温", true},
-		{regexp.MustCompile(`(?i)^(?:色调|tint)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "wb.tint", "色调", false},
-		{regexp.MustCompile(`(?i)^(?:对比度|contrast)\s*(?:(加|增加|提高|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.contrast", "对比度", false},
-		{regexp.MustCompile(`(?i)^(?:高光|highlights)\s*(?:(加|增加|提高|减|降低|压|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.highlights", "高光", false},
-		{regexp.MustCompile(`(?i)^(?:阴影|shadows)\s*(?:(加|增加|提高|提|减|降低|压|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.shadows", "阴影", false},
-		{regexp.MustCompile(`(?i)^(?:白色|whites)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.whites", "白色", false},
-		{regexp.MustCompile(`(?i)^(?:黑色|blacks)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.blacks", "黑色", false},
-		{regexp.MustCompile(`(?i)^(?:去雾|dehaze)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "presence.dehaze", "去雾", false},
-		{regexp.MustCompile(`(?i)^(?:清晰度|clarity)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "presence.clarity", "清晰度", false},
-		{regexp.MustCompile(`(?i)^(?:自然饱和度?|vibrance)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "color.vibrance", "自然饱和度", false},
-		{regexp.MustCompile(`(?i)^(?:饱和度|saturation)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "color.saturation", "饱和度", false},
-		{regexp.MustCompile(`(?i)^(?:锐化|sharpness)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "detail.sharpness", "锐化", true},
-		{regexp.MustCompile(`(?i)^(?:颗粒|grain)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "grain.amount", "颗粒", true},
-		{regexp.MustCompile(`(?i)^(?:风格强度|滤镜强度|lut\s*强度|look\s*strength)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)\s*%?$`), "look.strength", "风格强度", true},
+		{regexp.MustCompile(`(?i)^(?:曝光|exposure)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)\s*(?:ev)?$`), "tone.exposure", "曝光", false},
+		{regexp.MustCompile(`(?i)^(?:色温|temp|temperature)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)\s*k?$`), "wb.temp", "色温", true},
+		{regexp.MustCompile(`(?i)^(?:色调|tint)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "wb.tint", "色调", false},
+		{regexp.MustCompile(`(?i)^(?:对比度|contrast)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.contrast", "对比度", false},
+		{regexp.MustCompile(`(?i)^(?:高光|highlights)\s*(?:(加|增加|提|提高|减|减少|降低|压|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.highlights", "高光", false},
+		{regexp.MustCompile(`(?i)^(?:阴影|shadows)\s*(?:(加|增加|提高|提|减|减少|降低|压|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.shadows", "阴影", false},
+		{regexp.MustCompile(`(?i)^(?:白色|whites)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.whites", "白色", false},
+		{regexp.MustCompile(`(?i)^(?:黑色|blacks)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.blacks", "黑色", false},
+		{regexp.MustCompile(`(?i)^(?:去雾|dehaze)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "presence.dehaze", "去雾", false},
+		{regexp.MustCompile(`(?i)^(?:清晰度|clarity)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "presence.clarity", "清晰度", false},
+		{regexp.MustCompile(`(?i)^(?:自然饱和度?|vibrance)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "color.vibrance", "自然饱和度", false},
+		{regexp.MustCompile(`(?i)^(?:饱和度|saturation)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "color.saturation", "饱和度", false},
+		{regexp.MustCompile(`(?i)^(?:锐化|sharpness)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "detail.sharpness", "锐化", true},
+		{regexp.MustCompile(`(?i)^(?:颗粒|grain)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "grain.amount", "颗粒", true},
+		{regexp.MustCompile(`(?i)^(?:风格强度|滤镜强度|lut\s*强度|look\s*strength)\s*(?:(加|增加|提|提高|减|减少|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)\s*%?$`), "look.strength", "风格强度", true},
 	}
 
-	rotateRe = regexp.MustCompile(`(?i)^(?:(顺时针|右转|向右|逆时针|左转|向左)?\s*(?:旋转|转)\s*(90|180|270)\s*度?|(右转|左转)\s*90\s*度?)$`)
+	rotateRe = regexp.MustCompile(`(?i)^(?:(顺时针|右转|向右|逆时针|左转|向左)?\s*(?:旋转|转)\s*(90|180|270)\s*度?|(右转|左转)\s*(90|180|270)\s*度?)$`)
 	cropRe   = regexp.MustCompile(`(?i)^(?:裁成|裁剪成|裁剪为|裁剪|crop(?:\s+to)?)\s*(1:1|4:5|3:2|4:3|16:9|9:16|原比例|original)$`)
 	uncropRe = regexp.MustCompile(`(?i)^(?:取消裁剪|恢复裁剪|重置裁剪|uncrop|reset\s+crop)$`)
 
@@ -167,13 +167,13 @@ func ClassifyIntent(prompt, mode, refAssetID string, looks []engine.LookInfo) Ro
 		}
 	}
 
-	// Tier 0a PURE history rollback ("回到第一版" / "切回v1" / "恢复原版" WITHOUT compound retention clauses)
-	// checked BEFORE cross-version escalation guard so simple rollbacks take <50ms & 0 LLM tokens!
+	// Tier 0a PURE undo / history rollback ("撤销" / "回到上一版" / "回到第一版" / "切回v1" / "恢复原版"
+	// WITHOUT compound retention clauses) checked BEFORE cross-version escalation guard so simple rollbacks take <50ms & 0 LLM tokens!
 	if rb := matchPureRollbackRule(cleanPrompt); rb != nil {
 		return RouteDecision{
 			Route:      RouteRuleFast,
 			Tier:       "tier_0a",
-			Reason:     "deterministic local rule matched (rollback_version)",
+			Reason:     "deterministic local rule matched (" + rb.Kind + ")",
 			RuleAction: rb,
 			Budget:     BudgetForRoute(RouteRuleFast),
 		}
@@ -251,12 +251,17 @@ func hasCrossVersionReference(prompt string) bool {
 func matchPureRollbackRule(prompt string) *RuleAction {
 	trimmed := strings.Trim(strings.TrimSpace(prompt), " 。.!！?？,，")
 	lower := strings.ToLower(trimmed)
-	// Any compound clause MUST escalate to Tier 1 VLM (not pure rollback)
+	// Any compound clause MUST escalate to Tier 1 VLM (not pure rollback/undo)
 	compoundTokens := []string{"但", "保留", "同时", "并且", "结合", "加上", "减去", "压", "提", "keep", "while", "but", "and", "，", ","}
 	for _, tok := range compoundTokens {
 		if strings.Contains(lower, tok) {
 			return nil
 		}
+	}
+	// Pure undo / step-back to previous version
+	switch lower {
+	case "撤销", "撤回", "undo", "回到上一版", "切回上一版", "返回上一版", "退回上一步", "退回上一版", "上一步":
+		return &RuleAction{Kind: "undo", Summary: "撤销至上一版本"}
 	}
 	m := pureRollbackRe.FindStringSubmatch(trimmed)
 	if m == nil {
@@ -319,9 +324,9 @@ func matchTier0aRule(prompt, lower string, looks []engine.LookInfo) *RuleAction 
 	if m := rotateRe.FindStringSubmatch(trimmedOrig); m != nil {
 		dir := m[1]
 		degStr := m[2]
-		if dir == "" {
+		if degStr == "" {
 			dir = m[3]
-			degStr = "90"
+			degStr = m[4]
 		}
 		deg, _ := strconv.Atoi(degStr)
 		if deg == 0 {
@@ -363,25 +368,30 @@ func matchTier0aRule(prompt, lower string, looks []engine.LookInfo) *RuleAction 
 				continue
 			}
 			opMode := "delta"
+			isExplicitRelative := false
 			switch verb {
 			case "调到", "设为", "调为", "调至", "设置为":
 				opMode = "patch"
-			case "减", "降低", "压":
+			case "减", "减少", "降低", "压":
 				opMode = "delta"
 				val = -val
+				isExplicitRelative = true
 			case "加", "增加", "提", "提高":
 				opMode = "delta"
+				isExplicitRelative = true
 			default:
 				if sign == "-" {
 					opMode = "delta"
 					val = -val
+					isExplicitRelative = true
 				} else if sign == "+" {
 					opMode = "delta"
+					isExplicitRelative = true
 				} else if pat.absDef {
 					opMode = "patch"
 				}
 			}
-			if pat.field == "wb.temp" && val >= 2000 && sign == "" && verb != "加" && verb != "增加" && verb != "减" && verb != "降低" {
+			if pat.field == "wb.temp" && val >= 2000 && !isExplicitRelative {
 				opMode = "patch"
 			}
 			return &RuleAction{
@@ -456,13 +466,14 @@ func isEligibleFastDelta(prompt, lower string) bool {
 
 // ComputeExemptions determines Critic v2 exemptions STRICTLY on the Go server from
 // explicit user intent and target Look monochrome metadata — NEVER from LLM arguments.
+// Negated phrases ("不要黑白", "别用高调", "黑白场不要动", "not monochrome") never trigger exemptions.
 func ComputeExemptions(prompt string, lookID *string, isLookMono bool) engine.CriticExemptions {
 	lower := strings.ToLower(prompt)
 	var ex engine.CriticExemptions
 
 	highKeyKWs := []string{"高调", "日系过曝", "过曝感", "日系空气", "high key", "high-key", "overexposed airy"}
 	for _, kw := range highKeyKWs {
-		if strings.Contains(lower, kw) {
+		if hasPositiveExemptionKeyword(lower, kw) {
 			ex.HighKey = true
 			break
 		}
@@ -470,7 +481,7 @@ func ComputeExemptions(prompt string, lookID *string, isLookMono bool) engine.Cr
 
 	lowKeyKWs := []string{"暗调", "黑金", "低调", "深邃暗部", "暗黑情绪", "low key", "low-key", "moody dark"}
 	for _, kw := range lowKeyKWs {
-		if strings.Contains(lower, kw) {
+		if hasPositiveExemptionKeyword(lower, kw) {
 			ex.LowKey = true
 			break
 		}
@@ -480,8 +491,11 @@ func ComputeExemptions(prompt string, lookID *string, isLookMono bool) engine.Cr
 	if isLookMono || (lookID != nil && *lookID == "leica_monochrome") {
 		ex.Monochrome = true
 	} else {
+		// Exclude tone-level terms ("黑白场", "黑白点") from monochrome intent matching.
+		monoText := strings.ReplaceAll(lower, "黑白场", "   ")
+		monoText = strings.ReplaceAll(monoText, "黑白点", "   ")
 		for _, kw := range monoKWs {
-			if strings.Contains(lower, kw) {
+			if hasPositiveExemptionKeyword(monoText, kw) {
 				ex.Monochrome = true
 				break
 			}
@@ -490,10 +504,66 @@ func ComputeExemptions(prompt string, lookID *string, isLookMono bool) engine.Cr
 
 	neonKWs := []string{"赛博", "霓虹", "cyberpunk", "neon"}
 	for _, kw := range neonKWs {
-		if strings.Contains(lower, kw) {
+		if hasPositiveExemptionKeyword(lower, kw) {
 			ex.NeonCyber = true
 			break
 		}
 	}
 	return ex
+}
+
+// hasPositiveExemptionKeyword checks whether kw appears in lower without an immediate
+// negation prefix (e.g., 不要/别/勿/非/避免/不用/no /not ) or suffix (e.g., 不要动/别动).
+func hasPositiveExemptionKeyword(lower, kw string) bool {
+	negTokens := []string{
+		"不要", "别", "勿", "非", "不是", "不用", "避免", "禁止", "取消", "去掉", "不想要", "不想",
+		"not ", "no ", "avoid ", "without ", "never ", "don't ", "dont ",
+	}
+	transitionTokens := []string{"而是", "改为", "改成", "换成", "转为", "变成", "instead ", "but "}
+	negSuffixes := []string{"不要动", "别动", "不动", "不要变", "别变", "锁定"}
+
+	offset := 0
+	for {
+		idx := strings.Index(lower[offset:], kw)
+		if idx < 0 {
+			return false
+		}
+		absIdx := offset + idx
+		// Isolate clause before keyword (up to nearest clause separator or positive transition)
+		before := lower[:absIdx]
+		if sep := strings.LastIndexAny(before, "，,。.;；!！?？\n"); sep >= 0 {
+			before = before[sep+1:]
+		}
+		for _, tr := range transitionTokens {
+			if ti := strings.LastIndex(before, tr); ti >= 0 {
+				before = before[ti+len(tr):]
+			}
+		}
+		// Inspect immediate window preceding the keyword (last ~8 runes)
+		beforeRunes := []rune(before)
+		window := before
+		if len(beforeRunes) > 8 {
+			window = string(beforeRunes[len(beforeRunes)-8:])
+		}
+		negated := false
+		for _, neg := range negTokens {
+			if strings.Contains(window, neg) {
+				negated = true
+				break
+			}
+		}
+		if !negated {
+			after := strings.TrimSpace(lower[absIdx+len(kw):])
+			for _, ns := range negSuffixes {
+				if strings.HasPrefix(after, ns) {
+					negated = true
+					break
+				}
+			}
+		}
+		if !negated {
+			return true
+		}
+		offset = absIdx + len(kw)
+	}
 }

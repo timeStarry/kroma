@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -52,10 +53,36 @@ func main() {
 		logger.Error("failed to open sqlite dual-pool", "err", err)
 		os.Exit(1)
 	}
-	defer st.Close()
+
+	initCtx, initCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if staleRuns, staleExports, rerr := st.MarkInterruptedJobsFailed(initCtx); rerr != nil {
+		logger.Warn("failed to recover interrupted jobs on startup", "err", rerr)
+	} else if staleRuns > 0 || staleExports > 0 {
+		logger.Info("recovered interrupted jobs from prior crash", "runs", staleRuns, "exports", staleExports)
+	}
+
+	if cfg.AdminEmail != "" && cfg.AdminPassword != "" {
+		pwHash, herr := security.HashPassword(cfg.AdminPassword)
+		if herr != nil {
+			initCancel()
+			_ = st.Close()
+			logger.Error("failed to hash bootstrap admin password", "err", herr)
+			os.Exit(1)
+		}
+		ten, usr, berr := st.EnsureBootstrapAdmin(initCtx, cfg.AdminTenantID, cfg.AdminEmail, "Kroma Admin", pwHash, cfg.DefaultMonthlyQuotaUnits)
+		if berr != nil {
+			initCancel()
+			_ = st.Close()
+			logger.Error("failed to bootstrap admin account", "err", berr)
+			os.Exit(1)
+		}
+		logger.Info("bootstrap admin account ready", "tenant_id", ten.ID, "user_id", usr.ID, "email", usr.Email)
+	}
+	initCancel()
 
 	objStore, err := storage.NewLocalFS(filepath.Join(cfg.DataDir, "objects"))
 	if err != nil {
+		_ = st.Close()
 		logger.Error("failed to open object store", "err", err)
 		os.Exit(1)
 	}
@@ -70,6 +97,7 @@ func main() {
 	} else {
 		if _, statErr := os.Stat(cfg.EngineBin); statErr != nil {
 			if _, lookErr := exec.LookPath(cfg.EngineBin); lookErr != nil {
+				_ = st.Close()
 				absBin, _ := filepath.Abs(cfg.EngineBin)
 				logger.Error("ENGINE_BIN not found; build engine (`cargo build --release --manifest-path engine/Cargo.toml`) or set ENGINE_BIN",
 					"engine_bin", cfg.EngineBin, "abs_path", absBin)
@@ -85,12 +113,12 @@ func main() {
 			Logger:             logger,
 		})
 		if perr != nil {
+			_ = st.Close()
 			logger.Error("failed to initialize engine worker pool", "err", perr)
 			os.Exit(1)
 		}
 		eng = pool
 	}
-	defer eng.Close()
 
 	var llmClient llm.Client
 	if cfg.OpenAIAPIKey != "" {
@@ -99,7 +127,11 @@ func main() {
 		logger.Warn("OPENAI_API_KEY not set; Tier 0b/1 LLM routes will fail until configured")
 	}
 
+	// Root service context wired into orchestrator, async exports, and sandbox GC for clean shutdown.
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+
 	orch := harness.NewOrchestrator(harness.Config{
+		BaseCtx:     srvCtx,
 		Store:       st,
 		Storage:     objStore,
 		Engine:      eng,
@@ -114,6 +146,7 @@ func main() {
 
 	signer := security.NewMediaSigner(cfg.HMACKeyID, cfg.HMACSecret)
 	apiServer := httpapi.NewServer(cfg, st, objStore, eng, orch, signer, reg, logger)
+	apiServer.SetBaseContext(srvCtx)
 
 	pubHTTP := &http.Server{
 		Addr:              cfg.PublicListenAddr,
@@ -128,10 +161,13 @@ func main() {
 		IdleTimeout:       30 * time.Second,
 	}
 
-	// Background expired sandbox candidate GC
-	gcCtx, gcCancel := context.WithCancel(context.Background())
-	defer gcCancel()
-	go runSandboxGC(gcCtx, st, objStore, logger)
+	// Background expired sandbox candidate GC tracked via WaitGroup
+	var gcWG sync.WaitGroup
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		runSandboxGC(srvCtx, st, objStore, logger)
+	}()
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -150,19 +186,31 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
+	fatalExit := false
 	select {
 	case sig := <-sigCh:
 		logger.Info("shutdown signal received", "signal", sig.String())
 	case srvErr := <-errCh:
 		logger.Error("http server fatal error", "err", srvErr)
+		fatalExit = true
 	}
 
-	gcCancel()
+	// Ordered graceful shutdown: cancel root ctx -> stop HTTP listeners -> drain runs, exports & GC -> close engine & DB!
+	srvCancel()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutCancel()
 	_ = pubHTTP.Shutdown(shutCtx)
 	_ = opsHTTP.Shutdown(shutCtx)
+	orch.WaitRuns(shutCtx)
 	apiServer.WaitExports(shutCtx)
+	gcWG.Wait()
+	_ = eng.Close()
+	_ = st.Close()
+
+	if fatalExit {
+		logger.Error("kromad exited due to fatal listener error")
+		os.Exit(1)
+	}
 	logger.Info("kromad stopped cleanly")
 }
 

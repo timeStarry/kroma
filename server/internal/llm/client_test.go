@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -168,5 +169,45 @@ func TestCodexToolProtocolParsing(t *testing.T) {
 	}
 	if !strings.Contains(calls[0].Function.Arguments, `"exposure":0.25`) {
 		t.Fatalf("unexpected tool arguments: %s", calls[0].Function.Arguments)
+	}
+}
+
+func TestOpenAIClientContextCanceledAndTruncationLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["model"] == "oversize" {
+			w.Header().Set("Content-Type", "application/json")
+			// Write > 4 MiB body to trigger truncation guard
+			chunk := strings.Repeat("x", 1024*1024)
+			for i := 0; i < 5; i++ {
+				_, _ = w.Write([]byte(chunk))
+			}
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(srv.URL, "sk-test-key", nil)
+
+	// 1. Pre-cancelled context MUST preserve errors.Is(err, context.Canceled)
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := client.Chat(cctx, ChatRequest{
+		Model:    "gpt-5.4",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected wrapped context.Canceled, got %v", err)
+	}
+
+	// 2. Oversized > 4 MiB response returns explicit truncation error
+	_, err = client.Chat(context.Background(), ChatRequest{
+		Model:    "oversize",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("expected truncation error for >4MiB response, got %v", err)
 	}
 }

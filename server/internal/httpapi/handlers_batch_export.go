@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,11 +78,20 @@ func (s *Server) handleExportAsset(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rec recipe.EditRecipe
-	if len(strings.TrimSpace(string(req.Recipe))) > 2 {
-		rec, err = recipe.Parse(req.Recipe)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid recipe payload: "+err.Error())
-			return
+	if req.Recipe != nil {
+		trimmed := bytes.TrimSpace(req.Recipe)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			rec, err = recipe.Parse(trimmed)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid recipe payload: "+err.Error())
+				return
+			}
+		} else {
+			rec, err = recipe.Parse([]byte(rev.RecipeJSON))
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "corrupt recipe json")
+				return
+			}
 		}
 	} else {
 		rec, err = recipe.Parse([]byte(rev.RecipeJSON))
@@ -105,8 +115,15 @@ func (s *Server) handleExportAsset(w http.ResponseWriter, r *http.Request) {
 
 	scratchRoot := filepath.Join(s.cfg.DataDir, "scratch")
 	err = engine.WithScratchDir(scratchRoot, func(dir string) error {
+		var customLUTPath string
+		if format == "jpeg" || format == "png" || format == "cube" {
+			var lerr error
+			customLUTPath, lerr = s.stageCustomLUTForRecipeChecked(r.Context(), p.TenantID, rec, dir)
+			if lerr != nil {
+				return lerr
+			}
+		}
 		outPath := filepath.Join(dir, outFilename)
-		customLUTPath := s.stageCustomLUTForRecipe(r.Context(), p.TenantID, rec, dir)
 
 		switch format {
 		case "json":
@@ -152,7 +169,10 @@ func (s *Server) handleExportAsset(w http.ResponseWriter, r *http.Request) {
 			if err := s.storage.CopyToPath(r.Context(), p.TenantID, srcKey, srcLocal); err != nil {
 				return err
 			}
-			masksDir := s.stageMasksForAsset(r.Context(), p.TenantID, asset, dir)
+			masksDir, merr := s.stageMasksForAssetChecked(r.Context(), p.TenantID, asset, rec, filepath.Join(dir, "masks"))
+			if merr != nil {
+				return merr
+			}
 			res, err := s.engine.RenderExport(r.Context(), engine.RenderExportParams{
 				SrcPath:       srcLocal,
 				MasksDir:      masksDir,
@@ -176,7 +196,17 @@ func (s *Server) handleExportAsset(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, errMissingExportDependency) {
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	downloadURL, serr := s.signMediaURLChecked(p.TenantID, outKey, "export")
+	if serr != nil {
+		writeError(w, http.StatusInternalServerError, "failed to sign export download url: "+serr.Error())
 		return
 	}
 
@@ -203,7 +233,7 @@ func (s *Server) handleExportAsset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"export":       job,
 		"meta":         meta,
-		"download_url": s.signMediaURL(p.TenantID, outKey, "export"),
+		"download_url": downloadURL,
 	})
 }
 
@@ -221,7 +251,10 @@ func (s *Server) handleClusterBatch(w http.ResponseWriter, r *http.Request) {
 		AssetIDs    []string `json:"asset_ids"`
 		MaxClusters int      `json:"max_clusters"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
 
 	// ListAssetsByProject already excludes asset_role='reference'
 	assets, err := s.store.ListAssetsByProject(r.Context(), p.TenantID, projectID)
@@ -394,6 +427,14 @@ func (s *Server) handlePatchBatchClusters(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if err := s.store.UpdateBatchClusters(r.Context(), p.TenantID, batchID, string(clustersJSON), updates); err != nil {
+		if errors.Is(err, store.ErrInvalidBatchClusters) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "batch not found")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -420,24 +461,33 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 		RebindRegions    *bool  `json:"rebind_regions"`
 		RunAudit         bool   `json:"run_audit"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
 	adaptEV := req.AdaptExposure == nil || *req.AdaptExposure
 	adaptWB := req.AdaptWB == nil || *req.AdaptWB
 	rebindRegions := req.RebindRegions == nil || *req.RebindRegions
 
 	_, items, err := s.store.GetBatch(r.Context(), p.TenantID, batchID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "batch not found")
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "batch not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	var clusterItems []store.BatchItem
-	anchorAssetID := req.AnchorAssetID
+	clusterAssetSet := make(map[string]store.BatchItem)
+	anchorAssetID := strings.TrimSpace(req.AnchorAssetID)
 	for _, it := range items {
 		if req.ClusterID != "" && it.ClusterID != req.ClusterID {
 			continue
 		}
 		clusterItems = append(clusterItems, it)
+		clusterAssetSet[it.AssetID] = it
 		if anchorAssetID == "" && it.IsAnchor {
 			anchorAssetID = it.AssetID
 		}
@@ -449,40 +499,79 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 	if anchorAssetID == "" {
 		anchorAssetID = clusterItems[0].AssetID
 	}
+	// Verify anchor belongs to the target cluster!
+	anchorBatchItem, inCluster := clusterAssetSet[anchorAssetID]
+	if !inCluster {
+		writeError(w, http.StatusBadRequest, "anchor_asset_id does not belong to target cluster")
+		return
+	}
 
 	anchorAsset, err := s.store.GetAsset(r.Context(), p.TenantID, anchorAssetID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "anchor asset not found")
 		return
 	}
-	anchorRevID := req.AnchorRevisionID
+	anchorRevID := strings.TrimSpace(req.AnchorRevisionID)
 	if anchorRevID == "" {
 		anchorRevID = anchorAsset.HeadRevisionID
 	}
 	anchorRev, err := s.store.GetRevision(r.Context(), p.TenantID, anchorRevID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "anchor revision not found")
+	if err != nil || anchorRev.AssetID != anchorAsset.ID {
+		writeError(w, http.StatusNotFound, "anchor revision not found for anchor asset")
 		return
 	}
-	anchorRecipe, _ := recipe.Parse([]byte(anchorRev.RecipeJSON))
+	anchorRecipe, perr := recipe.Parse([]byte(anchorRev.RecipeJSON))
+	if perr != nil {
+		writeError(w, http.StatusInternalServerError, "corrupt anchor recipe json: "+perr.Error())
+		return
+	}
 
 	scratchRoot := filepath.Join(s.cfg.DataDir, "scratch")
-	var propRes *engine.PropagateAnchorResult
+	propRes := &engine.PropagateAnchorResult{Results: []engine.PropagateItemResult{}}
 	var outliers []store.BatchItem
+
+	type targetMeta struct {
+		asset        store.Asset
+		expectedHead string
+		baseRecipe   recipe.EditRecipe
+		locks        []string
+		workLocal    string
+		masksDir     string
+		previewLocal string
+	}
 
 	err = engine.WithScratchDir(scratchRoot, func(dir string) error {
 		anchorWork := filepath.Join(dir, "anchor_work.jpg")
 		if err := s.storage.CopyToPath(r.Context(), p.TenantID, anchorAsset.WorkKey, anchorWork); err != nil {
 			return err
 		}
-		customLUTPath := s.stageCustomLUTForRecipe(r.Context(), p.TenantID, anchorRecipe, dir)
+		customLUTPath, lerr := s.stageCustomLUTForRecipeChecked(r.Context(), p.TenantID, anchorRecipe, dir)
+		if lerr != nil {
+			return lerr
+		}
 
 		targets := make([]engine.PropagateTarget, 0, len(clusterItems))
-		previewPaths := make(map[string]string)
+		metaByID := make(map[string]targetMeta, len(clusterItems))
 		for _, it := range clusterItems {
+			// CRITICAL: Exclude anchor asset from propagation targets to preserve anchor's geometric masks & revision!
+			if it.AssetID == anchorAssetID {
+				continue
+			}
 			a, err := s.store.GetAsset(r.Context(), p.TenantID, it.AssetID)
 			if err != nil {
 				continue
+			}
+			var locks []string
+			if strings.TrimSpace(a.LockedFieldsJSON) != "" {
+				if uerr := json.Unmarshal([]byte(a.LockedFieldsJSON), &locks); uerr != nil {
+					return fmt.Errorf("corrupt locked_fields_json on target %s: %w", a.ID, uerr)
+				}
+			}
+			baseRec := recipe.Default()
+			if headRev, herr := s.store.GetRevision(r.Context(), p.TenantID, a.HeadRevisionID); herr == nil {
+				if parsed, rerr := recipe.Parse([]byte(headRev.RecipeJSON)); rerr == nil {
+					baseRec = parsed
+				}
 			}
 			wPath := filepath.Join(dir, a.ID+"_work.jpg")
 			if err := s.storage.CopyToPath(r.Context(), p.TenantID, a.WorkKey, wPath); err != nil {
@@ -490,13 +579,31 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 			}
 			mDir := s.stageMasksForAsset(r.Context(), p.TenantID, a, filepath.Join(dir, a.ID+"_masks"))
 			pOut := filepath.Join(dir, a.ID+"_preview.jpg")
-			previewPaths[a.ID] = pOut
+			metaByID[a.ID] = targetMeta{
+				asset:        a,
+				expectedHead: a.HeadRevisionID,
+				baseRecipe:   baseRec,
+				locks:        locks,
+				workLocal:    wPath,
+				masksDir:     mDir,
+				previewLocal: pOut,
+			}
 			targets = append(targets, engine.PropagateTarget{
 				AssetID:        a.ID,
 				WorkPath:       wPath,
 				MasksDir:       mDir,
 				OutPreviewPath: pOut,
 			})
+		}
+
+		// Record anchor metadata without creating a redundant revision on the anchor asset.
+		anchorBatchItem.AnchorRevisionID = anchorRevID
+		anchorBatchItem.AppliedRevisionID = anchorRevID
+		anchorBatchItem.Status = "anchor"
+		_ = s.store.UpdateBatchItemPropagation(r.Context(), p.TenantID, batchID, anchorBatchItem)
+
+		if len(targets) == 0 {
+			return nil
 		}
 
 		var perr error
@@ -513,43 +620,115 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 			return perr
 		}
 
-		for _, res := range propRes.Results {
-			recJSON, _ := json.Marshal(res.Recipe)
-			critJSON, _ := json.Marshal(res.Critic)
-			committedRev, cerr := s.store.CommitRevision(r.Context(), store.Revision{
-				TenantID:   p.TenantID,
-				AssetID:    res.AssetID,
-				AuthorType: "auto",
-				RecipeJSON: string(recJSON),
-				CriticJSON: string(critJSON),
-				Summary:    fmt.Sprintf("批量锚点传播 (ΔEV %+.2f, ΔCCT %+.0fK)", res.DeltaEV, res.DeltaCCT),
-			}, "")
-			appliedRevID := ""
-			if cerr == nil {
-				appliedRevID = committedRev.ID
+		for i := range propRes.Results {
+			res := &propRes.Results[i]
+			if res.AssetID == anchorAssetID {
+				continue
 			}
-			previewKey := ""
-			if pPath, ok := previewPaths[res.AssetID]; ok {
-				if _, serr := os.Stat(pPath); serr == nil {
-					key := storage.TenantKey(p.TenantID, "batches", batchID, res.AssetID+"_preview.jpg")
-					if _, uerr := s.storage.PutFile(r.Context(), p.TenantID, key, pPath); uerr == nil {
-						previewKey = key
+			tm, hasMeta := metaByID[res.AssetID]
+			if !hasMeta {
+				continue
+			}
+
+			// Enforce target asset's field-level locks; re-render & re-verify Critic if locks modified the recipe.
+			finalRec := res.Recipe
+			finalCritic := res.Critic
+			if len(tm.locks) > 0 {
+				sanitized, blocked := recipe.EnforceLocks(tm.baseRecipe, res.Recipe, tm.locks)
+				if len(blocked) > 0 {
+					finalRec = sanitized
+					if sb, serr := s.engine.RenderSandbox(r.Context(), engine.RenderSandboxParams{
+						WorkPath:      tm.workLocal,
+						MasksDir:      tm.masksDir,
+						Recipe:        finalRec,
+						CustomLUTPath: customLUTPath,
+						OutPath:       tm.previewLocal,
+						CompareMode:   "none",
+						MaxEdge:       1024,
+					}); serr == nil {
+						finalCritic = sb.Critic
+					} else {
+						finalCritic = engine.CriticReport{Verdict: "FAIL"}
 					}
+					res.Recipe = finalRec
+					res.Critic = finalCritic
 				}
 			}
-			bi := store.BatchItem{
-				AssetID:           res.AssetID,
-				AnchorRevisionID:  anchorRevID,
-				AppliedRevisionID: appliedRevID,
-				DeltaEV:           res.DeltaEV,
-				DeltaCCT:          res.DeltaCCT,
-				DeviationScore:    res.DeviationScore,
-				IsOutlier:         res.IsOutlier,
-				PreviewKey:        previewKey,
-				CriticJSON:        string(critJSON),
-				Status:            "propagated",
+
+			critJSON, _ := json.Marshal(finalCritic)
+
+			// Skip FAIL / empty-verdict targets from Revision DAG commit!
+			if finalCritic.Verdict != "PASS" && finalCritic.Verdict != "WARN" {
+				failPreviewKey := ""
+				if _, serr := os.Stat(tm.previewLocal); serr == nil {
+					key := storage.TenantKey(p.TenantID, "batches", batchID, fmt.Sprintf("%s_fail_%s.jpg", res.AssetID, uuid.NewString()[:8]))
+					if _, uerr := s.storage.PutFile(r.Context(), p.TenantID, key, tm.previewLocal); uerr == nil {
+						failPreviewKey = key
+					}
+				}
+				bi := store.BatchItem{
+					AssetID:          res.AssetID,
+					AnchorRevisionID: anchorRevID,
+					DeltaEV:          res.DeltaEV,
+					DeltaCCT:         res.DeltaCCT,
+					DeviationScore:   res.DeviationScore,
+					IsOutlier:        true,
+					PreviewKey:       failPreviewKey,
+					CriticJSON:       string(critJSON),
+					Status:           "critic_failed",
+				}
+				_ = s.store.UpdateBatchItemPropagation(r.Context(), p.TenantID, batchID, bi)
+				outliers = append(outliers, bi)
+				continue
 			}
-			_ = s.store.UpdateBatchItemPropagation(r.Context(), p.TenantID, batchID, bi)
+
+			// Immutable preview key tied to the new revision ID so Cache-Control: immutable never serves stale images!
+			newRevID := "rev_" + uuid.NewString()[:12]
+			previewKey := ""
+			if _, serr := os.Stat(tm.previewLocal); serr == nil {
+				key := storage.TenantKey(p.TenantID, "batches", batchID, fmt.Sprintf("%s_preview_%s.jpg", res.AssetID, newRevID))
+				if _, uerr := s.storage.PutFile(r.Context(), p.TenantID, key, tm.previewLocal); uerr == nil {
+					previewKey = key
+				}
+			}
+
+			recJSON, _ := json.Marshal(finalRec)
+			chipsJSON, _ := json.Marshal(recipe.ComputeDiffChips(tm.baseRecipe, finalRec))
+			bi := store.BatchItem{
+				AssetID:          res.AssetID,
+				AnchorRevisionID: anchorRevID,
+				DeltaEV:          res.DeltaEV,
+				DeltaCCT:         res.DeltaCCT,
+				DeviationScore:   res.DeviationScore,
+				IsOutlier:        res.IsOutlier,
+				PreviewKey:       previewKey,
+				CriticJSON:       string(critJSON),
+				Status:           "propagated",
+			}
+
+			_, cerr := s.store.CommitBatchItemPropagation(r.Context(), p.TenantID, batchID, store.Revision{
+				ID:               newRevID,
+				TenantID:         p.TenantID,
+				AssetID:          res.AssetID,
+				ParentRevisionID: tm.expectedHead,
+				AuthorType:       "auto",
+				RecipeJSON:       string(recJSON),
+				LockedFieldsJSON: tm.asset.LockedFieldsJSON,
+				CriticJSON:       string(critJSON),
+				Summary:          fmt.Sprintf("批量锚点传播 (ΔEV %+.2f, ΔCCT %+.0fK)", res.DeltaEV, res.DeltaCCT),
+				DiffChipsJSON:    string(chipsJSON),
+			}, tm.expectedHead, bi)
+			if cerr != nil {
+				var headConf store.ErrHeadConflict
+				if errors.As(cerr, &headConf) {
+					bi.Status = "conflict"
+				} else {
+					bi.Status = "error"
+				}
+				_ = s.store.UpdateBatchItemPropagation(r.Context(), p.TenantID, batchID, bi)
+				continue
+			}
+			bi.AppliedRevisionID = newRevID
 			if res.IsOutlier {
 				outliers = append(outliers, bi)
 			}
@@ -557,6 +736,10 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, errMissingExportDependency) {
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -569,11 +752,13 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 	resp["outlier_count"] = len(outliers)
 
 	if req.RunAudit && len(outliers) > 0 {
-		auditRes, _ := s.orch.RunBatchAudit(r.Context(), p.TenantID, batchID, outliers)
-		if auditRes != nil {
+		if auditRes, aerr := s.orch.RunBatchAudit(r.Context(), p.TenantID, batchID, outliers); aerr == nil && auditRes != nil {
 			resp["contact_sheet_url"] = s.signMediaURL(p.TenantID, auditRes.ContactSheetKey, "contact_sheet")
 			resp["audit_summary"] = auditRes.Summary
 			resp["audit_repairs"] = auditRes.Repairs
+			resp["audit_repaired_count"] = auditRes.RepairedCount
+		} else if aerr != nil {
+			resp["audit_error"] = aerr.Error()
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -587,7 +772,10 @@ func (s *Server) handleAuditBatch(w http.ResponseWriter, r *http.Request) {
 		ClusterID string   `json:"cluster_id"`
 		AssetIDs  []string `json:"asset_ids"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
 
 	_, items, err := s.store.GetBatch(r.Context(), p.TenantID, batchID)
 	if err != nil {
@@ -603,25 +791,36 @@ func (s *Server) handleAuditBatch(w http.ResponseWriter, r *http.Request) {
 	for _, id := range req.AssetIDs {
 		allow[id] = true
 	}
-	var targets []store.BatchItem
+	var scopedItems []store.BatchItem
 	for _, it := range items {
 		if req.ClusterID != "" && it.ClusterID != req.ClusterID {
 			continue
 		}
-		if len(allow) > 0 {
-			if allow[it.AssetID] {
-				targets = append(targets, it)
-			}
+		if len(allow) > 0 && !allow[it.AssetID] {
 			continue
 		}
-		if it.IsOutlier {
-			targets = append(targets, it)
-		}
+		scopedItems = append(scopedItems, it)
 	}
-	// If no item was flagged as outlier yet, audit top items (up to 9) when explicitly requested
-	if len(targets) == 0 && len(items) > 0 && len(allow) == 0 {
-		limit := min(9, len(items))
-		targets = items[:limit]
+	if len(scopedItems) == 0 {
+		writeError(w, http.StatusBadRequest, "no batch items matched requested cluster/selection")
+		return
+	}
+
+	var targets []store.BatchItem
+	if len(allow) > 0 {
+		// Explicit asset_ids selection: audit strictly the matched selection (max 9)
+		targets = scopedItems
+	} else {
+		for _, it := range scopedItems {
+			if it.IsOutlier {
+				targets = append(targets, it)
+			}
+		}
+		// Fallback strictly WITHIN scopedItems (never leaking outside requested cluster_id!)
+		if len(targets) == 0 {
+			limit := min(9, len(scopedItems))
+			targets = scopedItems[:limit]
+		}
 	}
 
 	auditRes, err := s.orch.RunBatchAudit(r.Context(), p.TenantID, batchID, targets)
@@ -629,10 +828,16 @@ func (s *Server) handleAuditBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	contactURL, serr := s.signMediaURLChecked(p.TenantID, auditRes.ContactSheetKey, "contact_sheet")
+	if serr != nil {
+		writeError(w, http.StatusInternalServerError, "failed to sign contact sheet url: "+serr.Error())
+		return
+	}
 	updatedBatch, updatedItems, _ := s.store.GetBatch(r.Context(), p.TenantID, batchID)
 	resp := s.buildBatchResponse(r.Context(), p.TenantID, updatedBatch, updatedItems, false)
-	resp["contact_sheet_url"] = s.signMediaURL(p.TenantID, auditRes.ContactSheetKey, "contact_sheet")
+	resp["contact_sheet_url"] = contactURL
 	resp["summary"] = auditRes.Summary
+	resp["repaired_count"] = auditRes.RepairedCount
 	resp["repairs"] = auditRes.Repairs
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -683,6 +888,14 @@ func (s *Server) handleExportBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enforce bounded export queue (cap = 4 queued+running); reject 429 immediately if full!
+	select {
+	case s.exportQueue <- struct{}{}:
+	default:
+		writeError(w, http.StatusTooManyRequests, "batch export queue is full; please retry shortly")
+		return
+	}
+
 	job, err := s.store.CreateExportJob(r.Context(), store.ExportJob{
 		TenantID:       p.TenantID,
 		ProjectID:      batch.ProjectID,
@@ -694,6 +907,7 @@ func (s *Server) handleExportBatch(w http.ResponseWriter, r *http.Request) {
 		OutputFilename: fmt.Sprintf("kroma_batch_%s_%s.zip", sanitizeFilenameBase(batch.ID), format),
 	})
 	if err != nil {
+		<-s.exportQueue
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -702,8 +916,18 @@ func (s *Server) handleExportBatch(w http.ResponseWriter, r *http.Request) {
 	s.exportWG.Add(1)
 	go func() {
 		defer s.exportWG.Done()
-		s.exportSem <- struct{}{}
-		defer func() { <-s.exportSem }()
+		defer func() { <-s.exportQueue }()
+		select {
+		case s.exportSem <- struct{}{}:
+			defer func() { <-s.exportSem }()
+		case <-s.baseCtx.Done():
+			job.Status = "failed"
+			job.ErrorMsg = "cancelled during server shutdown"
+			termCtx, termCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer termCancel()
+			_ = s.store.UpdateExportJob(termCtx, job)
+			return
+		}
 		s.runBatchExportJob(p.TenantID, job, filtered, format, req.Quality, req.MaxEdge)
 	}()
 
@@ -715,7 +939,7 @@ func (s *Server) handleExportBatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runBatchExportJob(tenantID string, job store.ExportJob, items []store.BatchItem, format string, quality, maxEdge int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(s.baseCtx, 10*time.Minute)
 	defer cancel()
 
 	outKey := storage.TenantKey(tenantID, "exports", job.ID, job.OutputFilename)
@@ -844,7 +1068,11 @@ func (s *Server) runBatchExportJob(tenantID string, job store.ExportJob, items [
 	} else {
 		job.Status = "done"
 	}
-	_ = s.store.UpdateExportJob(ctx, job)
+	// Persist terminal status using an independent short-lived context so timeout/shutdown
+	// cancellation never leaves an export job stuck in "running" forever.
+	termCtx, termCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer termCancel()
+	_ = s.store.UpdateExportJob(termCtx, job)
 }
 
 func (s *Server) handleGetExportJob(w http.ResponseWriter, r *http.Request) {
@@ -989,20 +1217,73 @@ func sanitizeFilenameBase(filename string) string {
 	return out
 }
 
-func (s *Server) stageCustomLUTForRecipe(ctx context.Context, tenantID string, rec recipe.EditRecipe, dir string) string {
+var errMissingExportDependency = errors.New("missing required export asset dependency")
+
+func (s *Server) stageCustomLUTForRecipeChecked(ctx context.Context, tenantID string, rec recipe.EditRecipe, dir string) (string, error) {
 	if rec.Look.LookID == nil || !strings.HasPrefix(*rec.Look.LookID, "custom:") {
-		return ""
+		return "", nil
 	}
 	cid := strings.TrimPrefix(*rec.Look.LookID, "custom:")
 	cl, err := s.store.GetCustomLook(ctx, tenantID, cid)
-	if err != nil || cl.CubeKey == "" {
-		return ""
+	if err != nil {
+		return "", fmt.Errorf("%w: custom look %s not found", errMissingExportDependency, cid)
+	}
+	if cl.CubeKey == "" {
+		return "", nil // recipe-only custom look has no .cube file
 	}
 	dst := filepath.Join(dir, "custom_"+cid+".cube")
 	if err := s.storage.CopyToPath(ctx, tenantID, cl.CubeKey, dst); err != nil {
+		return "", fmt.Errorf("%w: custom LUT %s missing from object store: %v", errMissingExportDependency, cid, err)
+	}
+	return dst, nil
+}
+
+func (s *Server) stageCustomLUTForRecipe(ctx context.Context, tenantID string, rec recipe.EditRecipe, dir string) string {
+	p, err := s.stageCustomLUTForRecipeChecked(ctx, tenantID, rec, dir)
+	if err != nil {
 		return ""
 	}
-	return dst
+	return p
+}
+
+func (s *Server) stageMasksForAssetChecked(ctx context.Context, tenantID string, asset store.Asset, rec recipe.EditRecipe, dir string) (string, error) {
+	var regions []engine.RegionStat
+	_ = json.Unmarshal([]byte(asset.RegionsJSON), &regions)
+
+	requiredRegions := make(map[string]bool)
+	for _, op := range rec.LocalOps {
+		if op.Enabled && op.Target.Kind == "region" && strings.TrimSpace(op.Target.Region) != "" {
+			requiredRegions[strings.TrimSpace(op.Target.Region)] = true
+		}
+	}
+
+	if len(regions) == 0 {
+		if len(requiredRegions) > 0 {
+			return "", fmt.Errorf("%w: recipe uses semantic local regions but asset has no extracted masks", errMissingExportDependency)
+		}
+		return "", nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	staged := make(map[string]bool, len(regions))
+	for _, rg := range regions {
+		if rg.MaskPath != "" {
+			if err := s.storage.CopyToPath(ctx, tenantID, rg.MaskPath, filepath.Join(dir, rg.ID+".png")); err != nil {
+				if requiredRegions[rg.ID] {
+					return "", fmt.Errorf("%w: required semantic mask %q unavailable: %v", errMissingExportDependency, rg.ID, err)
+				}
+				continue
+			}
+			staged[rg.ID] = true
+		}
+	}
+	for reqReg := range requiredRegions {
+		if !staged[reqReg] {
+			return "", fmt.Errorf("%w: required semantic mask %q missing for asset %s", errMissingExportDependency, reqReg, asset.ID)
+		}
+	}
+	return dir, nil
 }
 
 func (s *Server) stageMasksForAsset(ctx context.Context, tenantID string, asset store.Asset, dir string) string {

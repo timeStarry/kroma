@@ -280,13 +280,15 @@ func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	revs, _ := s.store.ListRevisions(r.Context(), p.TenantID, asset.ID, 100)
+	revs, err := s.store.ListLatestRevisions(r.Context(), p.TenantID, asset.ID, 100)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	var headRev *store.Revision
-	for i := range revs {
-		if revs[i].ID == asset.HeadRevisionID {
-			cp := revs[i]
-			headRev = &cp
-			break
+	if asset.HeadRevisionID != "" {
+		if hr, herr := s.store.GetRevision(r.Context(), p.TenantID, asset.HeadRevisionID); herr == nil && hr.AssetID == asset.ID {
+			headRev = &hr
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -416,10 +418,8 @@ func (s *Server) handleCreateRevision(w http.ResponseWriter, r *http.Request) {
 	diffChips := recipe.ComputeDiffChips(parentRec, rec)
 	recJSON, _ := json.Marshal(rec)
 	chipsJSON, _ := json.Marshal(diffChips)
-	author := req.AuthorType
-	if author == "" {
-		author = "user"
-	}
+	// Always force server-determined author_type to prevent client spoofing of agent/auto/merge provenance.
+	const author = "manual"
 	summary := strings.TrimSpace(req.Summary)
 	if summary == "" {
 		summary = "手工参数微调"
@@ -459,44 +459,41 @@ func (s *Server) handleSetHead(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
 	assetID := r.PathValue("id")
 	var req struct {
-		RevisionID  string `json:"revision_id"`
-		CandidateID string `json:"candidate_id"`
+		RevisionID             string `json:"revision_id"`
+		CandidateID            string `json:"candidate_id"`
+		ExpectedHeadRevisionID string `json:"expected_head_revision_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
 
-	// Promote a sandbox Variant candidate into a committed Revision and set as head!
+	// Atomically validate (asset ownership, !expired, critic PASS/WARN, expected head) & promote sandbox candidate!
 	if req.CandidateID != "" {
-		cand, err := s.store.GetSandboxCandidate(r.Context(), p.TenantID, req.CandidateID)
-		if err != nil || cand.AssetID != assetID {
-			writeError(w, http.StatusNotFound, "sandbox candidate not found")
-			return
-		}
-		asset, err := s.store.GetAsset(r.Context(), p.TenantID, assetID)
+		rev, err := s.store.AdoptSandboxCandidate(r.Context(), p.TenantID, assetID, req.CandidateID, req.ExpectedHeadRevisionID)
 		if err != nil {
-			writeError(w, http.StatusNotFound, "asset not found")
-			return
-		}
-		summary := cand.StyleHint
-		if summary == "" {
-			summary = "采纳方案 " + cand.Label
-		}
-		rev, err := s.store.CommitRevision(r.Context(), store.Revision{
-			TenantID:         p.TenantID,
-			AssetID:          assetID,
-			ParentRevisionID: asset.HeadRevisionID,
-			AuthorType:       "variant",
-			RecipeJSON:       cand.RecipeJSON,
-			LockedFieldsJSON: asset.LockedFieldsJSON,
-			CriticJSON:       cand.CriticJSON,
-			Summary:          summary,
-			DiffChipsJSON:    cand.DiffChipsJSON,
-		}, "")
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+			var conflict store.ErrHeadConflict
+			switch {
+			case errors.As(err, &conflict):
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":                    conflict.Error(),
+					"expected_head_revision_id": conflict.ExpectedHeadID,
+					"current_head_revision_id": conflict.CurrentHeadID,
+				})
+				return
+			case errors.Is(err, store.ErrNotFound):
+				writeError(w, http.StatusNotFound, "sandbox candidate or asset not found")
+				return
+			case errors.Is(err, store.ErrCandidateExpired):
+				writeError(w, http.StatusGone, "sandbox candidate expired")
+				return
+			case errors.Is(err, store.ErrCandidateRejected):
+				writeError(w, http.StatusUnprocessableEntity, "sandbox candidate failed critic and cannot be adopted")
+				return
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"head_revision_id": rev.ID, "revision": rev})
 		return
@@ -783,7 +780,32 @@ func validateCubeLUT(data []byte) (int, error) {
 
 func (s *Server) handleGetTaste(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
+	reqScope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
 	projectID := strings.TrimSpace(r.URL.Query().Get("project_id"))
+
+	switch reqScope {
+	case "", "tenant", "project":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid scope; allowed: tenant, project")
+		return
+	}
+	if reqScope == "tenant" {
+		projectID = ""
+	} else if reqScope == "project" && projectID == "" {
+		writeError(w, http.StatusBadRequest, "project_id is required when scope=project")
+		return
+	}
+	if projectID != "" {
+		if _, err := s.store.GetProject(r.Context(), p.TenantID, projectID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "project not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
 	tenantTP, err := s.store.GetTasteProfile(r.Context(), p.TenantID, "")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -839,9 +861,29 @@ func (s *Server) handlePutTaste(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
+	reqScope := strings.ToLower(strings.TrimSpace(req.Scope))
+	switch reqScope {
+	case "", "tenant", "project":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid scope; allowed: tenant, project")
+		return
+	}
 	projectID := strings.TrimSpace(req.ProjectID)
-	if strings.EqualFold(req.Scope, "tenant") {
+	if reqScope == "tenant" {
 		projectID = ""
+	} else if reqScope == "project" && projectID == "" {
+		writeError(w, http.StatusBadRequest, "project_id is required when scope=project")
+		return
+	}
+	if projectID != "" {
+		if _, err := s.store.GetProject(r.Context(), p.TenantID, projectID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "project not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	tp, err := s.store.UpsertTasteProfile(r.Context(), p.TenantID, projectID, strings.TrimSpace(req.Content))
 	if err != nil {

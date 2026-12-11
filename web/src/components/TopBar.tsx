@@ -9,12 +9,14 @@ import {
   DownloadIcon,
   FolderIcon,
   KromaLogoIcon,
+  LogoutIcon,
   PanelLeftIcon,
   PanelRightIcon,
   PlusIcon,
   RedoIcon,
   UndoIcon,
   UploadIcon,
+  UserIcon,
 } from "./Icons";
 
 export type WorkspaceMode = "single" | "batch";
@@ -23,6 +25,8 @@ export interface TopBarProps {
   projects: readonly ProjectSummary[];
   activeProjectId: string;
   serverOnline: boolean;
+  serverReachable: boolean;
+  authenticatedEmail: string | null;
   workspaceMode: WorkspaceMode;
   canUndo: boolean;
   canRedo: boolean;
@@ -38,6 +42,8 @@ export interface TopBarProps {
   onToggleLeft: () => void;
   onToggleRight: () => void;
   onOpenExport: () => void;
+  onOpenLogin: () => void;
+  onLogout: () => void;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -261,6 +267,34 @@ export function TopBar(props: TopBarProps) {
           <DownloadIcon size={14} />
           <span>导出</span>
         </button>
+
+        <Show when={props.serverOnline}>
+          <button
+            type="button"
+            class="kr-icon-btn"
+            onClick={props.onLogout}
+            title={
+              props.authenticatedEmail
+                ? `退出登录 (${props.authenticatedEmail})`
+                : "退出当前登录会话"
+            }
+            aria-label="退出登录"
+          >
+            <LogoutIcon size={15} />
+          </button>
+        </Show>
+
+        <Show when={!props.serverOnline && props.serverReachable}>
+          <button
+            type="button"
+            class="kr-control-btn"
+            onClick={props.onOpenLogin}
+            title="登录云端暗房工作区"
+          >
+            <UserIcon size={14} />
+            <span>登录</span>
+          </button>
+        </Show>
       </div>
     </header>
   );

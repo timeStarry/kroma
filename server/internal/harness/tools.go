@@ -22,8 +22,6 @@ func ToolsForRoute(route string) []llm.ToolDef {
 		return append(core, toolExtractStyleRef(), toolFitReferenceTransfer())
 	case RouteBatchAudit:
 		return []llm.ToolDef{
-			toolClusterBatch(),
-			toolPropagateAnchor(),
 			toolProposeRecipe(),
 			toolInspectHistory(),
 		}
@@ -175,45 +173,6 @@ func toolFitReferenceTransfer() llm.ToolDef {
 					"strength": map[string]any{"type": "number", "minimum": 0, "maximum": 65},
 				},
 				"required": []string{"strength"},
-			},
-		},
-	}
-}
-
-func toolClusterBatch() llm.ToolDef {
-	return llm.ToolDef{
-		Type: "function",
-		Function: llm.FunctionSchema{
-			Name:        "cluster_batch",
-			Description: "Inspect lighting clusters, anchor recommendations, and EV/CCT variance for the active batch.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"batch_id": map[string]any{"type": "string"},
-				},
-				"required": []string{"batch_id"},
-			},
-		},
-	}
-}
-
-func toolPropagateAnchor() llm.ToolDef {
-	return llm.ToolDef{
-		Type: "function",
-		Function: llm.FunctionSchema{
-			Name:        "propagate_anchor",
-			Description: "Propagate anchor grading adaptively across a batch cluster with semantic region rebinding and outlier detection.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"batch_id":           map[string]any{"type": "string"},
-					"cluster_id":         map[string]any{"type": "string"},
-					"anchor_revision_id": map[string]any{"type": "string"},
-					"adapt_exposure":     map[string]any{"type": "boolean"},
-					"adapt_wb":           map[string]any{"type": "boolean"},
-					"rebind_regions":     map[string]any{"type": "boolean"},
-				},
-				"required": []string{"batch_id", "cluster_id", "anchor_revision_id"},
 			},
 		},
 	}

@@ -248,7 +248,8 @@ fn critic_v2_relative_baseline_mask_halo_and_no_exif_shadow_noise() {
         masks: None,
         exif: None,
         exemptions: CriticExemptions::default(),
-    });
+    })
+    .unwrap();
     assert_eq!(
         rep_gentle
             .checks
@@ -295,7 +296,8 @@ fn critic_v2_relative_baseline_mask_halo_and_no_exif_shadow_noise() {
         masks: None,
         exif: None,
         exemptions: CriticExemptions::default(),
-    });
+    })
+    .unwrap();
     let halo_chk = halo_rep
         .checks
         .iter()
@@ -332,7 +334,8 @@ fn critic_v2_relative_baseline_mask_halo_and_no_exif_shadow_noise() {
         masks: None,
         exif: None,
         exemptions: CriticExemptions::default(),
-    });
+    })
+    .unwrap();
     let noise_chk = noise_rep
         .checks
         .iter()
@@ -703,7 +706,7 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     assert_eq!(exported_loaded.exif.orientation, 1);
     assert_eq!(exported_loaded.exif.make.as_deref(), Some("NIKON"));
 
-    // Also test PNG export with preserve_exif=false strips EXIF
+    // Also test PNG export with preserve_exif=false strips EXIF (supplying masks_dir for enabled semantic op)
     let r11b = send_rpc(
         &mut stdin,
         &mut stdout,
@@ -711,6 +714,7 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
         "render_export",
         json!({
             "src_path": src_path,
+            "masks_dir": masks_dir,
             "recipe": recipe,
             "out_path": export_noexif_out,
             "format": "png",
@@ -721,6 +725,106 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     assert_eq!(r11b["ok"], true, "{r11b}");
     let (stripped_exif, _) = read_exif_whitelist(&export_noexif_out);
     assert!(stripped_exif.make.is_none());
+
+    // Enabled semantic op without masks_dir must fail loudly with E_INVALID
+    let r11_nomask = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        112,
+        "render_export",
+        json!({
+            "src_path": src_path,
+            "recipe": recipe,
+            "out_path": dir.path().join("should_not_exist.png"),
+            "format": "png",
+            "color_space": "srgb"
+        }),
+    );
+    assert_eq!(r11_nomask["ok"], false, "{r11_nomask}");
+    assert_eq!(r11_nomask["error"]["code"], "E_INVALID");
+
+    // Non-existent masks_dir must fail loudly with E_IO
+    let r11_baddir = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        113,
+        "render_sandbox",
+        json!({
+            "work_path": work_path,
+            "masks_dir": dir.path().join("missing_masks_dir"),
+            "recipe": EditRecipe::default(),
+            "out_path": dir.path().join("should_not_exist_2.jpg")
+        }),
+    );
+    assert_eq!(r11_baddir["ok"], false, "{r11_baddir}");
+    assert_eq!(r11_baddir["error"]["code"], "E_IO");
+
+    // Built-in look cannot be overridden by custom_lut_path
+    let r11_override = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        114,
+        "render_sandbox",
+        json!({
+            "work_path": work_path,
+            "masks_dir": masks_dir,
+            "recipe": recipe,
+            "custom_lut_path": custom_cube_path,
+            "out_path": dir.path().join("should_not_exist_3.jpg")
+        }),
+    );
+    assert_eq!(r11_override["ok"], false, "{r11_override}");
+    assert_eq!(r11_override["error"]["code"], "E_INVALID");
+
+    // Custom look without custom_lut_path must fail loudly with E_INVALID
+    let mut custom_missing_recipe = EditRecipe::default();
+    custom_missing_recipe.look.look_id = Some("custom:missing".into());
+    custom_missing_recipe.look.strength = 75.0;
+    let r11_custom_miss = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        115,
+        "render_sandbox",
+        json!({
+            "work_path": work_path,
+            "recipe": custom_missing_recipe,
+            "out_path": dir.path().join("should_not_exist_4.jpg")
+        }),
+    );
+    assert_eq!(r11_custom_miss["ok"], false, "{r11_custom_miss}");
+    assert_eq!(r11_custom_miss["error"]["code"], "E_INVALID");
+
+    // Triptych compare_mode without ref_path must fail BEFORE rendering with E_INVALID
+    let r10_triptych_miss = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        116,
+        "render_sandbox",
+        json!({
+            "work_path": work_path,
+            "recipe": EditRecipe::default(),
+            "compare_mode": "triptych",
+            "out_path": dir.path().join("should_not_exist_5.jpg")
+        }),
+    );
+    assert_eq!(r10_triptych_miss["ok"], false, "{r10_triptych_miss}");
+    assert_eq!(r10_triptych_miss["error"]["code"], "E_INVALID");
+
+    // Invalid compare_mode must fail BEFORE rendering with E_INVALID
+    let r10_bad_cmp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        117,
+        "render_sandbox",
+        json!({
+            "work_path": work_path,
+            "recipe": EditRecipe::default(),
+            "compare_mode": "quad",
+            "out_path": dir.path().join("should_not_exist_6.jpg")
+        }),
+    );
+    assert_eq!(r10_bad_cmp["ok"], false, "{r10_bad_cmp}");
+    assert_eq!(r10_bad_cmp["error"]["code"], "E_INVALID");
 
     // 12. export_xmp
     let r12 = send_rpc(
@@ -852,6 +956,15 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     let rlimit: Value = serde_json::from_str(limit_line.trim()).unwrap();
     assert_eq!(rlimit["ok"], false);
     assert_eq!(rlimit["error"]["code"], "E_LIMIT");
+
+    // Invalid UTF-8 line rejected with structured E_INVALID, worker stays alive!
+    stdin.write_all(&[0xFF, 0xFE, b'\n']).unwrap();
+    stdin.flush().unwrap();
+    let mut utf8_line = String::new();
+    stdout.read_line(&mut utf8_line).unwrap();
+    let rutf8: Value = serde_json::from_str(utf8_line.trim()).unwrap();
+    assert_eq!(rutf8["ok"], false);
+    assert_eq!(rutf8["error"]["code"], "E_INVALID");
 
     // Worker still healthy after all errors!
     let r_after = send_rpc(&mut stdin, &mut stdout, 18, "ping", json!({}));

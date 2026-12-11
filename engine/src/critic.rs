@@ -1,6 +1,7 @@
 //! Deterministic physical quality gate (Critic v2) evaluated directly on Stage 14 sRGB `f32`
 //! buffers with Before/After relative-delta baseline protection (per `docs/HARNESS.md` Section 4).
 
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -72,17 +73,23 @@ fn round3(v: f64) -> f64 {
 }
 
 /// Evaluate all 6 Critic v2 physical checks on Stage 14 sRGB `f32` buffers.
-pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
+pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> Result<CriticReport> {
     let w = input.width;
     let h = input.height;
-    let n = w * h;
-    if n == 0 || input.before_srgb.len() < n * 3 || input.after_srgb.len() < n * 3 {
-        return CriticReport {
-            verdict: "PASS".to_owned(),
-            score: 100,
-            checks: Vec::new(),
-        };
-    }
+    ensure!(
+        w > 0 && h > 0,
+        "E_INVALID: Critic v2 requires non-zero dimensions, got {w}x{h}"
+    );
+    let expected_len = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(3))
+        .context("E_INVALID: Critic v2 dimensions overflow")?;
+    ensure!(
+        input.before_srgb.len() == expected_len && input.after_srgb.len() == expected_len,
+        "E_INVALID: Critic v2 buffer length mismatch (expected {expected_len}, before={}, after={})",
+        input.before_srgb.len(),
+        input.after_srgb.len()
+    );
 
     // Auto-detect built-in monochrome Look metadata (server-side factual metadata, not LLM-controlled)
     let mut exemptions = input.exemptions;
@@ -458,12 +465,10 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
         // No EXIF ISO -> fallback to shadow flat-region HH1 MAD noise amplification check
         let (before_sig, after_sig) =
             shadow_flat_hh1_sigma(input.before_srgb, input.after_srgb, w, h);
-        let ratio = if before_sig > 1e-4 {
-            after_sig / before_sig
-        } else {
-            1.0
-        };
-        if after_sig > 0.018 && ratio > 1.65 && !has_denoise {
+        // Require both absolute floor (> 0.018) and > 1.65x amplification relative to before_sig
+        // so near-zero clean baselines cannot bypass detection.
+        let noise_amplified = after_sig > 0.018 && after_sig > before_sig * 1.65;
+        if noise_amplified && !has_denoise {
             score -= 9.0;
             CriticCheck {
                 id: "shadow_noise".to_owned(),
@@ -554,11 +559,11 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
         "PASS"
     };
 
-    CriticReport {
+    Ok(CriticReport {
         verdict: verdict.to_owned(),
         score: score.round().clamp(0.0, 100.0) as i32,
         checks,
-    }
+    })
 }
 
 fn shadow_flat_hh1_sigma(before: &[f32], after: &[f32], w: usize, h: usize) -> (f64, f64) {
@@ -641,9 +646,8 @@ fn measure_mask_transition_halo(
         luma_709(buf[o], buf[o + 1], buf[o + 2])
     };
 
-    let mut worst_b = 0.0_f64;
-    let mut worst_a = 0.0_f64;
-    let mut worst_excess = 0.0_f64;
+    let mut worst_failing: Option<(f64, f64, f64)> = None;
+    let mut worst_passing: Option<(f64, f64, f64)> = None;
 
     for op in active_ops {
         let mut trans_b = 0.0_f64;
@@ -703,15 +707,19 @@ fn measure_mask_transition_halo(
             let ba = body_a / body_n as f64;
             // Transition jump increment net of overall contrast change in interior/exterior
             let excess = (ta - tb) - (ba - bb).max(0.0);
-            if excess > worst_excess {
-                worst_excess = excess;
-                worst_b = tb;
-                worst_a = ta;
+            // Evaluate BOTH halo thresholds per layer before selecting the worst layer so a
+            // high-excess non-triggering layer can never mask a truly haloing layer.
+            if excess > 0.045 && ta > tb * 1.50 {
+                if worst_failing.is_none_or(|(_, _, prev_ex)| excess > prev_ex) {
+                    worst_failing = Some((tb, ta, excess));
+                }
+            } else if worst_passing.is_none_or(|(_, _, prev_ex)| excess > prev_ex) {
+                worst_passing = Some((tb, ta, excess));
             }
         }
     }
 
-    (worst_b, worst_a, worst_excess)
+    worst_failing.or(worst_passing).unwrap_or((0.0, 0.0, 0.0))
 }
 
 #[cfg(test)]
@@ -740,7 +748,8 @@ mod tests {
             masks: None,
             exif: None,
             exemptions: CriticExemptions::default(),
-        });
+        })
+        .unwrap();
         assert_eq!(pass_rep.verdict, "PASS");
         assert_eq!(pass_rep.score, 100);
 
@@ -759,7 +768,8 @@ mod tests {
             masks: None,
             exif: None,
             exemptions: CriticExemptions::default(),
-        });
+        })
+        .unwrap();
         assert_eq!(fail_rep.verdict, "FAIL");
         assert!(fail_rep.score < 80);
         let hi_chk = fail_rep
@@ -785,7 +795,8 @@ mod tests {
                 high_key: true,
                 ..CriticExemptions::default()
             },
-        });
+        })
+        .unwrap();
         let hi_exempt = exempt_rep
             .checks
             .iter()
@@ -829,10 +840,189 @@ mod tests {
             masks: None,
             exif: Some(&exif),
             exemptions: CriticExemptions::default(),
-        });
+        })
+        .unwrap();
         let skin_chk = rep.checks.iter().find(|c| c.id == "skin_locus").unwrap();
         assert_eq!(skin_chk.status, "FAIL", "skin_chk={skin_chk:?}");
         let noise_chk = rep.checks.iter().find(|c| c.id == "shadow_noise").unwrap();
         assert_eq!(noise_chk.status, "WARN", "noise_chk={noise_chk:?}");
+    }
+
+    #[test]
+    fn critic_v2_rejects_empty_and_mismatched_buffers() {
+        let id = EditRecipe::default();
+        // Zero dimensions -> Err
+        assert!(evaluate_critic_v2(&CriticInput {
+            before_srgb: &[],
+            after_srgb: &[],
+            width: 0,
+            height: 0,
+            src_w: 0,
+            src_h: 0,
+            recipe: &id,
+            masks: None,
+            exif: None,
+            exemptions: CriticExemptions::default(),
+        })
+        .is_err());
+
+        // Short buffer -> Err
+        let full = vec![0.5_f32; 8 * 8 * 3];
+        let short = vec![0.5_f32; 8 * 8 * 3 - 3];
+        assert!(evaluate_critic_v2(&CriticInput {
+            before_srgb: &full,
+            after_srgb: &short,
+            width: 8,
+            height: 8,
+            src_w: 8,
+            src_h: 8,
+            recipe: &id,
+            masks: None,
+            exif: None,
+            exemptions: CriticExemptions::default(),
+        })
+        .is_err());
+
+        // Overflowing dimensions -> Err
+        assert!(evaluate_critic_v2(&CriticInput {
+            before_srgb: &full,
+            after_srgb: &full,
+            width: usize::MAX / 2,
+            height: 4,
+            src_w: 8,
+            src_h: 8,
+            recipe: &id,
+            masks: None,
+            exif: None,
+            exemptions: CriticExemptions::default(),
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn critic_v2_catches_noise_amplification_from_zero_noise_baseline() {
+        let w = 64;
+        let h = 64;
+        // Pure flat dark shadow before buffer => before_sig == 0.0
+        let before_srgb = vec![0.10_f32; w * h * 3];
+        // Checkerboard shadow noise in after buffer => high HH1 MAD > 0.018
+        let mut after_srgb = vec![0.10_f32; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 0.14_f32 } else { 0.06_f32 };
+                let o = (y * w + x) * 3;
+                after_srgb[o] = v;
+                after_srgb[o + 1] = v;
+                after_srgb[o + 2] = v;
+            }
+        }
+        let rec = EditRecipe::default();
+        let rep = evaluate_critic_v2(&CriticInput {
+            before_srgb: &before_srgb,
+            after_srgb: &after_srgb,
+            width: w,
+            height: h,
+            src_w: w,
+            src_h: h,
+            recipe: &rec,
+            masks: None,
+            exif: None,
+            exemptions: CriticExemptions::default(),
+        })
+        .unwrap();
+        let noise_chk = rep.checks.iter().find(|c| c.id == "shadow_noise").unwrap();
+        assert_eq!(noise_chk.status, "WARN", "noise_chk={noise_chk:?}");
+    }
+
+    #[test]
+    fn critic_v2_evaluates_both_halo_thresholds_per_layer_before_picking_worst() {
+        use crate::recipe::{LocalAdjust, LocalOp, LocalTarget};
+        let w = 128;
+        let h = 128;
+        // Left half (x < 64) has strong pre-existing vertical edge gradient; right half (x >= 64) is flat mid-gray.
+        let mut before_srgb = vec![0.5_f32; w * h * 3];
+        let mut after_srgb = vec![0.5_f32; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 3;
+                if x < 64 {
+                    // Alternating steep stripes => high baseline gradient tb ~ 0.40
+                    let bv = if (x / 2) % 2 == 0 { 0.70_f32 } else { 0.30_f32 };
+                    // Layer 1 transition around x in [24..40] gets +0.12 gradient jump (ratio ~ 1.30 <= 1.50)
+                    let av = if (24..40).contains(&x) {
+                        if (x / 2) % 2 == 0 {
+                            0.82_f32
+                        } else {
+                            0.18_f32
+                        }
+                    } else {
+                        bv
+                    };
+                    before_srgb[o..o + 3].fill(bv);
+                    after_srgb[o..o + 3].fill(av);
+                } else {
+                    // Flat region => baseline gradient tb = 0.0.
+                    // Layer 2 transition around x in [88..104] creates a crisp step jump (excess ~ 0.08, ratio >> 1.50).
+                    let bv = 0.45_f32;
+                    let av = if x >= 96 { 0.85_f32 } else { 0.45_f32 };
+                    before_srgb[o..o + 3].fill(bv);
+                    after_srgb[o..o + 3].fill(av);
+                }
+            }
+        }
+
+        let mut rec = EditRecipe::default();
+        // Layer 1: larger excess on steep edge but ratio <= 1.50
+        rec.local_ops.push(LocalOp {
+            id: "layer_high_base".into(),
+            name: "High base".into(),
+            enabled: true,
+            opacity: 100.0,
+            invert: false,
+            target: LocalTarget::Linear {
+                x0: 24.0 / 128.0,
+                y0: 0.5,
+                x1: 40.0 / 128.0,
+                y1: 0.5,
+            },
+            adjust: LocalAdjust {
+                exposure: 0.5,
+                ..LocalAdjust::default()
+            },
+        });
+        // Layer 2: true halo on flat region (excess > 0.045 AND ta > tb * 1.50)
+        rec.local_ops.push(LocalOp {
+            id: "layer_true_halo".into(),
+            name: "True halo".into(),
+            enabled: true,
+            opacity: 100.0,
+            invert: false,
+            target: LocalTarget::Linear {
+                x0: 88.0 / 128.0,
+                y0: 0.5,
+                x1: 104.0 / 128.0,
+                y1: 0.5,
+            },
+            adjust: LocalAdjust {
+                exposure: 1.5,
+                ..LocalAdjust::default()
+            },
+        });
+
+        let rep = evaluate_critic_v2(&CriticInput {
+            before_srgb: &before_srgb,
+            after_srgb: &after_srgb,
+            width: w,
+            height: h,
+            src_w: w,
+            src_h: h,
+            recipe: &rec,
+            masks: None,
+            exif: None,
+            exemptions: CriticExemptions::default(),
+        })
+        .unwrap();
+        let halo_chk = rep.checks.iter().find(|c| c.id == "mask_halo").unwrap();
+        assert_eq!(halo_chk.status, "WARN", "halo_chk={halo_chk:?}");
     }
 }

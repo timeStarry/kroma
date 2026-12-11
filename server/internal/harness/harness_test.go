@@ -728,3 +728,165 @@ func TestTextOnlyCriticRepairDoesNotBurnVisionBudget(t *testing.T) {
 		t.Fatalf("expected image pattern [true, false, true], got %v", callHasImg)
 	}
 }
+
+func TestRound4RouterExemptionsVisualVerifyNullAndModelPriority(t *testing.T) {
+	looks := engine.BuiltinLooks()
+
+	// 1. Router fixes: 旋转180度 / 旋转270度 / 色温提高2000K / 回到上一版
+	d180 := ClassifyIntent("旋转180度", "auto", "", looks)
+	if d180.Route != RouteRuleFast || d180.RuleAction == nil || d180.RuleAction.Kind != "rotate_90" || d180.RuleAction.IntVal != 180 {
+		t.Fatalf("expected 旋转180度 -> rotate_90 IntVal=180, got %+v", d180)
+	}
+	d270 := ClassifyIntent("旋转270度", "auto", "", looks)
+	if d270.Route != RouteRuleFast || d270.RuleAction == nil || d270.RuleAction.IntVal != 270 {
+		t.Fatalf("expected 旋转270度 -> rotate_90 IntVal=270, got %+v", d270)
+	}
+	dTemp := ClassifyIntent("色温提高2000K", "auto", "", looks)
+	if dTemp.Route != RouteRuleFast || dTemp.RuleAction == nil || dTemp.RuleAction.OpMode != "delta" || dTemp.RuleAction.FloatVal != 2000 {
+		t.Fatalf("expected 色温提高2000K -> delta +2000, got %+v", dTemp.RuleAction)
+	}
+	dPrev := ClassifyIntent("回到上一版", "auto", "", looks)
+	if dPrev.Route != RouteRuleFast || dPrev.RuleAction == nil || dPrev.RuleAction.Kind != "undo" {
+		t.Fatalf("expected 回到上一版 -> Tier 0a undo, got %+v", dPrev)
+	}
+
+	// 2. ComputeExemptions MUST NOT fire on negated phrases or 黑白场, while positive transition still fires
+	for _, negPrompt := range []string{"不要黑白", "别用高调", "勿做成暗调", "黑白场不要动", "调整黑白场", "not monochrome", "avoid high key"} {
+		ex := ComputeExemptions(negPrompt, nil, false)
+		if ex.Monochrome || ex.HighKey || ex.LowKey || ex.NeonCyber {
+			t.Fatalf("negated/non-exemption prompt %q falsely triggered exemptions: %+v", negPrompt, ex)
+		}
+	}
+	if exPos := ComputeExemptions("不要偏黄，改成黑白", nil, false); !exPos.Monochrome {
+		t.Fatalf("expected positive clause after negation to trigger Monochrome, got %+v", exPos)
+	}
+
+	// 3. Visual verify returning "null" tool args MUST NOT panic, AND model-finalized candidate (score 90)
+	// MUST win over earlier math preview_baseline (score 100)!
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	var sawRegionStatsInSolveBaseline bool
+	callNum := 0
+	mockLLM := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			callNum++
+			if callIndex == 0 {
+				// First call: invoke solve_baseline(strength: 0) to verify *float64 preserves 0 and returns region_after_stats
+				return &llm.ChatResponse{
+					Model: "gpt-5.4",
+					ToolCalls: []llm.ToolCall{{
+						ID: "c0", Type: "function",
+						Function: llm.FunctionCall{
+							Name:      "solve_baseline",
+							Arguments: `{"style":"natural","strength":0}`,
+						},
+					}},
+					Usage: llm.Usage{PromptTokens: 400, CompletionTokens: 60},
+				}, nil
+			}
+			if callIndex == 1 {
+				// Verify solve_baseline receipt included region_after_stats
+				for _, m := range req.Messages {
+					if m.Role == "tool" && m.Name == "solve_baseline" && strings.Contains(m.Content, `"region_after_stats"`) {
+						sawRegionStatsInSolveBaseline = true
+					}
+				}
+				return &llm.ChatResponse{
+					Model: "gpt-5.4",
+					ToolCalls: []llm.ToolCall{{
+						ID: "c1", Type: "function",
+						Function: llm.FunctionCall{
+							Name:      "propose_recipe",
+							Arguments: `{"mode":"patch","recipe_ops":{"tone":{"contrast":22,"shadows":18}},"local_ops":[{"id":"loc_sky","name":"天空","target":{"kind":"region","region":"sky"},"adjust":{"exposure":-0.2}}],"summary":"最终模型方案","finalize":true}`,
+						},
+					}},
+					Usage: llm.Usage{PromptTokens: 400, CompletionTokens: 80},
+				}, nil
+			}
+			// Call 2 (VLM_VISUAL_VERIFY): malicious/malformed "null" tool arguments MUST NOT panic!
+			return &llm.ChatResponse{
+				Model: "gpt-5.4",
+				ToolCalls: []llm.ToolCall{{
+					ID: "c2", Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "propose_recipe",
+						Arguments: `null`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 500, CompletionTokens: 20},
+			}, nil
+		},
+	}
+
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockLLM, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	out, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "standard", Prompt: "通透胶片质感",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRunSync: %v", err)
+	}
+	if out.Run.Status != "committed" {
+		t.Fatalf("expected committed even after null visual-verify args, got %s (%s)", out.Run.Status, out.Run.ErrorMsg)
+	}
+	if !sawRegionStatsInSolveBaseline {
+		t.Fatalf("expected solve_baseline receipt to include region_after_stats")
+	}
+	if out.FinalRecipe.Tone.Contrast != 22 {
+		t.Fatalf("expected model-finalized candidate (contrast=22) to beat preview_baseline, got contrast=%v", out.FinalRecipe.Tone.Contrast)
+	}
+
+	// 4. Variants mode MUST NOT auto-commit if model calls propose_recipe instead of generate_variants
+	fx2 := setupHarnessFixture(t)
+	mockBadVar := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			return &llm.ChatResponse{
+				Model: "gpt-5.4",
+				ToolCalls: []llm.ToolCall{{
+					ID: "v1", Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "propose_recipe",
+						Arguments: `{"mode":"patch","recipe_ops":{"tone":{"exposure":0.2}},"summary":"wrong tool","finalize":true}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 300, CompletionTokens: 50},
+			}, nil
+		},
+	}
+	orchVar := NewOrchestrator(Config{
+		Store: fx2.st, Storage: fx2.fs, Engine: fx2.eng, LLM: mockBadVar, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	outVar, err := orchVar.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx2.ten.ID, AssetID: fx2.ast.ID, Mode: "variants", Prompt: "给我3个风格方案",
+	})
+	if err != nil {
+		t.Fatalf("variants guard run: %v", err)
+	}
+	if outVar.Run.Status != "safe_abort" {
+		t.Fatalf("variants mode MUST NOT auto-commit single proposal, got %s", outVar.Run.Status)
+	}
+	revsVar, _ := fx2.st.ListRevisions(ctx, fx2.ten.ID, fx2.ast.ID, 10)
+	if len(revsVar) != 1 {
+		t.Fatalf("variants safe_abort polluted DAG: revisions=%d", len(revsVar))
+	}
+
+	// 5. RunBatchAudit returns explicit error on invalid VLM JSON instead of claiming "无需修补"
+	mockBadAudit := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			return &llm.ChatResponse{
+				Model:   "gpt-5.4",
+				Content: "抱歉，我无法输出 JSON",
+				Usage:   llm.Usage{PromptTokens: 300, CompletionTokens: 20},
+			}, nil
+		},
+	}
+	orchAudit := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockBadAudit, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	_, aerr := orchAudit.RunBatchAudit(ctx, fx.ten.ID, "bat_test", []store.BatchItem{{AssetID: fx.ast.ID, PreviewKey: fx.ast.WorkKey}})
+	if aerr == nil || !strings.Contains(aerr.Error(), "invalid batch audit VLM JSON") {
+		t.Fatalf("expected explicit error on invalid batch audit VLM JSON, got %v", aerr)
+	}
+}

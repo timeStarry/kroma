@@ -89,7 +89,7 @@ impl ExifInfo {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| s.chars().take(256).collect())
+                .map(|s| truncate_utf8_bytes(s, 256).to_owned())
         };
         if self.make.is_none() {
             self.make = take_str("make").or_else(|| take_str("Make"));
@@ -224,6 +224,31 @@ pub fn read_exif_whitelist_bytes(bytes: &[u8]) -> (ExifInfo, bool) {
     (info, adobe_rgb)
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn take_budgeted_utf8(s: &str, budget: &mut usize, per_field_cap: usize) -> Option<String> {
+    let cleaned = s.trim();
+    if cleaned.is_empty() || *budget == 0 {
+        return None;
+    }
+    let max_bytes = (*budget).min(per_field_cap);
+    let limited = truncate_utf8_bytes(cleaned, max_bytes);
+    if limited.is_empty() {
+        return None;
+    }
+    *budget -= limited.len();
+    Some(limited.to_owned())
+}
+
 fn extract_whitelist_fields(exif_data: &exif::Exif) -> ExifInfo {
     let mut budget = MAX_EXIF_BUDGET_BYTES;
     let mut take_field = |tag: Tag| -> Option<String> {
@@ -240,14 +265,7 @@ fn extract_whitelist_fields(exif_data: &exif::Exif) -> ExifInfo {
         } else {
             field.display_value().with_unit(exif_data).to_string()
         };
-        let cleaned = raw.trim();
-        if cleaned.is_empty() || budget == 0 {
-            return None;
-        }
-        let max_len = budget.min(512);
-        let limited: String = cleaned.chars().take(max_len).collect();
-        budget = budget.saturating_sub(limited.len());
-        Some(limited)
+        take_budgeted_utf8(&raw, &mut budget, 512)
     };
 
     let orientation = exif_data
@@ -702,5 +720,39 @@ mod tests {
         assert_eq!(rotated.height(), 4);
         // 90 CW moves top-left (0, 0) to top-right (1, 0)
         assert_eq!(*rotated.get_pixel(1, 0), Rgb([250, 20, 20]));
+    }
+
+    #[test]
+    fn exif_budget_enforced_strictly_in_utf8_bytes() {
+        // 4-byte emoji repeated 600 times = 2400 UTF-8 bytes
+        let emoji_field = "📷".repeat(600);
+        let cjk_field = "胶片色彩".repeat(400);
+
+        // Tight budget: ensure total UTF-8 bytes never exceed budget even with 4-byte chars
+        let mut small_budget = 100usize;
+        let f1 = take_budgeted_utf8(&emoji_field, &mut small_budget, 512).unwrap();
+        assert!(f1.len() <= 100 && f1.len().is_multiple_of(4));
+        assert_eq!(f1.len() + small_budget, 100);
+        assert!(take_budgeted_utf8(&cjk_field, &mut small_budget, 512).is_none());
+
+        // Full 16 KiB budget across many oversized multi-byte fields
+        let mut full_budget = MAX_EXIF_BUDGET_BYTES;
+        let mut total_bytes = 0usize;
+        for i in 0..64 {
+            let src = if i % 2 == 0 { &emoji_field } else { &cjk_field };
+            if let Some(s) = take_budgeted_utf8(src, &mut full_budget, 512) {
+                assert!(
+                    s.len() <= 512,
+                    "per-field UTF-8 byte cap exceeded: {}",
+                    s.len()
+                );
+                total_bytes += s.len();
+            }
+        }
+        assert!(
+            total_bytes <= MAX_EXIF_BUDGET_BYTES,
+            "total UTF-8 bytes {total_bytes} exceeded 16 KiB budget"
+        );
+        assert!(full_budget < 4);
     }
 }

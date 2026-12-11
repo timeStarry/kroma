@@ -7,9 +7,12 @@ import (
 )
 
 var (
-	ErrNotFound            = errors.New("record not found")
-	ErrQuotaExceeded       = errors.New("monthly quota exceeded")
-	ErrTasteProfileTooLong = errors.New("taste profile exceeds 600 runes / 2048 bytes limit")
+	ErrNotFound             = errors.New("record not found")
+	ErrQuotaExceeded        = errors.New("monthly quota exceeded")
+	ErrTasteProfileTooLong  = errors.New("taste profile exceeds 600 runes / 2048 bytes limit")
+	ErrCandidateExpired     = errors.New("sandbox candidate expired")
+	ErrCandidateRejected    = errors.New("sandbox candidate rejected by critic")
+	ErrInvalidBatchClusters = errors.New("invalid batch cluster membership")
 )
 
 // ErrHeadConflict is returned when an optimistic revision commit encounters a newer head.

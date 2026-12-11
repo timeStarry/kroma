@@ -322,14 +322,14 @@ export function GradingPanel(props: GradingPanelProps) {
             <span class="kr-clip-dot is-low" />
             <span>暗部溢出</span>
             <span class="kr-num">
-              {(props.telemetry?.shadowCrushPct ?? 0).toFixed(1)}%
+              {props.telemetry ? `${props.telemetry.shadowCrushPct.toFixed(1)}%` : "—"}
             </span>
           </span>
           <span class="kr-clip-stat">
             <span class="kr-clip-dot is-high" />
             <span>高光溢出</span>
             <span class="kr-num">
-              {(props.telemetry?.highlightClipPct ?? 0).toFixed(1)}%
+              {props.telemetry ? `${props.telemetry.highlightClipPct.toFixed(1)}%` : "—"}
             </span>
           </span>
         </div>
@@ -342,7 +342,11 @@ export function GradingPanel(props: GradingPanelProps) {
               <div class="kr-critic-main">
                 <span class="kr-critic-dot is-neutral" />
                 <span class="kr-critic-text">
-                  {props.isLocallyModified ? "本地微调中" : "实时 WebGL2 遥测"}
+                  {props.isLocallyModified
+                    ? "本地微调中"
+                    : props.hasAsset
+                      ? "未校验"
+                      : "未加载照片"}
                 </span>
               </div>
               <Show when={props.isLocallyModified}>
@@ -400,6 +404,7 @@ export function GradingPanel(props: GradingPanelProps) {
                             "is-pass": chk.status === "PASS",
                             "is-warn": chk.status === "WARN",
                             "is-fail": chk.status === "FAIL",
+                            "is-unknown": chk.status === "UNKNOWN",
                           }}
                         >
                           {chk.status}

@@ -21,12 +21,15 @@
  */
 
 import {
+  BUILTIN_LOOKS,
   buildMonotoneCurveLut,
   REGION_KINDS,
   type EditRecipe,
   type RegionKind,
 } from "./recipe";
 import { buildBuiltinLut3D, type Lut3DData } from "./looks";
+
+const BUILTIN_LOOK_IDS = new Set<string>(BUILTIN_LOOKS.map((l) => l.id));
 
 export interface EngineCapabilities {
   webgl2: boolean;
@@ -90,6 +93,7 @@ const REGION_TO_INDEX: Record<RegionKind, number> = {
 const GLSL_HEADER = `#version 300 es
 precision highp float;
 precision highp int;
+precision highp sampler2D;
 precision highp sampler3D;
 `;
 
@@ -319,42 +323,63 @@ void main() {
 }
 `;
 
-// ---- 2x2 Box Downsample Pass (prevents 8:1 aliasing into fixed 256px pyramid) ----
-const BOX_DOWN_FS = `${GLSL_HEADER}
+// ---- Exact Integer-Bin Area-Average 256px Pyramid Resample (matches pipeline.rs:475-516) ----
+const PYRAMID_RESAMPLE_FS = `${GLSL_HEADER}
 uniform sampler2D u_tex;
-uniform vec2 u_src_texel;
+uniform ivec2 u_src_dim;
+uniform ivec2 u_dst_dim;
 in vec2 v_uv;
 out vec4 fragColor;
 
 void main() {
-  vec2 h = u_src_texel * 0.5;
-  vec3 s =
-    texture(u_tex, clamp(v_uv + vec2(-h.x, -h.y), vec2(0.0), vec2(1.0))).rgb +
-    texture(u_tex, clamp(v_uv + vec2( h.x, -h.y), vec2(0.0), vec2(1.0))).rgb +
-    texture(u_tex, clamp(v_uv + vec2(-h.x,  h.y), vec2(0.0), vec2(1.0))).rgb +
-    texture(u_tex, clamp(v_uv + vec2( h.x,  h.y), vec2(0.0), vec2(1.0))).rgb;
-  fragColor = vec4(s * 0.25, 1.0);
+  if (u_src_dim.x >= u_dst_dim.x && u_src_dim.y >= u_dst_dim.y) {
+    ivec2 out_px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), u_dst_dim - ivec2(1));
+    int px = out_px.x;
+    int py = (u_dst_dim.y - 1) - out_px.y;
+
+    int x0 = (px * u_src_dim.x) / u_dst_dim.x;
+    int x1 = min(u_src_dim.x, max(x0 + 1, ((px + 1) * u_src_dim.x) / u_dst_dim.x));
+    int y0 = (py * u_src_dim.y) / u_dst_dim.y;
+    int y1 = min(u_src_dim.y, max(y0 + 1, ((py + 1) * u_src_dim.y) / u_dst_dim.y));
+
+    vec3 acc = vec3(0.0);
+    float cnt = 0.0;
+    for (int sy = y0; sy < y1; sy++) {
+      int src_y_gl = (u_src_dim.y - 1) - sy;
+      for (int sx = x0; sx < x1; sx++) {
+        acc += texelFetch(u_tex, ivec2(sx, src_y_gl), 0).rgb;
+        cnt += 1.0;
+      }
+    }
+    fragColor = vec4(acc / max(cnt, 1.0), 1.0);
+  } else {
+    fragColor = vec4(max(texture(u_tex, v_uv).rgb, vec3(0.0)), 1.0);
+  }
 }
 `;
 
-// ---- Pass 2: Fixed 256px 13-tap Separable Gaussian Blur (GAUSS_13_WEIGHTS) ----
+// ---- Pass 2: Fixed 256px Exact Normalized 13-tap Separable Gaussian Blur (GAUSS_13_WEIGHTS) ----
 const BLUR_FS = `${GLSL_HEADER}
 uniform sampler2D u_tex;
-uniform vec2 u_dir;
+uniform ivec2 u_dim;
+uniform ivec2 u_step;
 in vec2 v_uv;
 out vec4 fragColor;
 
 void main() {
   const float weights[7] = float[7](
-    0.1195836, 0.1147977, 0.1015473, 0.0827767,
-    0.0621668, 0.0430252, 0.0274363
+    0.12164134, 0.11677308, 0.10329467, 0.08420108,
+    0.06323653, 0.04376556, 0.02790841
   );
-  vec3 sum = texture(u_tex, v_uv).rgb * weights[0];
+  ivec2 max_c = max(u_dim - ivec2(1), ivec2(0));
+  ivec2 p = clamp(ivec2(gl_FragCoord.xy), ivec2(0), max_c);
+  vec3 sum = texelFetch(u_tex, p, 0).rgb * weights[0];
   for (int i = 1; i < 7; i++) {
-    vec2 off = u_dir * float(i);
+    ivec2 off = u_step * i;
     float w = weights[i];
-    sum += (texture(u_tex, clamp(v_uv + off, vec2(0.0), vec2(1.0))).rgb +
-            texture(u_tex, clamp(v_uv - off, vec2(0.0), vec2(1.0))).rgb) * w;
+    vec3 a = texelFetch(u_tex, clamp(p + off, ivec2(0), max_c), 0).rgb;
+    vec3 b = texelFetch(u_tex, clamp(p - off, ivec2(0), max_c), 0).rgb;
+    sum += (a + b) * w;
   }
   fragColor = vec4(sum, 1.0);
 }
@@ -402,7 +427,7 @@ float eval_curve_channel(float u, int ch) {
   }
   float y255 = texelFetch(u_curve_tex, ivec2(255, 0), 0)[ch];
   float y251 = texelFetch(u_curve_tex, ivec2(251, 0), 0)[ch];
-  float slope = max((y255 - y251) / (4.0 / 255.0), 0.0);
+  float slope = (y255 - y251) / (4.0 / 255.0);
   return max(y255 + slope * (u - 1.0), 0.0);
 }
 
@@ -677,10 +702,12 @@ void main() {
   // Stage 10: Local Adjustments (strictly BEFORE Stage 11 3D LUT)
   if (u_local_count > 0) {
     vec2 uv_src = inv_geometry(uv_out, u_crop, u_angle_rad, u_rot90, u_flip_hv, u_src_aspect);
+    bool geom_in_bounds = (uv_src.x >= 0.0 && uv_src.x <= 1.0 && uv_src.y >= 0.0 && uv_src.y <= 1.0);
     vec3 low_rgb = texture(u_low_tex, v_uv).rgb;
 
     for (int i = 0; i < 8; i++) {
       if (i >= u_local_count) break;
+      if (!geom_in_bounds) break;
       vec4 meta = u_loc_meta[i];
       int kind = int(meta.x + 0.5);
       float opacity = meta.y;
@@ -692,6 +719,9 @@ void main() {
       float alpha = 0.0;
       if (kind == 0) {
         int regIdx = int(pA.x + 0.5);
+        if (regIdx < 0 || regIdx > 6 || u_mask_present[regIdx] == 0) {
+          continue;
+        }
         // Critical fix: negative sentinel -1.0 must stay -1, never round to 0 (sky)!
         int subIdx = pA.y < -0.5 ? -1 : int(pA.y + 0.5);
         float a1 = sample_region_mask_feathered(regIdx, uv_src, feather);
@@ -703,14 +733,12 @@ void main() {
         float cr = cos(-pB.x);
         float sr = sin(-pB.x);
         vec2 rot = vec2(d.x * cr - d.y * sr, d.x * sr + d.y * cr);
-        vec2 rad = vec2(max(pA.z * u_out_aspect, 1e-4), max(pA.w, 1e-4));
+        float rx_norm = max(pA.z, 0.01);
+        float ry_norm = max(pA.w, 0.01);
+        vec2 rad = vec2(rx_norm * u_out_aspect, ry_norm);
         float dist = length(rot / rad);
-        float inner = clamp(1.0 - feather / 100.0, 0.0, 1.0);
-        if (inner >= 0.999) {
-          alpha = dist <= 1.0 ? 1.0 : 0.0;
-        } else {
-          alpha = 1.0 - smoothstep(inner, 1.0, dist);
-        }
+        float inner = clamp(1.0 - feather / 100.0, 0.0, 0.99);
+        alpha = 1.0 - smoothstep(inner, 1.0, dist);
       } else if (kind == 2) {
         vec2 p0 = vec2(pA.x * u_out_aspect, pA.y);
         vec2 p1 = vec2(pA.z * u_out_aspect, pA.w);
@@ -805,15 +833,13 @@ out vec4 fragColor;
 void main() {
   vec3 c = texture(u_tex, v_uv).rgb;
   float yc = luma709(c);
-  int radius = u_strength > 0.5 ? 3 : 2;
   float sigma_y = 0.04 + 0.14 * u_strength;
   float inv_2s2 = 1.0 / (2.0 * sigma_y * sigma_y);
 
   float wsum = 0.0;
   float cr_acc = 0.0;
   float cb_acc = 0.0;
-  for (int dx = -3; dx <= 3; dx++) {
-    if (dx < -radius || dx > radius) continue;
+  for (int dx = -2; dx <= 2; dx++) {
     vec2 uv = clamp(v_uv + vec2(float(dx) * u_texel_size.x, 0.0), vec2(0.0), vec2(1.0));
     vec3 sc = texture(u_tex, uv).rgb;
     float sy = luma709(sc);
@@ -824,7 +850,6 @@ void main() {
     cb_acc += (sc.b - sy) * w;
   }
   float inv = 1.0 / max(wsum, 1e-6);
-  // Pack (yc, cr_tmp, cb_tmp, original_cr) into RGBA16F? Even better: V pass reads both u_orig & u_tmp!
   fragColor = vec4(yc, cr_acc * inv, cb_acc * inv, 1.0);
 }
 `;
@@ -846,15 +871,13 @@ void main() {
   float cr_orig = orig.r - yc;
   float cb_orig = orig.b - yc;
 
-  int radius = u_strength > 0.5 ? 3 : 2;
   float sigma_y = 0.04 + 0.14 * u_strength;
   float inv_2s2 = 1.0 / (2.0 * sigma_y * sigma_y);
 
   float wsum = 0.0;
   float cr_acc = 0.0;
   float cb_acc = 0.0;
-  for (int dy_i = -3; dy_i <= 3; dy_i++) {
-    if (dy_i < -radius || dy_i > radius) continue;
+  for (int dy_i = -2; dy_i <= 2; dy_i++) {
     vec2 uv = clamp(v_uv + vec2(0.0, float(dy_i) * u_texel_size.y), vec2(0.0), vec2(1.0));
     vec3 t = texture(u_tmp, uv).rgb;
     float dy = t.x - yc;
@@ -1199,7 +1222,7 @@ export class DarkroomWebGLEngine {
 
   private readonly emptyVao: WebGLVertexArrayObject;
   private readonly progPass1: WebGLProgram;
-  private readonly progBoxDown: WebGLProgram;
+  private readonly progPyrResample: WebGLProgram;
   private readonly progBlur: WebGLProgram;
   private readonly progPass3: WebGLProgram;
   private readonly progPass4: WebGLProgram;
@@ -1233,7 +1256,6 @@ export class DarkroomWebGLEngine {
   private fboC: FboTarget | null = null; // 3rd ping-pong slot for clean chroma denoise V pass
   private finalFbo: FboTarget | null = null;
   private beforeFbo: FboTarget | null = null;
-  private pyrMid: FboTarget | null = null;
   private pyrA: FboTarget | null = null;
   private pyrB: FboTarget | null = null;
   private histFbo: FboTarget | null = null;
@@ -1267,11 +1289,31 @@ export class DarkroomWebGLEngine {
       ? String(gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL))
       : String(gl.getParameter(gl.RENDERER));
 
+    let floatRenderable = Boolean(extFloat);
+    if (floatRenderable) {
+      const probeTex = gl.createTexture();
+      const probeFbo = gl.createFramebuffer();
+      if (probeTex && probeFbo) {
+        gl.bindTexture(gl.TEXTURE_2D, probeTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 4, 4, 0, gl.RGBA, gl.HALF_FLOAT, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, probeFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex, 0);
+        floatRenderable = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.deleteFramebuffer(probeFbo);
+        gl.deleteTexture(probeTex);
+      } else {
+        floatRenderable = false;
+      }
+    }
+
     this.capabilities = {
       webgl2: true,
-      colorBufferFloat: Boolean(extFloat),
+      colorBufferFloat: floatRenderable,
       textureFloatLinear: Boolean(extFloatLinear),
-      degraded: !extFloat,
+      degraded: !floatRenderable,
       maxTextureSize: Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)),
       rendererName,
     };
@@ -1281,7 +1323,7 @@ export class DarkroomWebGLEngine {
     this.emptyVao = vao;
 
     this.progPass1 = this.compileProgram(FULLSCREEN_VS, PASS1_FS, "Pass1");
-    this.progBoxDown = this.compileProgram(FULLSCREEN_VS, BOX_DOWN_FS, "BoxDown");
+    this.progPyrResample = this.compileProgram(FULLSCREEN_VS, PYRAMID_RESAMPLE_FS, "PyrResample");
     this.progBlur = this.compileProgram(FULLSCREEN_VS, BLUR_FS, "Blur256");
     this.progPass3 = this.compileProgram(FULLSCREEN_VS, PASS3_MID_FS, "Pass3Mid");
     this.progPass4 = this.compileProgram(FULLSCREEN_VS, PASS4_LOCAL_LUT_FS, "Pass4LocalLut");
@@ -1359,7 +1401,7 @@ export class DarkroomWebGLEngine {
 
   private createFbo(width: number, height: number, wantFloat: boolean): FboTarget {
     const gl = this.gl;
-    const useFloat = wantFloat && this.capabilities.colorBufferFloat;
+    let useFloat = wantFloat && this.capabilities.colorBufferFloat;
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     // WebGL2 core guarantees GL_LINEAR filtering on RGBA16F textures (no OES_texture_float_linear needed)
@@ -1368,15 +1410,24 @@ export class DarkroomWebGLEngine {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    if (useFloat) {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
-    } else {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    }
-
     const fbo = gl.createFramebuffer()!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+    if (useFloat) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        useFloat = false;
+        this.capabilities.colorBufferFloat = false;
+        this.capabilities.degraded = true;
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      }
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    }
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     return { fbo, tex, width, height, isFloat: useFloat };
   }
@@ -1397,7 +1448,6 @@ export class DarkroomWebGLEngine {
     this.destroyFbo(this.fboC);
     this.destroyFbo(this.finalFbo);
     this.destroyFbo(this.beforeFbo);
-    this.destroyFbo(this.pyrMid);
     this.destroyFbo(this.pyrA);
     this.destroyFbo(this.pyrB);
 
@@ -1407,13 +1457,10 @@ export class DarkroomWebGLEngine {
     this.finalFbo = this.createFbo(w, h, false);
     this.beforeFbo = this.createFbo(w, h, false);
 
-    // Intermediate <=512px FBO for 2-stage box downsampling into fixed 256px pyramid
-    const scale256 = 256 / Math.max(w, h);
-    const pw = Math.max(8, Math.round(w * scale256));
-    const ph = Math.max(8, Math.round(h * scale256));
-    const mw = Math.max(pw, Math.round(w * Math.min(1, 512 / Math.max(w, h))));
-    const mh = Math.max(ph, Math.round(h * Math.min(1, 512 / Math.max(w, h))));
-    this.pyrMid = this.createFbo(mw, mh, true);
+    // Exact 256px long-edge pyramid dimensions matching pipeline.rs:461-472 (short edge lower bound = 1)
+    const PYR_LONG = 256;
+    const pw = w >= h ? PYR_LONG : Math.max(1, Math.round((PYR_LONG * w) / Math.max(h, 1)));
+    const ph = w >= h ? Math.max(1, Math.round((PYR_LONG * h) / Math.max(w, 1))) : PYR_LONG;
     this.pyrA = this.createFbo(pw, ph, true);
     this.pyrB = this.createFbo(pw, ph, true);
     this.beforeRecipeSignature = "";
@@ -1421,7 +1468,7 @@ export class DarkroomWebGLEngine {
 
   /**
    * Upload source image as SRGB8_ALPHA8 (hardware EOTF prior to bilinear filtering!)
-   * with UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE.
+   * with UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE. Clears stale masks from any prior asset.
    */
   public setSourceImage(
     source: HTMLImageElement | HTMLCanvasElement | ImageBitmap,
@@ -1430,6 +1477,9 @@ export class DarkroomWebGLEngine {
     const width = "naturalWidth" in source ? source.naturalWidth : source.width;
     const height = "naturalHeight" in source ? source.naturalHeight : source.height;
 
+    // Clear stale region masks from prior asset immediately so they can never bleed into the new asset
+    this.clearRegionMasks();
+
     if (!this.sourceTex) {
       this.sourceTex = gl.createTexture()!;
     }
@@ -1437,6 +1487,7 @@ export class DarkroomWebGLEngine {
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1522,7 +1573,14 @@ export class DarkroomWebGLEngine {
     if (!lookId) return false;
     if (this.loadedLookId === lookId && this.lutSize >= 2) return true;
 
-    const lut = this.customLuts.get(lookId) ?? buildBuiltinLut3D(lookId, 17);
+    let lut = this.customLuts.get(lookId);
+    if (!lut) {
+      // Never synthesize an identity LUT for unregistered `custom:` or unknown look IDs!
+      if (lookId.startsWith("custom:") || !BUILTIN_LOOK_IDS.has(lookId)) {
+        return false;
+      }
+      lut = buildBuiltinLut3D(lookId, 17);
+    }
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
@@ -1572,6 +1630,7 @@ export class DarkroomWebGLEngine {
 
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 1, 0, gl.RGBA, gl.FLOAT, packed);
     return true;
   }
@@ -1582,67 +1641,52 @@ export class DarkroomWebGLEngine {
     const baseH = rotSwap ? this.sourceWidth : this.sourceHeight;
     const cw = ignoreCrop ? 1.0 : recipe.geometry.crop.width;
     const ch = ignoreCrop ? 1.0 : recipe.geometry.crop.height;
-    const rawW = Math.max(16, Math.round(baseW * cw));
-    const rawH = Math.max(16, Math.round(baseH * ch));
+    const rawW = Math.max(1, Math.round(baseW * cw));
+    const rawH = Math.max(1, Math.round(baseH * ch));
     const maxEdge = Math.max(rawW, rawH);
     if (maxEdge <= 2048) return { w: rawW, h: rawH };
     const s = 2048 / maxEdge;
-    return { w: Math.max(16, Math.round(rawW * s)), h: Math.max(16, Math.round(rawH * s)) };
+    return { w: Math.max(1, Math.round(rawW * s)), h: Math.max(1, Math.round(rawH * s)) };
   }
 
   private runPyramidBlur(sourceFbo: FboTarget): void {
     const gl = this.gl;
-    const pMid = this.pyrMid!;
     const pA = this.pyrA!;
     const pB = this.pyrB!;
 
-    // 2-stage 2x2 box downsample to eliminate 8:1 aliasing on 2048px work images
-    let curSrc = sourceFbo;
-    if (Math.max(sourceFbo.width, sourceFbo.height) > 512) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, pMid.fbo);
-      gl.viewport(0, 0, pMid.width, pMid.height);
-      gl.useProgram(this.progBoxDown);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, curSrc.tex);
-      gl.uniform1i(gl.getUniformLocation(this.progBoxDown, "u_tex"), 0);
-      gl.uniform2f(
-        gl.getUniformLocation(this.progBoxDown, "u_src_texel"),
-        1.0 / curSrc.width,
-        1.0 / curSrc.height,
-      );
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      curSrc = pMid;
-    }
-
+    // Single exact integer-bin area-average resample (or bilinear upsample) matching pipeline.rs:475-516
     gl.bindFramebuffer(gl.FRAMEBUFFER, pA.fbo);
     gl.viewport(0, 0, pA.width, pA.height);
-    gl.useProgram(this.progBoxDown);
+    gl.useProgram(this.progPyrResample);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, curSrc.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progBoxDown, "u_tex"), 0);
-    gl.uniform2f(
-      gl.getUniformLocation(this.progBoxDown, "u_src_texel"),
-      1.0 / curSrc.width,
-      1.0 / curSrc.height,
+    gl.bindTexture(gl.TEXTURE_2D, sourceFbo.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progPyrResample, "u_tex"), 0);
+    gl.uniform2i(
+      gl.getUniformLocation(this.progPyrResample, "u_src_dim"),
+      sourceFbo.width,
+      sourceFbo.height,
     );
+    gl.uniform2i(gl.getUniformLocation(this.progPyrResample, "u_dst_dim"), pA.width, pA.height);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // Horizontal 13-tap Gaussian blur pA -> pB
+    // Horizontal exact normalized 13-tap Gaussian blur pA -> pB
     gl.bindFramebuffer(gl.FRAMEBUFFER, pB.fbo);
     gl.viewport(0, 0, pB.width, pB.height);
     gl.useProgram(this.progBlur);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, pA.tex);
     gl.uniform1i(gl.getUniformLocation(this.progBlur, "u_tex"), 0);
-    gl.uniform2f(gl.getUniformLocation(this.progBlur, "u_dir"), 1.0 / pA.width, 0.0);
+    gl.uniform2i(gl.getUniformLocation(this.progBlur, "u_dim"), pA.width, pA.height);
+    gl.uniform2i(gl.getUniformLocation(this.progBlur, "u_step"), 1, 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // Vertical 13-tap Gaussian blur pB -> pA
+    // Vertical exact normalized 13-tap Gaussian blur pB -> pA
     gl.bindFramebuffer(gl.FRAMEBUFFER, pA.fbo);
     gl.viewport(0, 0, pA.width, pA.height);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, pB.tex);
-    gl.uniform2f(gl.getUniformLocation(this.progBlur, "u_dir"), 0.0, 1.0 / pB.height);
+    gl.uniform2i(gl.getUniformLocation(this.progBlur, "u_dim"), pB.width, pB.height);
+    gl.uniform2i(gl.getUniformLocation(this.progBlur, "u_step"), 0, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
@@ -1966,7 +2010,10 @@ export class DarkroomWebGLEngine {
     gl.uniform1i(gl.getUniformLocation(this.progPass5, "u_tex"), 0);
     gl.uniform2f(gl.getUniformLocation(this.progPass5, "u_texel_size"), 1.0 / w, 1.0 / h);
     gl.uniform1f(gl.getUniformLocation(this.progPass5, "u_aspect"), outAspect);
-    gl.uniform1f(gl.getUniformLocation(this.progPass5, "u_sharpness"), recipe.detail.sharpness);
+    gl.uniform1f(
+      gl.getUniformLocation(this.progPass5, "u_sharpness"),
+      w >= 3 && h >= 3 ? recipe.detail.sharpness : 0.0,
+    );
     gl.uniform1f(
       gl.getUniformLocation(this.progPass5, "u_sharpness_mask"),
       recipe.detail.sharpness_mask,
@@ -2210,13 +2257,18 @@ export class DarkroomWebGLEngine {
     if (this.disposed || !this.hasSource()) {
       throw new Error("当前没有可导出的照片");
     }
+    if (this.capabilities.degraded) {
+      throw new Error(
+        "当前 GPU 缺少可用的浮点渲染缓冲（已降级为 8-bit 预览），已阻止本地光栅导出以防止色带失真；请连接服务端导出全精度成片。",
+      );
+    }
     const dims = this.computeOutputDims(recipe, false);
     let outW = dims.w;
     let outH = dims.h;
     if (maxEdge && Math.max(outW, outH) > maxEdge) {
       const s = maxEdge / Math.max(outW, outH);
-      outW = Math.max(16, Math.round(outW * s));
-      outH = Math.max(16, Math.round(outH * s));
+      outW = Math.max(1, Math.round(outW * s));
+      outH = Math.max(1, Math.round(outH * s));
     }
 
     const canvas = document.createElement("canvas");
@@ -2294,7 +2346,6 @@ export class DarkroomWebGLEngine {
     this.destroyFbo(this.fboC);
     this.destroyFbo(this.finalFbo);
     this.destroyFbo(this.beforeFbo);
-    this.destroyFbo(this.pyrMid);
     this.destroyFbo(this.pyrA);
     this.destroyFbo(this.pyrB);
     this.destroyFbo(this.histFbo);
@@ -2305,7 +2356,7 @@ export class DarkroomWebGLEngine {
     this.clearRegionMasks();
     gl.deleteVertexArray(this.emptyVao);
     gl.deleteProgram(this.progPass1);
-    gl.deleteProgram(this.progBoxDown);
+    gl.deleteProgram(this.progPyrResample);
     gl.deleteProgram(this.progBlur);
     gl.deleteProgram(this.progPass3);
     gl.deleteProgram(this.progPass4);

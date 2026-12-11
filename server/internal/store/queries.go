@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -93,12 +95,12 @@ func (s *Store) CreateUser(ctx context.Context, u User) (User, error) {
 	return u, err
 }
 
-func (s *Store) GetUserByEmail(ctx context.Context, tenantID, email string) (User, error) {
+func (s *Store) GetTenantUserByEmail(ctx context.Context, tenantID, email string) (User, error) {
 	var u User
 	var createdAt string
 	err := s.readDB.QueryRowContext(ctx,
 		`SELECT id, tenant_id, email, display_name, role, password_hash, created_at
-		 FROM users WHERE tenant_id = ? AND email = ?`, tenantID, email,
+		 FROM users WHERE tenant_id = ? AND lower(email) = lower(?)`, tenantID, strings.TrimSpace(email),
 	).Scan(&u.ID, &u.TenantID, &u.Email, &u.DisplayName, &u.Role, &u.PasswordHash, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, ErrNotFound
@@ -108,6 +110,107 @@ func (s *Store) GetUserByEmail(ctx context.Context, tenantID, email string) (Use
 	}
 	u.CreatedAt = parseTS(createdAt)
 	return u, nil
+}
+
+// GetUserByEmail looks up a user by email across tenants for password login.
+func (s *Store) GetUserByEmail(ctx context.Context, email string) (User, error) {
+	var u User
+	var createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, email, display_name, role, password_hash, created_at
+		 FROM users
+		 WHERE lower(email) = lower(?)
+		 ORDER BY CASE WHEN password_hash != '' THEN 0 ELSE 1 END, created_at ASC
+		 LIMIT 1`, strings.TrimSpace(email),
+	).Scan(&u.ID, &u.TenantID, &u.Email, &u.DisplayName, &u.Role, &u.PasswordHash, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return u, ErrNotFound
+	}
+	if err != nil {
+		return u, err
+	}
+	u.CreatedAt = parseTS(createdAt)
+	return u, nil
+}
+
+// EnsureBootstrapAdmin idempotently creates/updates the bootstrap admin tenant and user with passwordHash.
+func (s *Store) EnsureBootstrapAdmin(ctx context.Context, tenantID, email, displayName, passwordHash string, defaultQuota int64) (Tenant, User, error) {
+	if tenantID == "" {
+		tenantID = "ten_default"
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	if displayName == "" {
+		displayName = "Kroma Admin"
+	}
+	if defaultQuota <= 0 {
+		defaultQuota = 10000
+	}
+	now := time.Now().UTC()
+	var ten Tenant
+	var usr User
+
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		resetAt := now.AddDate(0, 1, 0)
+		if _, err := conn.ExecContext(ctx,
+			`INSERT OR IGNORE INTO tenants(id, name, plan, monthly_quota_units, used_quota_units, reserved_quota_units, quota_reset_at, created_at)
+			 VALUES(?,?,?,?,0,0,?,?)`,
+			tenantID, "Kroma Studio", "pro", defaultQuota, ts(resetAt), ts(now),
+		); err != nil {
+			return err
+		}
+		var tReset, tCreated string
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id, name, plan, monthly_quota_units, used_quota_units, reserved_quota_units, quota_reset_at, created_at
+			 FROM tenants WHERE id = ?`, tenantID,
+		).Scan(&ten.ID, &ten.Name, &ten.Plan, &ten.MonthlyQuotaUnits, &ten.UsedQuotaUnits, &ten.ReservedQuotaUnits, &tReset, &tCreated); err != nil {
+			return err
+		}
+		ten.QuotaResetAt = parseTS(tReset)
+		ten.CreatedAt = parseTS(tCreated)
+
+		var existingID, existingCreated string
+		err := conn.QueryRowContext(ctx,
+			`SELECT id, created_at FROM users WHERE tenant_id = ? AND lower(email) = lower(?)`,
+			tenantID, email,
+		).Scan(&existingID, &existingCreated)
+		if errors.Is(err, sql.ErrNoRows) {
+			usr = User{
+				ID:           newID("usr"),
+				TenantID:     tenantID,
+				Email:        email,
+				DisplayName:  displayName,
+				Role:         "owner",
+				PasswordHash: passwordHash,
+				CreatedAt:    now,
+			}
+			_, err = conn.ExecContext(ctx,
+				`INSERT INTO users(id, tenant_id, email, display_name, role, password_hash, created_at)
+				 VALUES(?,?,?,?,?,?,?)`,
+				usr.ID, usr.TenantID, usr.Email, usr.DisplayName, usr.Role, usr.PasswordHash, ts(usr.CreatedAt),
+			)
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE users SET email = ?, password_hash = ?, role = 'owner', display_name = CASE WHEN display_name = '' THEN ? ELSE display_name END
+			 WHERE tenant_id = ? AND id = ?`,
+			email, passwordHash, displayName, tenantID, existingID,
+		); err != nil {
+			return err
+		}
+		var uCreated string
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id, tenant_id, email, display_name, role, password_hash, created_at
+			 FROM users WHERE tenant_id = ? AND id = ?`, tenantID, existingID,
+		).Scan(&usr.ID, &usr.TenantID, &usr.Email, &usr.DisplayName, &usr.Role, &usr.PasswordHash, &uCreated); err != nil {
+			return err
+		}
+		usr.CreatedAt = parseTS(uCreated)
+		return nil
+	})
+	return ten, usr, err
 }
 
 func (s *Store) GetUser(ctx context.Context, tenantID, userID string) (User, error) {
@@ -149,7 +252,7 @@ func (s *Store) LookupSessionByHash(ctx context.Context, tokenHash string) (Sess
 	var expAt, createdAt string
 	err := s.readDB.QueryRowContext(ctx,
 		`SELECT id, tenant_id, user_id, token_hash, expires_at, created_at
-		 FROM sessions WHERE token_hash = ?`, tokenHash,
+		 FROM sessions WHERE token_hash = ? AND revoked_at IS NULL`, tokenHash,
 	).Scan(&sess.ID, &sess.TenantID, &sess.UserID, &sess.TokenHash, &expAt, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sess, ErrNotFound
@@ -159,10 +262,21 @@ func (s *Store) LookupSessionByHash(ctx context.Context, tokenHash string) (Sess
 	}
 	sess.ExpiresAt = parseTS(expAt)
 	sess.CreatedAt = parseTS(createdAt)
-	if time.Now().UTC().After(sess.ExpiresAt) {
+	if !time.Now().UTC().Before(sess.ExpiresAt) {
 		return Session{}, ErrNotFound
 	}
 	return sess, nil
+}
+
+func (s *Store) RevokeSessionByHash(ctx context.Context, tokenHash string) error {
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL`,
+			now, tokenHash,
+		)
+		return err
+	})
 }
 
 func (s *Store) CreateAPIKey(ctx context.Context, k APIKey) (APIKey, error) {
@@ -792,6 +906,220 @@ func (s *Store) GetRevision(ctx context.Context, tenantID, revisionID string) (R
 	return r, nil
 }
 
+// ListLatestRevisions returns the most recent N revisions in chronological ascending order
+// (oldest -> newest) so histories with >100 revisions never truncate the current head.
+func (s *Store) ListLatestRevisions(ctx context.Context, tenantID, assetID string, limit int) ([]Revision, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, asset_id, parent_revision_id, author_type,
+		        recipe_json, layer_meta_json, locked_fields_json, critic_json,
+		        summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
+		 FROM revisions WHERE tenant_id = ? AND asset_id = ?
+		 ORDER BY created_at DESC, rowid DESC LIMIT ?`, tenantID, assetID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Revision, 0)
+	for rows.Next() {
+		var r Revision
+		var conflict int
+		var createdAt string
+		if err := rows.Scan(
+			&r.ID, &r.TenantID, &r.AssetID, &r.ParentRevisionID, &r.AuthorType,
+			&r.RecipeJSON, &r.LayerMetaJSON, &r.LockedFieldsJSON, &r.CriticJSON,
+			&r.Summary, &r.IntentTagsJSON, &r.DiffChipsJSON, &conflict, &createdAt,
+		); err != nil {
+			return nil, err
+		}
+		r.IsBranchConflict = conflict != 0
+		r.CreatedAt = parseTS(createdAt)
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Reverse to chronological ascending order
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
+// AdoptSandboxCandidate atomically validates a sandbox candidate (tenant+asset ownership, non-expired,
+// critic verdict PASS/WARN, optional optimistic expectedHeadID), creates a variant revision, and advances head.
+func (s *Store) AdoptSandboxCandidate(ctx context.Context, tenantID, assetID, candidateID, expectedHeadID string) (Revision, error) {
+	now := time.Now().UTC()
+	var rev Revision
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var cand SandboxCandidate
+		var expAt, createdAt string
+		err := conn.QueryRowContext(ctx,
+			`SELECT id, tenant_id, run_id, asset_id, label, style_hint, recipe_json, critic_json,
+			        region_stats_json, diff_chips_json, blocked_locked_fields_json, clamped_fields_json,
+			        preview_key, compare_key, expires_at, created_at
+			 FROM sandbox_candidates WHERE tenant_id = ? AND id = ?`, tenantID, candidateID,
+		).Scan(
+			&cand.ID, &cand.TenantID, &cand.RunID, &cand.AssetID, &cand.Label, &cand.StyleHint, &cand.RecipeJSON, &cand.CriticJSON,
+			&cand.RegionStatsJSON, &cand.DiffChipsJSON, &cand.BlockedLockedFieldsJSON, &cand.ClampedFieldsJSON,
+			&cand.PreviewKey, &cand.CompareKey, &expAt, &createdAt,
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if cand.AssetID != assetID {
+			return ErrNotFound
+		}
+		cand.ExpiresAt = parseTS(expAt)
+		if !now.Before(cand.ExpiresAt) {
+			return ErrCandidateExpired
+		}
+		var crit struct {
+			Verdict string `json:"verdict"`
+		}
+		if err := json.Unmarshal([]byte(cand.CriticJSON), &crit); err != nil || (crit.Verdict != "PASS" && crit.Verdict != "WARN") {
+			return ErrCandidateRejected
+		}
+
+		var currentHead, assetLocks string
+		err = conn.QueryRowContext(ctx,
+			`SELECT head_revision_id, locked_fields_json FROM assets WHERE tenant_id = ? AND id = ?`,
+			tenantID, assetID,
+		).Scan(&currentHead, &assetLocks)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if expectedHeadID != "" && currentHead != expectedHeadID {
+			return ErrHeadConflict{ExpectedHeadID: expectedHeadID, CurrentHeadID: currentHead}
+		}
+
+		diffChips := cand.DiffChipsJSON
+		if diffChips == "" {
+			diffChips = "[]"
+		}
+		if assetLocks == "" {
+			assetLocks = "[]"
+		}
+		summary := "采纳方案 " + cand.Label
+		if strings.TrimSpace(cand.Label) == "" {
+			summary = "采纳沙箱候选"
+		}
+		rev = Revision{
+			ID:               newID("rev"),
+			TenantID:         tenantID,
+			AssetID:          assetID,
+			ParentRevisionID: currentHead,
+			AuthorType:       "variant",
+			RecipeJSON:       cand.RecipeJSON,
+			LayerMetaJSON:    "{}",
+			LockedFieldsJSON: assetLocks,
+			CriticJSON:       cand.CriticJSON,
+			Summary:          summary,
+			IntentTagsJSON:   "[]",
+			DiffChipsJSON:    diffChips,
+			CreatedAt:        now,
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO revisions(
+				id, tenant_id, asset_id, parent_revision_id, author_type,
+				recipe_json, layer_meta_json, locked_fields_json, critic_json,
+				summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?)`,
+			rev.ID, rev.TenantID, rev.AssetID, rev.ParentRevisionID, rev.AuthorType,
+			rev.RecipeJSON, rev.LayerMetaJSON, rev.LockedFieldsJSON, rev.CriticJSON,
+			rev.Summary, rev.IntentTagsJSON, rev.DiffChipsJSON, ts(rev.CreatedAt),
+		); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx,
+			`UPDATE assets SET head_revision_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+			rev.ID, ts(now), tenantID, assetID,
+		)
+		return err
+	})
+	return rev, err
+}
+
+// MarkInterruptedJobsFailed marks stale queued/running agent runs and export jobs from a prior crash
+// as failed and releases any orphaned quota reservations atomically on startup.
+func (s *Store) MarkInterruptedJobsFailed(ctx context.Context) (runsAffected int64, exportsAffected int64, err error) {
+	now := ts(time.Now().UTC())
+	const msg = "interrupted by server restart"
+	err = s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		// Release orphaned quota reservations belonging to interrupted runs first.
+		rows, err := conn.QueryContext(ctx,
+			`SELECT q.id, q.tenant_id, q.reserved_units
+			 FROM quota_reservations q
+			 JOIN agent_runs r ON r.id = q.run_id AND r.tenant_id = q.tenant_id
+			 WHERE q.status = 'reserved' AND r.status IN ('queued', 'running')`,
+		)
+		if err != nil {
+			return err
+		}
+		type qrec struct {
+			id, tenantID string
+			reserved     int64
+		}
+		var orphaned []qrec
+		for rows.Next() {
+			var q qrec
+			if err := rows.Scan(&q.id, &q.tenantID, &q.reserved); err != nil {
+				rows.Close()
+				return err
+			}
+			orphaned = append(orphaned, q)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, q := range orphaned {
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE quota_reservations SET status = 'released', actual_units = 0, settled_at = ? WHERE tenant_id = ? AND id = ?`,
+				now, q.tenantID, q.id,
+			); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE tenants SET reserved_quota_units = MAX(0, reserved_quota_units - ?) WHERE id = ?`,
+				q.reserved, q.tenantID,
+			); err != nil {
+				return err
+			}
+		}
+
+		resRuns, err := conn.ExecContext(ctx,
+			`UPDATE agent_runs SET status = 'failed', error_msg = ?, updated_at = ?
+			 WHERE status IN ('queued', 'running')`,
+			msg, now,
+		)
+		if err != nil {
+			return err
+		}
+		runsAffected, _ = resRuns.RowsAffected()
+
+		resExp, err := conn.ExecContext(ctx,
+			`UPDATE export_jobs SET status = 'failed', error_msg = ?, updated_at = ?
+			 WHERE status IN ('pending', 'queued', 'running')`,
+			msg, now,
+		)
+		if err != nil {
+			return err
+		}
+		exportsAffected, _ = resExp.RowsAffected()
+		return nil
+	})
+	return runsAffected, exportsAffected, err
+}
+
 // ListRevisions returns revisions in chronological order (oldest -> newest) so the Revision DAG
 // renders naturally from v0 original to current head.
 func (s *Store) ListRevisions(ctx context.Context, tenantID, assetID string, limit int) ([]Revision, error) {
@@ -1342,15 +1670,71 @@ func (s *Store) GetBatch(ctx context.Context, tenantID, batchID string) (Batch, 
 func (s *Store) UpdateBatchClusters(ctx context.Context, tenantID, batchID, clustersJSON string, items []BatchItem) error {
 	now := ts(time.Now().UTC())
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx,
-			`UPDATE batches SET clusters_json = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
-			clustersJSON, now, tenantID, batchID,
+		var exists string
+		err := conn.QueryRowContext(ctx,
+			`SELECT id FROM batches WHERE tenant_id = ? AND id = ?`, tenantID, batchID,
+		).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+
+		// Validate complete, unique member set and anchor membership inside the write transaction.
+		rows, err := conn.QueryContext(ctx,
+			`SELECT asset_id FROM batch_items WHERE tenant_id = ? AND batch_id = ?`,
+			tenantID, batchID,
 		)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
+		existingAssets := make(map[string]struct{})
+		for rows.Next() {
+			var aid string
+			if err := rows.Scan(&aid); err != nil {
+				rows.Close()
+				return err
+			}
+			existingAssets[aid] = struct{}{}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		seen := make(map[string]struct{}, len(items))
+		clusterAnchors := make(map[string]int)
+		clusterMembers := make(map[string]int)
+		for _, it := range items {
+			if it.AssetID == "" || it.ClusterID == "" {
+				return fmt.Errorf("%w: empty asset_id or cluster_id", ErrInvalidBatchClusters)
+			}
+			if _, ok := existingAssets[it.AssetID]; !ok {
+				return fmt.Errorf("%w: unknown asset_id %s", ErrInvalidBatchClusters, it.AssetID)
+			}
+			if _, dup := seen[it.AssetID]; dup {
+				return fmt.Errorf("%w: duplicate asset_id %s", ErrInvalidBatchClusters, it.AssetID)
+			}
+			seen[it.AssetID] = struct{}{}
+			clusterMembers[it.ClusterID]++
+			if it.IsAnchor {
+				clusterAnchors[it.ClusterID]++
+			}
+		}
+		if len(seen) != len(existingAssets) {
+			return fmt.Errorf("%w: expected %d batch assets, got %d", ErrInvalidBatchClusters, len(existingAssets), len(seen))
+		}
+		for cid := range clusterMembers {
+			if clusterAnchors[cid] != 1 {
+				return fmt.Errorf("%w: cluster %s must have exactly 1 anchor within its members (got %d)", ErrInvalidBatchClusters, cid, clusterAnchors[cid])
+			}
+		}
+
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE batches SET clusters_json = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+			clustersJSON, now, tenantID, batchID,
+		); err != nil {
+			return err
 		}
 		for _, it := range items {
 			if _, err := conn.ExecContext(ctx,
@@ -1364,6 +1748,79 @@ func (s *Store) UpdateBatchClusters(ctx context.Context, tenantID, batchID, clus
 		}
 		return nil
 	})
+}
+
+// CommitBatchItemPropagation atomically commits a propagated target revision (with optimistic expectedHeadID)
+// and updates the corresponding batch_items row in a single write transaction.
+func (s *Store) CommitBatchItemPropagation(ctx context.Context, tenantID, batchID string, rev Revision, expectedHeadID string, bi BatchItem) (Revision, error) {
+	now := time.Now().UTC()
+	if rev.ID == "" {
+		rev.ID = newID("rev")
+	}
+	if rev.LayerMetaJSON == "" {
+		rev.LayerMetaJSON = "{}"
+	}
+	if rev.LockedFieldsJSON == "" {
+		rev.LockedFieldsJSON = "[]"
+	}
+	if rev.IntentTagsJSON == "" {
+		rev.IntentTagsJSON = "[]"
+	}
+	if rev.DiffChipsJSON == "" {
+		rev.DiffChipsJSON = "[]"
+	}
+	rev.TenantID = tenantID
+	rev.CreatedAt = now
+
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var currentHead string
+		err := conn.QueryRowContext(ctx,
+			`SELECT head_revision_id FROM assets WHERE tenant_id = ? AND id = ?`,
+			tenantID, rev.AssetID,
+		).Scan(&currentHead)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if expectedHeadID != "" && currentHead != expectedHeadID {
+			return ErrHeadConflict{ExpectedHeadID: expectedHeadID, CurrentHeadID: currentHead}
+		}
+		if rev.ParentRevisionID == "" {
+			rev.ParentRevisionID = currentHead
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO revisions(
+				id, tenant_id, asset_id, parent_revision_id, author_type,
+				recipe_json, layer_meta_json, locked_fields_json, critic_json,
+				summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			rev.ID, rev.TenantID, rev.AssetID, rev.ParentRevisionID, rev.AuthorType,
+			rev.RecipeJSON, rev.LayerMetaJSON, rev.LockedFieldsJSON, rev.CriticJSON,
+			rev.Summary, rev.IntentTagsJSON, rev.DiffChipsJSON, boolToInt(rev.IsBranchConflict), ts(rev.CreatedAt),
+		); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE assets SET head_revision_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+			rev.ID, ts(now), tenantID, rev.AssetID,
+		); err != nil {
+			return err
+		}
+		bi.AppliedRevisionID = rev.ID
+		_, err = conn.ExecContext(ctx,
+			`UPDATE batch_items
+			 SET anchor_revision_id = ?, applied_revision_id = ?, delta_ev = ?, delta_cct = ?,
+			     deviation_score = ?, is_outlier = ?, preview_key = ?, critic_json = ?, status = ?, updated_at = ?
+			 WHERE tenant_id = ? AND batch_id = ? AND asset_id = ?`,
+			bi.AnchorRevisionID, bi.AppliedRevisionID, bi.DeltaEV, bi.DeltaCCT,
+			bi.DeviationScore, boolToInt(bi.IsOutlier), bi.PreviewKey, bi.CriticJSON, bi.Status, ts(now),
+			tenantID, batchID, bi.AssetID,
+		)
+		return err
+	})
+	return rev, err
 }
 
 func (s *Store) UpdateBatchItemPropagation(ctx context.Context, tenantID, batchID string, it BatchItem) error {

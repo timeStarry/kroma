@@ -374,6 +374,19 @@ export function clamp(value: number, min: number, max: number): number {
   return value < min ? min : value > max ? max : value;
 }
 
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+/**
+ * Strict finite decimal parser for inline darkroom numeric inputs.
+ * Rejects scientific notation (`1e2`), locale commas (`1,5`), multiple dots (`1.2.3`), etc.
+ */
+export function parseStrictSliderNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!STRICT_DECIMAL_RE.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function asNum(v: unknown, fallback: number): number {
   return typeof v === "number" && Number.isFinite(v) ? v : fallback;
 }

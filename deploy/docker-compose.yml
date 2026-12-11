@@ -17,10 +17,10 @@ services:
     ports:
       # Public/app port (fronted by edge proxy or Tailnet)
       - "127.0.0.1:8090:8090"
-      - "100.99.0.5:8090:8090"
+      - "${KROMA_BIND_IP:-100.99.0.5}:8090:8090"
       # Internal ops & Prometheus port (strictly loopback + Tailnet only, NEVER 0.0.0.0)
       - "127.0.0.1:18092:18092"
-      - "100.99.0.5:18092:18092"
+      - "${KROMA_BIND_IP:-100.99.0.5}:18092:18092"
     volumes:
       - kroma_data:/app/data
     logging:

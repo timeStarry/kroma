@@ -82,16 +82,59 @@ impl Lut3D {
         self.data[(b * self.size + g) * self.size + r]
     }
 
+    /// Validate grid size, strict positive finite domain bounds, and finiteness of every node.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            ALLOWED_LUT_SIZES.contains(&self.size),
+            "E_LIMIT: LUT_3D_SIZE {} is not in allowed set {{17, 33, 65}}",
+            self.size
+        );
+        let expected = self.size * self.size * self.size;
+        ensure!(
+            self.data.len() == expected,
+            "E_INVALID: Expected {expected} RGB entries for {}^3 LUT, found {}",
+            self.size,
+            self.data.len()
+        );
+        for c in 0..3 {
+            let lo = self.domain_min[c];
+            let hi = self.domain_max[c];
+            let span = hi - lo;
+            ensure!(
+                lo.is_finite() && hi.is_finite() && hi > lo && span.is_finite() && span > 0.0,
+                "E_INVALID: DOMAIN_MAX[{c}] ({hi}) must be strictly greater than DOMAIN_MIN[{c}] ({lo}) with finite span"
+            );
+        }
+        for (i, node) in self.data.iter().enumerate() {
+            ensure!(
+                node[0].is_finite() && node[1].is_finite() && node[2].is_finite(),
+                "E_INVALID: Non-finite float value in LUT node {i}"
+            );
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn normalize_axis(v: f32, lo: f32, hi: f32) -> f32 {
+        let span = hi - lo;
+        if !span.is_finite() || span <= 0.0 {
+            return 0.0;
+        }
+        let t = (v - lo) / span;
+        if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     /// Strict 6-simplex tetrahedral interpolation in sRGB `[0, 1]^3` domain.
     /// Matches `web/src/engine/webgl.ts` GLSL `sampleLutTetrahedral` identically.
     #[inline]
     pub fn sample_tetrahedral(&self, r: f32, g: f32, b: f32) -> [f32; 3] {
-        let nr = ((r - self.domain_min[0]) / (self.domain_max[0] - self.domain_min[0]).max(1e-6))
-            .clamp(0.0, 1.0);
-        let ng = ((g - self.domain_min[1]) / (self.domain_max[1] - self.domain_min[1]).max(1e-6))
-            .clamp(0.0, 1.0);
-        let nb = ((b - self.domain_min[2]) / (self.domain_max[2] - self.domain_min[2]).max(1e-6))
-            .clamp(0.0, 1.0);
+        let nr = Self::normalize_axis(r, self.domain_min[0], self.domain_max[0]);
+        let ng = Self::normalize_axis(g, self.domain_min[1], self.domain_max[1]);
+        let nb = Self::normalize_axis(b, self.domain_min[2], self.domain_max[2]);
 
         let max_idx = (self.size - 1) as f32;
         let sr = nr * max_idx;
@@ -216,8 +259,8 @@ pub fn parse_cube_bytes(bytes: &[u8]) -> Result<Lut3D> {
 
     let mut title = "Custom Look".to_owned();
     let mut size: Option<usize> = None;
-    let mut domain_min = [0.0_f32; 3];
-    let mut domain_max = [1.0_f32; 3];
+    let mut domain_min: Option<[f32; 3]> = None;
+    let mut domain_max: Option<[f32; 3]> = None;
     let mut data: Vec<[f32; 3]> = Vec::new();
 
     for raw_line in text.lines() {
@@ -232,10 +275,17 @@ pub fn parse_cube_bytes(bytes: &[u8]) -> Result<Lut3D> {
             }
             continue;
         }
-        if line.starts_with("LUT_1D_SIZE") {
-            bail!("E_INVALID: 1D .cube LUTs are not supported; expected LUT_3D_SIZE");
+        if line.starts_with("LUT_1D_SIZE") || line.starts_with("LUT_1D_INPUT_RANGE") {
+            bail!("E_INVALID: 1D .cube LUT directives are not supported; expected LUT_3D_SIZE");
+        }
+        if line.starts_with("LUT_3D_INPUT_RANGE") {
+            bail!("E_INVALID: Unsupported LUT_3D_INPUT_RANGE directive in .cube LUT");
         }
         if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
+            ensure!(
+                size.is_none(),
+                "E_INVALID: Duplicate LUT_3D_SIZE header in .cube file"
+            );
             let parsed: usize = rest
                 .trim()
                 .parse()
@@ -249,14 +299,26 @@ pub fn parse_cube_bytes(bytes: &[u8]) -> Result<Lut3D> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("DOMAIN_MIN") {
-            domain_min = parse_rgb_triple(rest)?;
+            ensure!(
+                domain_min.is_none(),
+                "E_INVALID: Duplicate DOMAIN_MIN header in .cube file"
+            );
+            domain_min = Some(parse_rgb_triple(rest)?);
             continue;
         }
         if let Some(rest) = line.strip_prefix("DOMAIN_MAX") {
-            domain_max = parse_rgb_triple(rest)?;
+            ensure!(
+                domain_max.is_none(),
+                "E_INVALID: Duplicate DOMAIN_MAX header in .cube file"
+            );
+            domain_max = Some(parse_rgb_triple(rest)?);
             continue;
         }
-        // Skip optional metadata keywords (e.g. LUT_3D_INPUT_RANGE)
+        // Reject unknown LUT_* directives rather than silently ignoring them.
+        if line.starts_with("LUT_") {
+            bail!("E_INVALID: Unsupported directive in .cube LUT: {line}");
+        }
+        // Skip benign non-LUT metadata headers if present.
         if line.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
             continue;
         }
@@ -265,26 +327,15 @@ pub fn parse_cube_bytes(bytes: &[u8]) -> Result<Lut3D> {
     }
 
     let size = size.context("E_INVALID: Missing LUT_3D_SIZE header in .cube file")?;
-    for c in 0..3 {
-        ensure!(
-            domain_max[c] > domain_min[c],
-            "E_INVALID: DOMAIN_MAX must be strictly greater than DOMAIN_MIN"
-        );
-    }
-    let expected = size * size * size;
-    ensure!(
-        data.len() == expected,
-        "E_INVALID: Expected {expected} RGB entries for {size}^3 LUT, found {}",
-        data.len()
-    );
-
-    Ok(Lut3D {
+    let lut = Lut3D {
         title,
         size,
-        domain_min,
-        domain_max,
+        domain_min: domain_min.unwrap_or([0.0, 0.0, 0.0]),
+        domain_max: domain_max.unwrap_or([1.0, 1.0, 1.0]),
         data,
-    })
+    };
+    lut.validate()?;
+    Ok(lut)
 }
 
 fn parse_rgb_triple(line: &str) -> Result<[f32; 3]> {
@@ -904,5 +955,43 @@ mod tests {
         let huge = vec![b' '; MAX_CUBE_BYTES + 16];
         let err = parse_cube_bytes(&huge).unwrap_err();
         assert!(err.to_string().contains("E_LIMIT"));
+
+        // Explicitly reject unsupported LUT_3D_INPUT_RANGE
+        let with_input_range = format!("LUT_3D_INPUT_RANGE 0.0 2.0\n{text}");
+        let range_err = parse_cube_bytes(with_input_range.as_bytes()).unwrap_err();
+        assert!(
+            range_err.to_string().contains("E_INVALID")
+                && range_err.to_string().contains("LUT_3D_INPUT_RANGE"),
+            "unexpected error: {range_err}"
+        );
+
+        // Reject degenerate/inverted DOMAIN_MAX <= DOMAIN_MIN
+        let bad_domain = text
+            .replace(
+                "DOMAIN_MIN 0.000000 0.000000 0.000000",
+                "DOMAIN_MIN 0.500000 0.000000 0.000000",
+            )
+            .replace(
+                "DOMAIN_MAX 1.000000 1.000000 1.000000",
+                "DOMAIN_MAX 0.500000 1.000000 1.000000",
+            );
+        let dom_err = parse_cube_bytes(bad_domain.as_bytes()).unwrap_err();
+        assert!(
+            dom_err.to_string().contains("E_INVALID"),
+            "unexpected domain error: {dom_err}"
+        );
+
+        // Narrow valid domain span (< 1e-6) must normalize accurately without 1e-6 clamping distortion
+        let mut narrow = Lut3D::identity(17).unwrap();
+        narrow.domain_min = [0.0, 0.0, 0.0];
+        narrow.domain_max = [1e-7, 1e-7, 1e-7];
+        narrow.validate().unwrap();
+        let mid = narrow.sample_tetrahedral(0.5e-7, 0.5e-7, 0.5e-7);
+        for (ch, &val) in mid.iter().enumerate() {
+            assert!(
+                (val - 0.5).abs() < 1e-5,
+                "narrow domain sample drifted on ch {ch}: {val}"
+            );
+        }
     }
 }

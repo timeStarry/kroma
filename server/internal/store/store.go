@@ -3,12 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -20,7 +20,6 @@ import (
 type Store struct {
 	writeDB *sql.DB
 	readDB  *sql.DB
-	writeMu sync.Mutex
 }
 
 // Open initializes the SQLite WAL dual-pool with connection-level PRAGMAs injected in the DSN,
@@ -114,12 +113,9 @@ func (s *Store) ReadDB() *sql.DB { return s.readDB }
 // WriteDB exposes write DB handle for diagnostics in tests.
 func (s *Store) WriteDB() *sql.DB { return s.writeDB }
 
-// withWriteTx acquires the single write connection and runs fn inside a true BEGIN IMMEDIATE transaction.
-// Never perform network I/O or Rust engine IPC inside fn.
+// withWriteTx acquires the single write connection (serialized & context-cancelable via writeDB MaxOpenConns=1)
+// and runs fn inside a true BEGIN IMMEDIATE transaction. Never perform network I/O or Rust engine IPC inside fn.
 func (s *Store) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
 	conn, err := s.writeDB.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire write conn: %w", err)
@@ -135,7 +131,15 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) error) 
 		if !committed {
 			rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			_, _ = conn.ExecContext(rbCtx, `ROLLBACK`)
+			if _, rbErr := conn.ExecContext(rbCtx, `ROLLBACK`); rbErr != nil {
+				// Discard a broken connection whose rollback failed so it never leaks an open transaction back into the pool.
+				_ = conn.Raw(func(dc any) error {
+					if closer, ok := dc.(driver.Conn); ok {
+						_ = closer.Close()
+					}
+					return driver.ErrBadConn
+				})
+			}
 		}
 	}()
 
@@ -163,6 +167,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		// Idempotent incremental migrations for pre-existing databases
 		incremental := []string{
 			`ALTER TABLE assets ADD COLUMN asset_role TEXT NOT NULL DEFAULT 'photo'`,
+			`ALTER TABLE sessions ADD COLUMN revoked_at TEXT`,
 		}
 		for _, alt := range incremental {
 			if _, err := conn.ExecContext(ctx, alt); err != nil {
@@ -173,6 +178,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_assets_tenant_role ON assets(tenant_id, project_id, asset_role, created_at DESC)`); err != nil {
 			return fmt.Errorf("create idx_assets_tenant_role: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)`); err != nil {
+			return fmt.Errorf("create idx_users_email: %w", err)
 		}
 		return nil
 	})
@@ -215,6 +223,7 @@ var schemaStatements = []string{
 		user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		token_hash TEXT NOT NULL UNIQUE,
 		expires_at TEXT NOT NULL,
+		revoked_at TEXT,
 		created_at TEXT NOT NULL
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_sessions_tenant ON sessions(tenant_id, user_id);`,

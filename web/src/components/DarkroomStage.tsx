@@ -109,8 +109,8 @@ export function DarkroomStage(props: DarkroomStageProps) {
   const [dragOver, setDragOver] = createSignal(false);
   let stageViewportRef: HTMLDivElement | undefined;
   let stageUploadInputRef: HTMLInputElement | undefined;
-  let draggingPan = false;
-  let draggingWipe = false;
+  let panPointerId: number | null = null;
+  let wipePointerId: number | null = null;
   let panStartX = 0;
   let panStartY = 0;
   let panOriginX = 0;
@@ -260,9 +260,9 @@ export function DarkroomStage(props: DarkroomStageProps) {
         }}
         onPointerDown={(e) => {
           if (!props.hasAsset || props.multiUpMode !== "off" || props.cropMode) return;
-          if (draggingWipe) return;
+          if (wipePointerId !== null || panPointerId !== null) return;
           if (props.zoom > 1.01 && e.button === 0) {
-            draggingPan = true;
+            panPointerId = e.pointerId;
             panStartX = e.clientX;
             panStartY = e.clientY;
             panOriginX = props.panX;
@@ -271,9 +271,9 @@ export function DarkroomStage(props: DarkroomStageProps) {
           }
         }}
         onPointerMove={(e) => {
-          if (draggingWipe) {
+          if (wipePointerId === e.pointerId) {
             updateWipeFromPointer(e.clientX, e.clientY);
-          } else if (draggingPan) {
+          } else if (panPointerId === e.pointerId) {
             const dpr = Math.min(window.devicePixelRatio || 1, 2);
             const dx = (e.clientX - panStartX) * dpr;
             const dy = (panStartY - e.clientY) * dpr;
@@ -281,15 +281,24 @@ export function DarkroomStage(props: DarkroomStageProps) {
           }
         }}
         onPointerUp={(e) => {
-          draggingWipe = false;
-          if (draggingPan) {
-            draggingPan = false;
+          if (wipePointerId === e.pointerId) wipePointerId = null;
+          if (panPointerId === e.pointerId) {
+            panPointerId = null;
             try {
-              e.currentTarget.releasePointerCapture(e.pointerId);
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
             } catch {
               // ignore
             }
           }
+        }}
+        onPointerCancel={(e) => {
+          if (wipePointerId === e.pointerId) wipePointerId = null;
+          if (panPointerId === e.pointerId) panPointerId = null;
+        }}
+        onLostPointerCapture={() => {
+          panPointerId = null;
         }}
       >
         {/* Single Persistent WebGL2 Canvas */}
@@ -371,19 +380,35 @@ export function DarkroomStage(props: DarkroomStageProps) {
               class="kr-wipe-handle"
               aria-label="拖动分屏对比线"
               onPointerDown={(e) => {
+                if (e.button !== 0 || wipePointerId !== null) return;
                 e.stopPropagation();
-                draggingWipe = true;
+                wipePointerId = e.pointerId;
                 e.currentTarget.setPointerCapture(e.pointerId);
               }}
               onPointerMove={(e) => {
-                if (!draggingWipe) return;
+                if (wipePointerId !== e.pointerId) return;
                 e.stopPropagation();
                 updateWipeFromPointer(e.clientX, e.clientY);
               }}
               onPointerUp={(e) => {
-                draggingWipe = false;
+                if (wipePointerId !== e.pointerId) return;
+                wipePointerId = null;
                 e.stopPropagation();
-                e.currentTarget.releasePointerCapture(e.pointerId);
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // ignore
+                }
+              }}
+              onPointerCancel={(e) => {
+                if (wipePointerId !== e.pointerId) return;
+                wipePointerId = null;
+                e.stopPropagation();
+              }}
+              onLostPointerCapture={() => {
+                wipePointerId = null;
               }}
             >
               <SwapIcon size={12} />
@@ -629,8 +654,13 @@ export function DarkroomStage(props: DarkroomStageProps) {
             classList={{ "is-active": props.showOriginalHold }}
             disabled={!props.hasAsset}
             title="按住查看原片 (\)"
-            onPointerDown={() => props.onSetOriginalHold(true)}
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              props.onSetOriginalHold(true);
+            }}
             onPointerUp={() => props.onSetOriginalHold(false)}
+            onPointerCancel={() => props.onSetOriginalHold(false)}
+            onLostPointerCapture={() => props.onSetOriginalHold(false)}
             onPointerLeave={() => {
               if (props.showOriginalHold) props.onSetOriginalHold(false);
             }}

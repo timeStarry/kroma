@@ -36,6 +36,8 @@ export function ToneCurve(props: ToneCurveProps) {
   const [selectedIndex, setSelectedIndex] = createSignal(0);
   let canvasRef: HTMLCanvasElement | undefined;
   let dragIndex = -1;
+  let activePointerId: number | null = null;
+  const MIN_X_GAP = 0.015;
 
   const activePoints = (): CurvePoint[] => {
     const pts = props.value[channel()];
@@ -298,7 +300,7 @@ export function ToneCurve(props: ToneCurveProps) {
             }
           }}
           onPointerDown={(e) => {
-            if (props.disabled || e.button !== 0) return;
+            if (props.disabled || e.button !== 0 || activePointerId !== null) return;
             const [nx, ny] = toNorm(e);
             const pts = activePoints().map((p): CurvePoint => [p[0], p[1]]);
             const hit = findHitPoint(nx, ny, pts);
@@ -306,28 +308,68 @@ export function ToneCurve(props: ToneCurveProps) {
               dragIndex = hit;
               setSelectedIndex(hit);
             } else if (pts.length < 16) {
-              pts.push([nx, ny]);
-              pts.sort((a, b) => a[0] - b[0]);
-              dragIndex = pts.findIndex((p) => p[0] === nx && p[1] === ny);
-              setSelectedIndex(dragIndex);
-              setChannelPoints(pts);
+              // Enforce strict >= 0.015 X-spacing & keep endpoints locked at x=0 and x=1
+              const insertX = clamp(nx, MIN_X_GAP, 1 - MIN_X_GAP);
+              const tooClose = pts.findIndex((p) => Math.abs(p[0] - insertX) < MIN_X_GAP);
+              if (tooClose !== -1) {
+                dragIndex = tooClose;
+                setSelectedIndex(tooClose);
+              } else {
+                pts.push([insertX, ny]);
+                pts.sort((a, b) => a[0] - b[0]);
+                dragIndex = pts.findIndex((p) => p[0] === insertX && p[1] === ny);
+                setSelectedIndex(dragIndex);
+                setChannelPoints(pts);
+              }
             }
-            e.currentTarget.setPointerCapture(e.pointerId);
+            if (dragIndex !== -1) {
+              activePointerId = e.pointerId;
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }
             draw();
           }}
           onPointerMove={(e) => {
-            if (dragIndex === -1 || props.disabled) return;
+            if (dragIndex === -1 || activePointerId !== e.pointerId || props.disabled) return;
             const [nx, ny] = toNorm(e);
             const pts = activePoints().map((p): CurvePoint => [p[0], p[1]]);
-            const minX = dragIndex === 0 ? 0 : pts[dragIndex - 1][0] + 0.015;
-            const maxX = dragIndex === pts.length - 1 ? 1 : pts[dragIndex + 1][0] - 0.015;
-            pts[dragIndex] = [clamp(nx, minX, maxX), ny];
+            if (dragIndex === 0) {
+              // Lock black-point endpoint strictly at x = 0
+              pts[0] = [0, ny];
+            } else if (dragIndex === pts.length - 1) {
+              // Lock white-point endpoint strictly at x = 1
+              pts[dragIndex] = [1, ny];
+            } else {
+              const minX = pts[dragIndex - 1][0] + MIN_X_GAP;
+              const maxX = pts[dragIndex + 1][0] - MIN_X_GAP;
+              pts[dragIndex] = [clamp(nx, minX, maxX), ny];
+            }
             setChannelPoints(pts);
           }}
           onPointerUp={(e) => {
-            if (dragIndex === -1) return;
+            if (dragIndex === -1 || activePointerId !== e.pointerId) return;
             dragIndex = -1;
-            e.currentTarget.releasePointerCapture(e.pointerId);
+            activePointerId = null;
+            try {
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            } catch {
+              // ignore
+            }
+            props.onCommit?.();
+            draw();
+          }}
+          onPointerCancel={(e) => {
+            if (dragIndex === -1 || activePointerId !== e.pointerId) return;
+            dragIndex = -1;
+            activePointerId = null;
+            props.onCommit?.();
+            draw();
+          }}
+          onLostPointerCapture={() => {
+            if (dragIndex === -1 && activePointerId === null) return;
+            dragIndex = -1;
+            activePointerId = null;
             props.onCommit?.();
             draw();
           }}

@@ -23,22 +23,9 @@ export interface LocalAgentResult {
   recipe?: EditRecipe;
   variants?: VariantCandidate[];
   blockedLockedFields: string[];
-  critic: CriticReport;
+  critic: CriticReport | null;
   diffChips: DiffChip[];
   toolSteps: { name: string; detail: string; ms: number }[];
-}
-
-function makeCritic(score: number, verdict: "PASS" | "WARN" | "FAIL" = "PASS"): CriticReport {
-  return {
-    verdict,
-    score,
-    checks: [
-      { name: "highlight_clip", status: "PASS", value: 0.4, threshold: 1.8, message: "高光余量健康" },
-      { name: "shadow_crush", status: "PASS", value: 1.1, threshold: 5.0, message: "暗部层次完整" },
-      { name: "skin_locus", status: "PASS", value: 4.2, threshold: 12.0, message: "肤色色相在自然区间" },
-      { name: "gamut_oversat", status: "PASS", value: 0.3, threshold: 2.5, message: "无单通道色域溢出" },
-    ],
-  };
 }
 
 export function runLocalDeterministicAgent(
@@ -105,7 +92,7 @@ export function runLocalDeterministicAgent(
         label: spec.label,
         style_hint: spec.hint,
         recipe: guarded,
-        critic: makeCritic(95 - idx * 2, "PASS"),
+        critic: null,
         diff_chips: diffRecipes(baseRecipe, guarded, BUILTIN_LOOKS),
       };
     });
@@ -115,11 +102,11 @@ export function runLocalDeterministicAgent(
       summary: "已生成 3 组差异化调色方案，按键盘 1/2/3 可在舞台瞬切预览，确认后点击「采用并提交分支」。",
       variants,
       blockedLockedFields: [...blockedAll],
-      critic: makeCritic(95, "PASS"),
+      critic: null,
       diffChips: [],
       toolSteps: [
         { name: "PRE_PERCEIVE", detail: "光学统计与语义区域载入完成", ms: 18 },
-        { name: "generate_variants", detail: "并行构建 3 组候选配方并执行物理 Critic 门禁", ms: 42 },
+        { name: "generate_variants", detail: "并行构建 3 组候选配方（离线预览模式未执行服务端 Critic）", ms: 42 },
       ],
     };
   }
@@ -262,7 +249,7 @@ export function runLocalDeterministicAgent(
     summary,
     recipe: guarded,
     blockedLockedFields: blocked,
-    critic: makeCritic(94, "PASS"),
+    critic: null,
     diffChips: chips,
     toolSteps: [
       { name: "PRE_PERCEIVE", detail: "读取当前配方、语义区域统计与生效锁表", ms: 12 },
@@ -270,8 +257,8 @@ export function runLocalDeterministicAgent(
         name: "propose_recipe",
         detail:
           blocked.length > 0
-            ? `已拦截锁定字段 (${blocked.join(", ")}) 并校验物理门禁`
-            : "沙箱渲染与 Critic v2 门禁通过",
+            ? `已拦截锁定字段 (${blocked.join(", ")})（离线模式未执行服务端 Critic）`
+            : "本地确定性调色已应用（离线模式未执行服务端 Critic）",
         ms: 26,
       },
     ],

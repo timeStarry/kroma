@@ -17,7 +17,7 @@
 //! 13. C1-continuous Soft Highlight Roll-off `[0.985, 1.015] -> [0.985, 1.0]`
 //! 14. Target Gamut Encode (`sRGB` / `Display P3` / `Adobe RGB`)
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage};
 
 use crate::{
@@ -296,6 +296,13 @@ pub fn ok_hue_unit_rgb(hue_deg: f32) -> [f32; 3] {
 /// Stage 13: C1-continuous soft highlight shoulder `[0.985, 1.015] -> [0.985, 1.0]`.
 #[inline]
 pub fn soft_highlight_rolloff(v: f32) -> f32 {
+    if !v.is_finite() {
+        return if v.is_infinite() && v.is_sign_positive() {
+            1.0
+        } else {
+            0.0
+        };
+    }
     if v <= 0.985 {
         v.max(0.0)
     } else if v >= 1.015 {
@@ -447,14 +454,14 @@ pub struct LowFreqPyramid {
 }
 
 const GAUSS_13_WEIGHTS: [f32; 7] = [
-    0.119_583_6,
-    0.114_797_7,
-    0.101_547_3,
-    0.082_776_7,
-    0.062_166_8,
-    0.043_025_2,
-    0.027_436_3,
-]; // Symmetric 13-tap Gaussian (r=6, sigma=3.5), exact sum = w[0] + 2*sum(w[1..7]) = 1.000000
+    0.121_641_34,
+    0.116_773_08,
+    0.103_294_67,
+    0.084_201_08,
+    0.063_236_53,
+    0.043_765_56,
+    0.027_908_41,
+]; // Symmetric 13-tap Gaussian (r=6, sigma=3.5), exact normalized sum = w[0] + 2*sum(w[1..7]) = 1.00000000
 
 impl LowFreqPyramid {
     pub fn build(src: &[f32], width: usize, height: usize) -> Self {
@@ -650,8 +657,90 @@ fn sample_curve_ext(lut: &[f32; 256], u: f32) -> f32 {
         let frac = scaled - idx as f32;
         return lut[idx] + (lut[next] - lut[idx]) * frac;
     }
-    let slope = ((lut[255] - lut[251]) / (4.0 / 255.0)).max(0.0);
-    lut[255] + (u - 1.0) * slope
+    // Preserve signed endpoint slope (including descending terminal segments), clamping output >= 0.0.
+    let slope = (lut[255] - lut[251]) / (4.0 / 255.0);
+    (lut[255] + (u - 1.0) * slope).max(0.0)
+}
+
+/// Resolve and strictly validate the active Stage 11 Creative Look before rendering.
+///
+/// - Inactive (`look_id` is `None`, empty, `"none"`, or `strength <= 1e-4`) -> `Ok(None)`.
+/// - `custom:*` -> REQUIRES `custom_lut` to be provided and valid (never silently skips).
+/// - Built-in Look ID -> REJECTS external `custom_lut` override and returns the built-in table.
+/// - Any other unknown ID -> `Err("E_INVALID: Unknown look_id ...")`.
+pub fn resolve_active_look<'a>(
+    recipe: &EditRecipe,
+    custom_lut: Option<&'a Lut3D>,
+) -> Result<Option<&'a Lut3D>> {
+    let Some(raw_id) = recipe.look.look_id.as_deref() else {
+        return Ok(None);
+    };
+    let id = raw_id.trim();
+    if id.is_empty() || id.eq_ignore_ascii_case("none") || recipe.look.strength <= 1e-4 {
+        return Ok(None);
+    }
+    if id.starts_with("custom:") {
+        let lut = custom_lut.with_context(|| {
+            format!("E_INVALID: Custom look '{id}' requires custom_lut_path to be provided")
+        })?;
+        lut.validate()?;
+        return Ok(Some(lut));
+    }
+    if let Some(builtin) = get_builtin_look(id) {
+        ensure!(
+            custom_lut.is_none(),
+            "E_INVALID: Built-in look '{id}' cannot be overridden by custom_lut_path"
+        );
+        return Ok(Some(&builtin.lut));
+    }
+    bail!("E_INVALID: Unknown look_id '{id}'")
+}
+
+/// Validate that every enabled semantic (`LocalTarget::Region`) local op references
+/// masks that exist in `masks` (both primary `region` and optional `subtract_region`).
+pub fn validate_semantic_masks(recipe: &EditRecipe, masks: Option<&MaskSet>) -> Result<()> {
+    for op in &recipe.local_ops {
+        if !op.enabled {
+            continue;
+        }
+        if let LocalTarget::Region {
+            region,
+            subtract_region,
+            ..
+        } = &op.target
+        {
+            let mset = masks.with_context(|| {
+                format!(
+                    "E_INVALID: missing semantic mask '{region}' for enabled local op '{}' (no masks_dir loaded)",
+                    op.id
+                )
+            })?;
+            ensure!(
+                mset.get(region).is_some(),
+                "E_INVALID: missing semantic mask '{region}' for enabled local op '{}'",
+                op.id
+            );
+            if let Some(sub) = subtract_region {
+                ensure!(
+                    mset.get(sub).is_some(),
+                    "E_INVALID: missing semantic subtract mask '{sub}' for enabled local op '{}'",
+                    op.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pre-render validation for both semantic mask bindings and Stage 11 Creative Look resolution.
+pub fn validate_render_inputs(
+    recipe: &EditRecipe,
+    masks: Option<&MaskSet>,
+    custom_lut: Option<&Lut3D>,
+) -> Result<()> {
+    validate_semantic_masks(recipe, masks)?;
+    let _ = resolve_active_look(recipe, custom_lut)?;
+    Ok(())
 }
 
 /// Apply Stages 3..=12 in linear Rec.709 `f32` space (retaining HDR `> 1.0` headroom).
@@ -874,16 +963,16 @@ pub fn run_linear_stages_3_to_12(
 
     // Stage 11: 3D LUT Creative Look (sRGB domain 6-simplex tetrahedral preserving HDR peak ratio)
     if recipe.look.is_render_active() {
-        let resolved_lut: Option<&Lut3D> = if let Some(lut) = custom_lut {
-            Some(lut)
-        } else {
-            recipe
-                .look
-                .look_id
-                .as_deref()
-                .and_then(get_builtin_look)
-                .map(|b| &b.lut)
-        };
+        let resolved_lut: Option<&Lut3D> = recipe.look.look_id.as_deref().and_then(|raw_id| {
+            let id = raw_id.trim();
+            if id.is_empty() || id.eq_ignore_ascii_case("none") {
+                None
+            } else if id.starts_with("custom:") {
+                custom_lut
+            } else {
+                get_builtin_look(id).map(|b| &b.lut)
+            }
+        });
         if let Some(lut) = resolved_lut {
             let strength = (recipe.look.strength / 100.0).clamp(0.0, 1.0) as f32;
             par_rows_mut(buf, width * 3, |_, row| {
@@ -1032,6 +1121,17 @@ fn apply_hsl_mixer(buf: &mut [f32], width: usize, hsl: &HslEdit) {
     });
 }
 
+const MAX_STAGE10_LINEAR: f32 = 1.0e6;
+
+#[inline]
+fn sanitize_stage10_linear(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(0.0, MAX_STAGE10_LINEAR)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn eval_local_op_alpha(
@@ -1047,6 +1147,14 @@ pub fn eval_local_op_alpha(
     g: f32,
     b: f32,
 ) -> f32 {
+    // Separate Stage 2 geometry bounds from `op.invert` so out-of-bounds rotated pixels
+    // ALWAYS yield alpha = 0.0 even when `op.invert == true`.
+    let (su, sv) = inv_geometry_uv(u_out, v_out, src_w, src_h, geom);
+    let geom_in_bounds = (0.0..=1.0).contains(&su) && (0.0..=1.0).contains(&sv);
+    if !geom_in_bounds {
+        return 0.0;
+    }
+
     let raw = match &op.target {
         LocalTarget::Region {
             region,
@@ -1056,24 +1164,19 @@ pub fn eval_local_op_alpha(
             let Some(mset) = masks else {
                 return 0.0;
             };
-            let (su, sv) = inv_geometry_uv(u_out, v_out, src_w, src_h, geom);
-            if !(0.0..=1.0).contains(&su) || !(0.0..=1.0).contains(&sv) {
-                0.0
-            } else {
-                let f = *feather as f32;
-                let a1 = mset
-                    .get(region)
+            let f = *feather as f32;
+            let a1 = mset
+                .get(region)
+                .map(|p| p.sample_feathered(su, sv, f))
+                .unwrap_or(0.0);
+            if let Some(sub) = subtract_region {
+                let a2 = mset
+                    .get(sub)
                     .map(|p| p.sample_feathered(su, sv, f))
                     .unwrap_or(0.0);
-                if let Some(sub) = subtract_region {
-                    let a2 = mset
-                        .get(sub)
-                        .map(|p| p.sample_feathered(su, sv, f))
-                        .unwrap_or(0.0);
-                    (a1 - a2).clamp(0.0, 1.0)
-                } else {
-                    a1
-                }
+                (a1 - a2).clamp(0.0, 1.0)
+            } else {
+                a1
             }
         }
         LocalTarget::Linear { x0, y0, x1, y1 } => {
@@ -1103,7 +1206,9 @@ pub fn eval_local_op_alpha(
             let (sr, cr) = rad.sin_cos();
             let ux = dx * cr - dy * sr;
             let uy = dx * sr + dy * cr;
-            let rx_m = ((*rx as f32) * out_aspect).max(0.01);
+            // Clamp rx/ry in normalized UV units BEFORE aspect scaling so narrow aspect
+            // ratios keep identical minimum radii to WebGL2.
+            let rx_m = (*rx as f32).max(0.01) * out_aspect.max(1e-4);
             let ry_m = (*ry as f32).max(0.01);
             let d = (ux / rx_m).hypot(uy / ry_m);
             // Match WebGL2 PASS4_LOCAL_LUT_FS: clamp inner <= 0.99 so feather == 0 still has
@@ -1191,9 +1296,9 @@ fn apply_local_ops(
         for x in 0..width {
             let u_out = (x as f32 + 0.5) * inv_w;
             let o = x * 3;
-            let mut r = row[o].max(0.0);
-            let mut g = row[o + 1].max(0.0);
-            let mut b = row[o + 2].max(0.0);
+            let mut r = sanitize_stage10_linear(row[o]);
+            let mut g = sanitize_stage10_linear(row[o + 1]);
+            let mut b = sanitize_stage10_linear(row[o + 2]);
             let base_low = low_pyr.as_ref().map(|p| p.sample(u_out, v_out));
 
             for (idx, op) in active.iter().enumerate() {
@@ -1206,9 +1311,9 @@ fn apply_local_ops(
                 let adj = &op.adjust;
                 let wb = wb_list[idx];
                 let exp_gain = 2.0_f32.powf(adj.exposure as f32);
-                let mut ar = r * wb[0] * exp_gain;
-                let mut ag = g * wb[1] * exp_gain;
-                let mut ab = b * wb[2] * exp_gain;
+                let mut ar = sanitize_stage10_linear(r * wb[0] * exp_gain);
+                let mut ag = sanitize_stage10_linear(g * wb[1] * exp_gain);
+                let mut ab = sanitize_stage10_linear(b * wb[2] * exp_gain);
 
                 let hl = (adj.highlights / 100.0) as f32;
                 let sh = (adj.shadows / 100.0) as f32;
@@ -1218,17 +1323,17 @@ fn apply_local_ops(
                     let hl_w = smoothstep(0.45, 0.92, p);
                     let sh_w = 1.0 - smoothstep(0.08, 0.55, p);
                     let gain = 2.0_f32.powf(hl * 0.85 * hl_w + sh * 0.95 * sh_w);
-                    ar *= gain;
-                    ag *= gain;
-                    ab *= gain;
+                    ar = sanitize_stage10_linear(ar * gain);
+                    ag = sanitize_stage10_linear(ag * gain);
+                    ab = sanitize_stage10_linear(ab * gain);
                 }
 
                 let con = (adj.contrast / 100.0) as f32;
                 if con.abs() > 1e-4 {
                     let k = 1.0 + con * 0.55;
-                    ar = 0.18 * (ar / 0.18).max(0.0).powf(k);
-                    ag = 0.18 * (ag / 0.18).max(0.0).powf(k);
-                    ab = 0.18 * (ab / 0.18).max(0.0).powf(k);
+                    ar = sanitize_stage10_linear(0.18 * (ar / 0.18).max(0.0).powf(k));
+                    ag = sanitize_stage10_linear(0.18 * (ag / 0.18).max(0.0).powf(k));
+                    ab = sanitize_stage10_linear(0.18 * (ab / 0.18).max(0.0).powf(k));
                 }
 
                 let cl = (adj.clarity / 100.0) as f32;
@@ -1241,9 +1346,9 @@ fn apply_local_ops(
                         let detail_l = yc - ylow;
                         let rel = (detail_l / yc.max(0.04)).clamp(-0.8, 0.8);
                         let scale = (1.0 + cl * 0.55 * mid_w * rel).max(0.0);
-                        ar *= scale;
-                        ag *= scale;
-                        ab *= scale;
+                        ar = sanitize_stage10_linear(ar * scale);
+                        ag = sanitize_stage10_linear(ag * scale);
+                        ab = sanitize_stage10_linear(ab * scale);
                     }
                 }
 
@@ -1252,19 +1357,19 @@ fn apply_local_ops(
                     let [ol, oa, ob] = linear_rgb_to_oklab(ar, ag, ab);
                     let scale = (1.0 + sat).clamp(0.0, 2.5);
                     let [nr, ng, nb] = oklab_to_linear_rgb_safe(ol, oa * scale, ob * scale);
-                    ar = nr;
-                    ag = ng;
-                    ab = nb;
+                    ar = sanitize_stage10_linear(nr);
+                    ag = sanitize_stage10_linear(ng);
+                    ab = sanitize_stage10_linear(nb);
                 }
 
-                r += (ar - r) * alpha;
-                g += (ag - g) * alpha;
-                b += (ab - b) * alpha;
+                r = sanitize_stage10_linear(r + (ar - r) * alpha);
+                g = sanitize_stage10_linear(g + (ag - g) * alpha);
+                b = sanitize_stage10_linear(b + (ab - b) * alpha);
             }
 
-            row[o] = r;
-            row[o + 1] = g;
-            row[o + 2] = b;
+            row[o] = sanitize_stage10_linear(r);
+            row[o + 1] = sanitize_stage10_linear(g);
+            row[o + 2] = sanitize_stage10_linear(b);
         }
     });
 }
@@ -1566,19 +1671,27 @@ pub fn render_linear_pipeline(
         opts.custom_lut,
     );
 
-    // Stage 13 (C1 Highlight Roll-off) + Stage 14 (Gamut Encode)
+    // Stage 13 (C1 Highlight Roll-off in working Rec.709) + Stage 14 (Gamut Convert & Encode)
     let out_mat = (opts.target_gamut != KnownGamut::Srgb)
         .then(|| gamut_matrix(KnownGamut::Srgb, opts.target_gamut));
     let mut srgb_f32 = vec![0.0_f32; width * height * 3];
     let mut out_raw = vec![0_u8; width * height * 3];
 
+    // Apply Stage 13 soft shoulder in working Rec.709 BEFORE converting to Display P3 / Adobe RGB
+    // so sRGB check frame and wide-gamut exports share strictly identical Stage 13 -> Stage 14 order.
+    par_rows_mut(&mut work, width * 3, |_, w_row| {
+        for v in w_row.iter_mut() {
+            *v = soft_highlight_rolloff(*v);
+        }
+    });
+
     par_rows_mut(&mut srgb_f32, width * 3, |y, s_row| {
         let w_row = &work[y * width * 3..(y + 1) * width * 3];
         for x in 0..width {
             let o = x * 3;
-            s_row[o] = linear_to_srgb(soft_highlight_rolloff(w_row[o]));
-            s_row[o + 1] = linear_to_srgb(soft_highlight_rolloff(w_row[o + 1]));
-            s_row[o + 2] = linear_to_srgb(soft_highlight_rolloff(w_row[o + 2]));
+            s_row[o] = linear_to_srgb(w_row[o]);
+            s_row[o + 1] = linear_to_srgb(w_row[o + 1]);
+            s_row[o + 2] = linear_to_srgb(w_row[o + 2]);
         }
     });
 
@@ -1589,9 +1702,9 @@ pub fn render_linear_pipeline(
                 let o = x * 3;
                 let [tr, tg, tb] =
                     apply_gamut_matrix_safe(&m, w_row[o], w_row[o + 1], w_row[o + 2]);
-                let er = linear_to_gamut(soft_highlight_rolloff(tr), opts.target_gamut);
-                let eg = linear_to_gamut(soft_highlight_rolloff(tg), opts.target_gamut);
-                let eb = linear_to_gamut(soft_highlight_rolloff(tb), opts.target_gamut);
+                let er = linear_to_gamut(tr.clamp(0.0, 1.0), opts.target_gamut);
+                let eg = linear_to_gamut(tg.clamp(0.0, 1.0), opts.target_gamut);
+                let eb = linear_to_gamut(tb.clamp(0.0, 1.0), opts.target_gamut);
                 dst_row[o] = (er * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 dst_row[o + 1] = (eg * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 dst_row[o + 2] = (eb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
@@ -1638,6 +1751,7 @@ pub fn bake_recipe_to_lut(
         ALLOWED_LUT_SIZES.contains(&size),
         "E_INVALID: LUT size {size} not in allowed set {{17, 33, 65}}"
     );
+    let _ = resolve_active_look(recipe, custom_lut)?;
     let total = size * size * size;
     let denom = (size - 1) as f32;
     let mut lin_buf = vec![0.0_f32; total * 3];
@@ -2241,5 +2355,293 @@ mod tests {
             "Expected smooth anti-aliased edge at d=0.995, got {a_mid}"
         );
         assert!(a_out < 1e-5);
+
+        // Verify rx/ry clamp happens in normalized UV space BEFORE aspect scaling
+        let narrow_op = LocalOp {
+            id: "r_narrow".into(),
+            name: "Tiny radius".into(),
+            enabled: true,
+            opacity: 100.0,
+            invert: false,
+            target: LocalTarget::Radial {
+                cx: 0.5,
+                cy: 0.5,
+                rx: 0.002,
+                ry: 0.25,
+                rotation: 0.0,
+                feather: 0.0,
+            },
+            adjust: LocalAdjust {
+                exposure: 1.0,
+                ..LocalAdjust::default()
+            },
+        };
+        // With portrait aspect = 0.25:
+        // rx clamped BEFORE aspect scaling => rx_m = 0.01 * 0.25 = 0.0025 => dx = (u - 0.5) * 0.25 => u - 0.5 = 0.01 gives d = 1.0.
+        // At u = 0.5 + 0.005 (half of clamped normalized radius 0.01): d = 0.5 => alpha = 1.0.
+        // At u = 0.5 + 0.015 (outside clamped normalized radius 0.01): d = 1.5 => alpha = 0.0.
+        let a_narrow_in = eval_local_op_alpha(
+            &narrow_op, 0.505, 0.5, 0.25, 100, 400, &geom, None, 0.5, 0.5, 0.5,
+        );
+        let a_narrow_out = eval_local_op_alpha(
+            &narrow_op, 0.515, 0.5, 0.25, 100, 400, &geom, None, 0.5, 0.5, 0.5,
+        );
+        assert!((a_narrow_in - 1.0).abs() < 1e-5, "got {a_narrow_in}");
+        assert!(a_narrow_out < 1e-5, "got {a_narrow_out}");
+    }
+
+    #[test]
+    fn flat_linear_gray_stays_invariant_under_pyramid_and_clarity() {
+        let weight_sum =
+            GAUSS_13_WEIGHTS[0] + 2.0 * GAUSS_13_WEIGHTS[1..].iter().copied().sum::<f32>();
+        assert!(
+            (weight_sum - 1.0).abs() < 1e-6,
+            "13-tap Gaussian kernel sum drifted: {weight_sum}"
+        );
+
+        let w = 128;
+        let h = 96;
+        for gray in [0.04_f32, 0.18_f32, 0.50_f32] {
+            let src = vec![gray; w * h * 3];
+            let pyr = LowFreqPyramid::build(&src, w, h);
+            let sample = pyr.sample(0.5, 0.5);
+            for &val in &sample {
+                assert!(
+                    (val - gray).abs() < 1e-5,
+                    "Pyramid shifted flat gray {gray} to {val}"
+                );
+            }
+
+            let mut buf = src.clone();
+            let mut rec = EditRecipe::default();
+            rec.presence.clarity = 80.0;
+            run_linear_stages_3_to_12(&mut buf, w, h, w, h, &rec, None, None);
+            let max_drift = buf
+                .iter()
+                .map(|&v| (v - gray).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_drift < 1e-5,
+                "Clarity shifted flat linear gray {gray} by {max_drift}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage10_oob_rotated_pixel_stays_zero_even_when_inverted() {
+        let geom = GeometryEdit {
+            angle: 30.0,
+            ..GeometryEdit::default()
+        };
+        let op_radial_inv = LocalOp {
+            id: "inv_rad".into(),
+            name: "Inverted radial".into(),
+            enabled: true,
+            opacity: 100.0,
+            invert: true,
+            target: LocalTarget::Radial {
+                cx: 0.5,
+                cy: 0.5,
+                rx: 0.2,
+                ry: 0.2,
+                rotation: 0.0,
+                feather: 20.0,
+            },
+            adjust: LocalAdjust {
+                exposure: 2.0,
+                ..LocalAdjust::default()
+            },
+        };
+        // Corner (0.01, 0.01) is strictly out-of-bounds under 30 deg rotation
+        let alpha_corner = eval_local_op_alpha(
+            &op_radial_inv,
+            0.01,
+            0.01,
+            1.0,
+            120,
+            120,
+            &geom,
+            None,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(
+            alpha_corner, 0.0,
+            "OOB rotated corner must stay 0.0 even when invert=true"
+        );
+
+        // Full pipeline render: corner pixel must remain pure black [0, 0, 0]
+        let mut rec = EditRecipe::default();
+        rec.geometry.angle = 30.0;
+        rec.local_ops.push(op_radial_inv);
+        let img = RgbImage::from_pixel(64, 64, Rgb([140, 140, 140]));
+        let out = render_pipeline(&img, &rec, &RenderOptions::default());
+        assert_eq!(*out.rgb.get_pixel(0, 0), Rgb([0, 0, 0]));
+    }
+
+    #[test]
+    fn stage6_descending_terminal_curve_preserves_negative_slope_and_clamps_zero() {
+        let mut lut = [0.0_f32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let x = i as f32 / 255.0;
+            // Ascending until 0.90, then strictly descending toward 0.60 at x=1.0
+            *slot = if x <= 0.90 {
+                x
+            } else {
+                0.90 - (x - 0.90) * 3.0
+            };
+        }
+        // Slope on [251..=255] is -3.0, lut[255] = 0.60.
+        let v_105 = sample_curve_ext(&lut, 1.05);
+        assert!(
+            (v_105 - 0.45).abs() < 1e-3,
+            "Expected descending extrapolation ~0.45 at u=1.05, got {v_105}"
+        );
+        // Far HDR u=1.50 extrapolates below 0 and must clamp cleanly at 0.0
+        let v_150 = sample_curve_ext(&lut, 1.50);
+        assert_eq!(v_150, 0.0);
+    }
+
+    #[test]
+    fn stage10_extreme_stacked_layers_remain_finite() {
+        let mut rec = EditRecipe::default();
+        for i in 0..8 {
+            rec.local_ops.push(LocalOp {
+                id: format!("ext_{i}"),
+                name: format!("Extreme {i}"),
+                enabled: true,
+                opacity: 100.0,
+                invert: false,
+                target: LocalTarget::Radial {
+                    cx: 0.5,
+                    cy: 0.5,
+                    rx: 1.0,
+                    ry: 1.0,
+                    rotation: 0.0,
+                    feather: 0.0,
+                },
+                adjust: LocalAdjust {
+                    exposure: 4.0,
+                    contrast: 100.0,
+                    highlights: 100.0,
+                    saturation: 100.0,
+                    ..LocalAdjust::default()
+                },
+            });
+        }
+        let img = RgbImage::from_pixel(32, 32, Rgb([250, 220, 190]));
+        let out = render_pipeline(&img, &rec, &RenderOptions::default());
+        assert!(
+            out.srgb_f32
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+            "Non-finite value leaked after 8 extreme stacked Stage 10 layers"
+        );
+    }
+
+    #[test]
+    fn look_resolution_and_semantic_mask_validation_enforce_integrity() {
+        let custom_lut = Lut3D::identity(17).unwrap();
+
+        // Custom look without custom_lut -> error
+        let mut r_custom = EditRecipe::default();
+        r_custom.look.look_id = Some("custom:my_film".into());
+        r_custom.look.strength = 80.0;
+        assert!(resolve_active_look(&r_custom, None).is_err());
+        assert!(resolve_active_look(&r_custom, Some(&custom_lut)).is_ok());
+
+        // Built-in look rejects custom_lut override
+        let mut r_builtin = EditRecipe::default();
+        r_builtin.look.look_id = Some("kodak_portra_400".into());
+        r_builtin.look.strength = 80.0;
+        assert!(resolve_active_look(&r_builtin, None).unwrap().is_some());
+        assert!(resolve_active_look(&r_builtin, Some(&custom_lut)).is_err());
+
+        // Unknown non-custom look -> error
+        let mut r_unknown = EditRecipe::default();
+        r_unknown.look.look_id = Some("nonexistent_look".into());
+        r_unknown.look.strength = 80.0;
+        assert!(resolve_active_look(&r_unknown, None).is_err());
+
+        // Missing primary or subtract semantic mask -> error when enabled, allowed when disabled
+        let mut r_sem = EditRecipe::default();
+        r_sem.local_ops.push(LocalOp {
+            id: "sem_1".into(),
+            name: "Sky minus skin".into(),
+            enabled: true,
+            opacity: 100.0,
+            invert: true,
+            target: LocalTarget::Region {
+                region: "sky".into(),
+                subtract_region: Some("skin".into()),
+                feather: 0.1,
+            },
+            adjust: LocalAdjust {
+                exposure: -0.5,
+                ..LocalAdjust::default()
+            },
+        });
+        assert!(validate_semantic_masks(&r_sem, None).is_err());
+
+        let mut partial_masks = MaskSet::default();
+        partial_masks.masks.insert(
+            "sky".into(),
+            MaskPlane {
+                width: 4,
+                height: 4,
+                data: vec![1.0; 16],
+            },
+        );
+        // Primary present, subtract_region ("skin") still missing -> must fail
+        assert!(validate_semantic_masks(&r_sem, Some(&partial_masks)).is_err());
+
+        // Add subtract_region -> passes
+        partial_masks.masks.insert(
+            "skin".into(),
+            MaskPlane {
+                width: 4,
+                height: 4,
+                data: vec![0.0; 16],
+            },
+        );
+        assert!(validate_semantic_masks(&r_sem, Some(&partial_masks)).is_ok());
+
+        // Disabled semantic op without masks -> allowed
+        r_sem.local_ops[0].enabled = false;
+        assert!(validate_semantic_masks(&r_sem, None).is_ok());
+    }
+
+    #[test]
+    fn stage13_soft_shoulder_precedes_display_p3_gamut_conversion() {
+        // Construct HDR Rec.709 linear pixel [2.0, 0.4, 0.4].
+        // Correct Stage 13 -> Stage 14 order:
+        //   1. soft_highlight_rolloff in Rec.709 => [1.0, 0.4, 0.4]
+        //   2. Rec.709 -> Display P3 matrix on [1.0, 0.4, 0.4]
+        // Incorrect reverse order would multiply 2.0 into P3 green channel before rolloff!
+        let lin = LinearImageF32 {
+            width: 2,
+            height: 2,
+            data: vec![2.0, 0.4, 0.4, 2.0, 0.4, 0.4, 2.0, 0.4, 0.4, 2.0, 0.4, 0.4],
+        };
+        let out_p3 = render_linear_pipeline(
+            &lin,
+            &EditRecipe::default(),
+            &RenderOptions {
+                source_gamut: KnownGamut::Srgb,
+                target_gamut: KnownGamut::DisplayP3,
+                masks: None,
+                custom_lut: None,
+            },
+        );
+        let m = gamut_matrix(KnownGamut::Srgb, KnownGamut::DisplayP3);
+        let [er, eg, eb] = apply_gamut_matrix_safe(&m, 1.0, 0.4, 0.4);
+        let exp_g = (linear_to_gamut(eg.clamp(0.0, 1.0), KnownGamut::DisplayP3) * 255.0 + 0.5)
+            .clamp(0.0, 255.0) as u8;
+        let exp_r = (linear_to_gamut(er.clamp(0.0, 1.0), KnownGamut::DisplayP3) * 255.0 + 0.5)
+            .clamp(0.0, 255.0) as u8;
+        let exp_b = (linear_to_gamut(eb.clamp(0.0, 1.0), KnownGamut::DisplayP3) * 255.0 + 0.5)
+            .clamp(0.0, 255.0) as u8;
+        assert_eq!(*out_p3.rgb.get_pixel(0, 0), Rgb([exp_r, exp_g, exp_b]));
     }
 }

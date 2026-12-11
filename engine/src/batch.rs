@@ -14,7 +14,10 @@ use crate::{
     icc::srgb_to_linear_ext,
     io_safe::{load_oriented_image, resize_long_edge, write_jpeg_444, write_png},
     lut::Lut3D,
-    pipeline::{draw_badge, linear_rgb_to_oklab, render_pipeline, RenderOptions},
+    pipeline::{
+        draw_badge, linear_rgb_to_oklab, render_pipeline, resolve_active_look,
+        validate_semantic_masks, RenderOptions,
+    },
     recipe::EditRecipe,
     regions::MaskSet,
 };
@@ -332,6 +335,7 @@ pub fn propagate_anchor(
     adapt_wb: bool,
     rebind_regions: bool,
 ) -> Result<PropagateBatchResult> {
+    let _ = resolve_active_look(anchor_recipe, custom_lut)?;
     let anchor_loaded = load_oriented_image(anchor_work_path)
         .context("E_DECODE: Failed loading anchor work image")?;
     let anchor_analysis = analyze_optical_image(&anchor_loaded.rgb, &anchor_loaded.exif);
@@ -370,7 +374,12 @@ pub fn propagate_anchor(
             .with_context(|| format!("E_DECODE: Failed loading target {}", t.asset_id))?;
         let t_analysis = analyze_optical_image(&loaded.rgb, &loaded.exif);
         let t_masks = if rebind_regions {
-            if let Some(dir) = &t.masks_dir {
+            if let Some(dir) = t
+                .masks_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(MaskSet::load_from_dir(Path::new(dir))?)
             } else {
                 None
@@ -380,8 +389,7 @@ pub fn propagate_anchor(
         };
 
         let mut rec = base_recipe.clone();
-        let mut delta_ev = 0.0_f64;
-        let mut delta_cct = 0.0_f64;
+        validate_semantic_masks(&rec, t_masks.as_ref())?;
 
         if adapt_exposure {
             let t_mid = t_analysis.oklab_percentiles.p50.max(0.05);
@@ -390,8 +398,8 @@ pub fn propagate_anchor(
             if raw_d_ev > 0.0 && t_analysis.max_rgb_p99 > 0.94 {
                 raw_d_ev *= ((0.99 - t_analysis.max_rgb_p99) / 0.06).clamp(0.1, 1.0);
             }
-            delta_ev = (raw_d_ev * 100.0).round() / 100.0;
-            rec.tone.exposure = (rec.tone.exposure + delta_ev).clamp(-5.0, 5.0);
+            let req_d_ev = (raw_d_ev * 100.0).round() / 100.0;
+            rec.tone.exposure = (rec.tone.exposure + req_d_ev).clamp(-5.0, 5.0);
         }
 
         if adapt_wb && t_analysis.auto_wb.confidence >= 0.35 {
@@ -401,8 +409,7 @@ pub fn propagate_anchor(
             let new_mired =
                 (base_mired + d_mired * 0.85).clamp(1_000_000.0 / 20_000.0, 1_000_000.0 / 2000.0);
             let new_temp = ((1_000_000.0 / new_mired) / 10.0).round() * 10.0;
-            delta_cct = new_temp - rec.wb.temp;
-            if delta_cct.abs() >= 30.0 {
+            if (new_temp - rec.wb.temp).abs() >= 30.0 {
                 rec.wb.temp = new_temp;
                 rec.wb.mode = "custom".to_owned();
             }
@@ -413,6 +420,9 @@ pub fn propagate_anchor(
             }
         }
         rec.canonicalize();
+        // Report actual clamped deltas applied relative to the base/anchor recipe.
+        let delta_ev = rec.tone.exposure - base_recipe.tone.exposure;
+        let delta_cct = rec.wb.temp - base_recipe.wb.temp;
 
         let preview_src = resize_long_edge(&loaded.rgb, 768);
         let geom_only = EditRecipe {
@@ -441,7 +451,7 @@ pub fn propagate_anchor(
             masks: t_masks.as_ref(),
             exif: Some(&loaded.exif),
             exemptions: CriticExemptions::default(),
-        });
+        })?;
 
         let out_path = Path::new(&t.out_preview_path);
         if out_path
@@ -698,5 +708,71 @@ mod tests {
         assert!(sheet.width >= 256 * 3);
         assert!(sheet.height >= 256 * 2);
         assert!(sheet_p.is_file());
+    }
+
+    #[test]
+    fn propagate_anchor_reports_actual_clamped_ev_and_temp_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor_p = dir.path().join("anchor_hi.jpg");
+        let target_p = dir.path().join("target_lo.jpg");
+        let target_out_p = dir.path().join("target_clamped.jpg");
+
+        write_jpeg_444(
+            &RgbImage::from_pixel(64, 64, Rgb([190, 190, 190])),
+            &anchor_p,
+            95,
+            None,
+            None,
+        )
+        .unwrap();
+        write_jpeg_444(
+            &RgbImage::from_pixel(64, 64, Rgb([50, 50, 50])),
+            &target_p,
+            95,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut anchor_recipe = EditRecipe::default();
+        anchor_recipe.tone.exposure = 4.6;
+        anchor_recipe.wb.mode = "custom".into();
+        anchor_recipe.wb.temp = 5500.0;
+
+        let prop = propagate_anchor(
+            &anchor_p,
+            &anchor_recipe,
+            None,
+            &[PropagateTargetInput {
+                asset_id: "t_clamp".into(),
+                work_path: target_p.to_string_lossy().into_owned(),
+                masks_dir: None,
+                out_preview_path: target_out_p.to_string_lossy().into_owned(),
+            }],
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+
+        let item = &prop.results[0];
+        assert!(
+            (item.recipe.tone.exposure - 5.0).abs() < 1e-6,
+            "Expected clamped exposure 5.0, got {}",
+            item.recipe.tone.exposure
+        );
+        assert!(
+            (item.delta_ev - (item.recipe.tone.exposure - anchor_recipe.tone.exposure)).abs()
+                < 1e-2,
+            "delta_ev ({}) must match actual clamped delta ({})",
+            item.delta_ev,
+            item.recipe.tone.exposure - anchor_recipe.tone.exposure
+        );
+        assert!(
+            (item.delta_cct - (item.recipe.wb.temp - anchor_recipe.wb.temp)).abs() < 1e-2,
+            "delta_cct ({}) must match actual clamped temp delta ({})",
+            item.delta_cct,
+            item.recipe.wb.temp - anchor_recipe.wb.temp
+        );
     }
 }

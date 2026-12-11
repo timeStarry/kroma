@@ -1,16 +1,16 @@
 # Stage 1: Build pure Rust headless engine (kroma-engine)
 FROM rust:1.90-bookworm AS engine-builder
 WORKDIR /src/engine
-COPY engine/Cargo.toml engine/Cargo.lock* ./
+COPY engine/Cargo.toml engine/Cargo.lock ./
 COPY engine/src ./src
-RUN cargo build --release --locked 2>/dev/null || cargo build --release
+RUN cargo build --release --locked
 
 # Stage 2: Build WebGL2 SolidJS darkroom frontend
 FROM node:22-bookworm-slim AS web-builder
 RUN corepack enable && corepack prepare pnpm@9.0.4 --activate
 WORKDIR /src/web
-COPY web/package.json web/pnpm-lock.yaml* ./
-RUN pnpm install --frozen-lockfile 2>/dev/null || pnpm install
+COPY web/package.json web/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm run build
 
@@ -30,7 +30,7 @@ WORKDIR /app
 COPY --from=engine-builder /src/engine/target/release/kroma-engine /app/bin/kroma-engine
 COPY --from=server-builder /out/kromad /app/bin/kromad
 COPY --from=web-builder /src/web/dist /app/web/dist
-RUN mkdir -p /app/data && chown -R kroma:kroma /app
+RUN mkdir -p /app/data && chown -R kroma:kroma /app/data
 USER kroma
 
 ENV APP_ENV=production \

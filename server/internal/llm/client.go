@@ -324,13 +324,23 @@ func (c *OpenAIClient) Chat(ctx context.Context, req ChatRequest) (*ChatResponse
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("llm http request: %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("llm http request: %s", redactSecret(err.Error(), c.apiKey))
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxRespBytes = 4 << 20
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("read llm response: %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("read llm response: %w", err)
+	}
+	if len(respBody) > maxRespBytes {
+		return nil, fmt.Errorf("llm response exceeds %d bytes limit (truncated)", maxRespBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := string(respBody)

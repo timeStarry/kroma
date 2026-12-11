@@ -85,9 +85,11 @@ function SingleWheelCanvas(props: {
   onCommit?: () => void;
 }) {
   let canvasRef: HTMLCanvasElement | undefined;
-  let dragging = false;
+  let activePointerId: number | null = null;
   let prevX = 0;
   let prevY = 0;
+  let floatVecX = 0;
+  let floatVecY = 0;
 
   const draw = () => {
     const canvas = canvasRef;
@@ -168,18 +170,26 @@ function SingleWheelCanvas(props: {
     draw();
   });
 
+  const emitFromFloatVec = (vx: number, vy: number) => {
+    const dist = Math.hypot(vx, vy);
+    const clampedDist = Math.min(dist, 1);
+    const scale = dist > 1e-6 ? clampedDist / dist : 0;
+    floatVecX = vx * scale;
+    floatVecY = vy * scale;
+    const deg = ((Math.atan2(floatVecY, floatVecX) * 180) / Math.PI + 360) % 360;
+    props.onUpdate({
+      ...props.wheel,
+      hue: clampedDist < 1e-4 ? 0 : Math.round(deg) % 360,
+      sat: Math.round(clampedDist * 100),
+    });
+  };
+
   const applyVectorDelta = (dxNorm: number, dyNorm: number) => {
     const curRad = (props.wheel.hue * Math.PI) / 180;
     const curR = props.wheel.sat / 100;
     const nx = Math.cos(curRad) * curR + dxNorm;
     const ny = Math.sin(curRad) * curR + dyNorm;
-    const dist = Math.min(Math.hypot(nx, ny), 1);
-    const deg = ((Math.atan2(ny, nx) * 180) / Math.PI + 360) % 360;
-    props.onUpdate({
-      ...props.wheel,
-      hue: Math.round(deg),
-      sat: Math.round(dist * 100),
-    });
+    emitFromFloatVec(nx, ny);
   };
 
   const applyPointer = (clientX: number, clientY: number, shiftKey: boolean, isDelta: boolean) => {
@@ -190,20 +200,29 @@ function SingleWheelCanvas(props: {
     if (radius <= 0) return;
 
     if (shiftKey && isDelta) {
-      applyVectorDelta(((clientX - prevX) * 0.15) / radius, ((clientY - prevY) * 0.15) / radius);
+      // Accumulate continuously in floating-point vector space from pointer-down origin!
+      emitFromFloatVec(
+        floatVecX + ((clientX - prevX) * 0.15) / radius,
+        floatVecY + ((clientY - prevY) * 0.15) / radius,
+      );
     } else {
-      const dx = clientX - (rect.left + rect.width * 0.5);
-      const dy = clientY - (rect.top + rect.height * 0.5);
-      const dist = Math.min(Math.hypot(dx, dy), radius);
-      const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
-      props.onUpdate({
-        ...props.wheel,
-        hue: Math.round(deg),
-        sat: Math.round((dist / radius) * 100),
-      });
+      const dx = (clientX - (rect.left + rect.width * 0.5)) / radius;
+      const dy = (clientY - (rect.top + rect.height * 0.5)) / radius;
+      emitFromFloatVec(dx, dy);
     }
     prevX = clientX;
     prevY = clientY;
+  };
+
+  const endDrag = (el: HTMLCanvasElement, pointerId: number) => {
+    if (activePointerId === null || activePointerId !== pointerId) return;
+    activePointerId = null;
+    try {
+      if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId);
+    } catch {
+      // ignore
+    }
+    props.onCommit?.();
   };
 
   return (
@@ -245,22 +264,30 @@ function SingleWheelCanvas(props: {
           }
         }}
         onPointerDown={(e) => {
-          if (props.disabled) return;
-          dragging = true;
+          if (props.disabled || e.button !== 0 || activePointerId !== null) return;
+          activePointerId = e.pointerId;
           prevX = e.clientX;
           prevY = e.clientY;
+          const curRad = (props.wheel.hue * Math.PI) / 180;
+          const curR = props.wheel.sat / 100;
+          floatVecX = Math.cos(curRad) * curR;
+          floatVecY = Math.sin(curRad) * curR;
           e.currentTarget.setPointerCapture(e.pointerId);
-          applyPointer(e.clientX, e.clientY, e.shiftKey, false);
+          if (!e.shiftKey) {
+            applyPointer(e.clientX, e.clientY, false, false);
+          }
         }}
         onPointerMove={(e) => {
-          if (!dragging) return;
+          if (activePointerId !== e.pointerId) return;
           applyPointer(e.clientX, e.clientY, e.shiftKey, true);
         }}
-        onPointerUp={(e) => {
-          if (!dragging) return;
-          dragging = false;
-          e.currentTarget.releasePointerCapture(e.pointerId);
-          props.onCommit?.();
+        onPointerUp={(e) => endDrag(e.currentTarget, e.pointerId)}
+        onPointerCancel={(e) => endDrag(e.currentTarget, e.pointerId)}
+        onLostPointerCapture={() => {
+          if (activePointerId !== null) {
+            activePointerId = null;
+            props.onCommit?.();
+          }
         }}
         onDblClick={() => {
           if (props.disabled) return;

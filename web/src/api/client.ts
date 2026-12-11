@@ -17,12 +17,36 @@ import {
 import type { Lut3DData } from "../engine/looks";
 import type { RegionMeta } from "../engine/samples";
 
+export class ApiError extends Error {
+  public readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 export interface AuthSession {
   token: string;
   user_id: string;
   tenant_id: string;
   email?: string;
   name?: string;
+}
+
+export interface AuthModeInfo {
+  dev_auth_enabled: boolean;
+  password_auth_enabled: boolean;
+  mode?: string;
+}
+
+export interface SessionInitResult {
+  authenticated: boolean;
+  serverReachable: boolean;
+  session: AuthSession | null;
+  authMode: AuthModeInfo;
+  error?: string;
 }
 
 export interface ProjectSummary {
@@ -35,7 +59,7 @@ export interface ProjectSummary {
 export interface CriticCheckItem {
   id?: string;
   name: string;
-  status: "PASS" | "WARN" | "FAIL";
+  status: "PASS" | "WARN" | "FAIL" | "UNKNOWN";
   value: number;
   threshold?: number | string;
   message: string;
@@ -95,8 +119,9 @@ export interface TasteProfile {
   scope: "tenant" | "project";
   project_id?: string | null;
   content: string;
-  tenant_content?: string;
-  project_content?: string;
+  merged_content?: string;
+  tenant_content: string;
+  project_content: string;
   updated_at?: string;
 }
 
@@ -131,6 +156,8 @@ export interface BatchState {
   skipped_geometric_shapes?: boolean;
   audit_summary?: string;
   contact_sheet_url?: string;
+  repaired_count?: number;
+  applied?: number;
 }
 
 export interface ExportJobStatus {
@@ -205,9 +232,9 @@ export function normalizeCritic(raw: unknown): CriticReport | null {
 
   const checksRaw = Array.isArray(inner.checks) ? (inner.checks as Record<string, unknown>[]) : [];
   const checks: CriticCheckItem[] = checksRaw.map((c) => {
-    const st = String(c.status ?? "PASS").toUpperCase();
+    const st = String(c.status ?? "").toUpperCase();
     const status: CriticCheckItem["status"] =
-      st === "FAIL" ? "FAIL" : st === "WARN" ? "WARN" : "PASS";
+      st === "PASS" ? "PASS" : st === "WARN" ? "WARN" : st === "FAIL" ? "FAIL" : "UNKNOWN";
     return {
       id: typeof c.id === "string" ? c.id : undefined,
       name: String(c.name ?? c.id ?? "check"),
@@ -286,37 +313,178 @@ export class KromaApiClient {
       } catch {
         // fallback to status
       }
-      throw new Error(detail);
+      throw new ApiError(detail, res.status);
     }
     if (res.status === 204) return undefined as unknown as T;
     return (await res.json()) as T;
   }
 
-  public async initSession(): Promise<AuthSession | null> {
-    try {
-      if (this.token) {
-        const me = await this.requestJson<AuthSession>("/api/v1/me");
-        this.online = true;
-        return { ...me, token: this.token };
+  public async getAuthMode(): Promise<AuthModeInfo> {
+    const raw = await this.requestJson<Record<string, unknown>>("/api/v1/auth/mode");
+    const devAuth = Boolean(raw.dev_auth_enabled);
+    const pwdAuth =
+      typeof raw.password_auth_enabled === "boolean"
+        ? raw.password_auth_enabled
+        : typeof raw.password_login_enabled === "boolean"
+          ? raw.password_login_enabled
+          : !devAuth;
+    return {
+      dev_auth_enabled: devAuth,
+      password_auth_enabled: pwdAuth,
+      mode: typeof raw.mode === "string" ? raw.mode : undefined,
+    };
+  }
+
+  public async loginWithPassword(email: string, password: string): Promise<AuthSession> {
+    const raw = await this.requestJson<Record<string, unknown>>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email: email.trim(), password }),
+    });
+    const sessObj = (raw.session as Record<string, unknown> | undefined) ?? raw;
+    const userObj = (raw.user as Record<string, unknown> | undefined) ?? raw;
+    const token = String(raw.token ?? sessObj.token ?? "");
+    if (!token) {
+      throw new ApiError("登录响应缺少有效会话令牌", 500);
+    }
+    this.setToken(token);
+    this.online = true;
+    return {
+      token,
+      user_id: String(raw.user_id ?? userObj.id ?? sessObj.user_id ?? ""),
+      tenant_id: String(raw.tenant_id ?? userObj.tenant_id ?? sessObj.tenant_id ?? ""),
+      email: String(raw.email ?? userObj.email ?? email.trim()),
+      name:
+        typeof raw.display_name === "string"
+          ? raw.display_name
+          : typeof userObj.display_name === "string"
+            ? userObj.display_name
+            : typeof raw.name === "string"
+              ? raw.name
+              : undefined,
+    };
+  }
+
+  public async logoutSession(): Promise<void> {
+    if (this.token) {
+      try {
+        await this.requestJson<void>("/api/v1/auth/logout", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+      } catch (err) {
+        if (!(err instanceof ApiError && (err.status === 401 || err.status === 404))) {
+          // Still clear local session after best-effort revoke
+        }
       }
-    } catch {
-      this.setToken(null);
+    }
+    this.setToken(null);
+    this.online = false;
+  }
+
+  public async initSession(): Promise<SessionInitResult> {
+    let authMode: AuthModeInfo = { dev_auth_enabled: false, password_auth_enabled: true };
+    try {
+      authMode = await this.getAuthMode();
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.status === 404) {
+          // Legacy server build without /auth/mode: attempt dev-login fallback safely below
+          authMode = { dev_auth_enabled: true, password_auth_enabled: false };
+        } else {
+          this.online = false;
+          return {
+            authenticated: false,
+            serverReachable: true,
+            session: null,
+            authMode,
+            error: err.message,
+          };
+        }
+      } else {
+        // Network error -> server unreachable (true offline standalone darkroom)
+        this.online = false;
+        return {
+          authenticated: false,
+          serverReachable: false,
+          session: null,
+          authMode: { dev_auth_enabled: false, password_auth_enabled: false },
+        };
+      }
     }
 
-    try {
-      const login = await this.requestJson<AuthSession>("/api/v1/auth/dev-login", {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      if (login.token) {
-        this.setToken(login.token);
+    if (this.token) {
+      try {
+        const me = await this.requestJson<AuthSession>("/api/v1/me");
+        this.online = true;
+        return {
+          authenticated: true,
+          serverReachable: true,
+          session: { ...me, token: this.token },
+          authMode,
+        };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          // ONLY clear stored token on HTTP 401 Unauthorized!
+          this.setToken(null);
+        } else {
+          // Preserve stored token on 429 / 5xx / transient network failure!
+          this.online = false;
+          return {
+            authenticated: false,
+            serverReachable: true,
+            session: null,
+            authMode,
+            error: err instanceof Error ? err.message : "会话验证失败",
+          };
+        }
       }
-      this.online = true;
-      return login;
-    } catch {
-      this.online = false;
-      return null;
     }
+
+    if (authMode.dev_auth_enabled) {
+      try {
+        const login = await this.requestJson<AuthSession>("/api/v1/auth/dev-login", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        if (login.token) {
+          this.setToken(login.token);
+        }
+        this.online = true;
+        return {
+          authenticated: true,
+          serverReachable: true,
+          session: login,
+          authMode,
+        };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 403) {
+          this.online = false;
+          return {
+            authenticated: false,
+            serverReachable: true,
+            session: null,
+            authMode: { dev_auth_enabled: false, password_auth_enabled: true },
+          };
+        }
+        this.online = false;
+        return {
+          authenticated: false,
+          serverReachable: true,
+          session: null,
+          authMode,
+          error: err instanceof Error ? err.message : "开发环境自动登录失败",
+        };
+      }
+    }
+
+    // Production mode: server is reachable, dev auth is disabled, user must sign in explicitly
+    this.online = false;
+    return {
+      authenticated: false,
+      serverReachable: true,
+      session: null,
+      authMode,
+    };
   }
 
   public async listProjects(): Promise<ProjectSummary[]> {
@@ -552,22 +720,49 @@ export class KromaApiClient {
     const tenantP = raw.tenant_profile as Record<string, unknown> | undefined;
     const projectP = raw.project_profile as Record<string, unknown> | undefined;
 
-    const projectContent = String(projectP?.content ?? (projectId ? tp.content ?? "" : ""));
-    const tenantContent = String(tenantP?.content ?? (!projectId ? tp.content ?? "" : ""));
+    const serverScope = String(raw.scope ?? tp.scope ?? "").toLowerCase();
     const activeScope: "tenant" | "project" =
-      tp.scope === "tenant" || (!projectContent && Boolean(tenantContent)) ? "tenant" : "project";
+      serverScope === "tenant"
+        ? "tenant"
+        : serverScope === "project"
+          ? "project"
+          : projectId
+            ? "project"
+            : "tenant";
+
+    const tenantContent = String(
+      tenantP?.content ?? (activeScope === "tenant" ? raw.content ?? tp.content ?? "" : ""),
+    );
+    const projectContent = String(
+      projectP?.content ?? (activeScope === "project" ? raw.content ?? tp.content ?? "" : ""),
+    );
+    const mergedContent =
+      typeof tp.merged === "string"
+        ? tp.merged
+        : [tenantContent.trim(), projectContent.trim()].filter(Boolean).join("\n");
 
     return {
       scope: activeScope,
-      project_id: projectId ?? (typeof tp.project_id === "string" ? tp.project_id : null),
-      content: projectContent || tenantContent || String(tp.content ?? ""),
+      project_id:
+        projectId ??
+        (typeof raw.project_id === "string" && raw.project_id
+          ? raw.project_id
+          : typeof tp.project_id === "string" && tp.project_id
+            ? tp.project_id
+            : null),
+      content: activeScope === "project" ? projectContent : tenantContent,
+      merged_content: mergedContent,
       tenant_content: tenantContent,
       project_content: projectContent,
       updated_at: typeof tp.updated_at === "string" ? tp.updated_at : undefined,
     };
   }
 
-  public async updateTaste(payload: TasteProfile): Promise<TasteProfile> {
+  public async updateTaste(payload: {
+    scope: "tenant" | "project";
+    project_id?: string | null;
+    content: string;
+  }): Promise<TasteProfile> {
     const body = {
       scope: payload.scope,
       project_id: payload.scope === "project" ? payload.project_id ?? "" : "",
@@ -578,10 +773,18 @@ export class KromaApiClient {
       body: JSON.stringify(body),
     });
     const tp = (raw.taste_profile as Record<string, unknown> | undefined) ?? raw;
+    const serverScope = String(raw.scope ?? tp.scope ?? payload.scope).toLowerCase();
+    const scope: "tenant" | "project" = serverScope === "tenant" ? "tenant" : "project";
+    const savedContent = String(raw.content ?? tp.content ?? payload.content);
     return {
-      scope: payload.scope,
-      project_id: payload.project_id ?? null,
-      content: String(tp.content ?? payload.content),
+      scope,
+      project_id:
+        scope === "project"
+          ? String(raw.project_id ?? tp.project_id ?? payload.project_id ?? "") || null
+          : null,
+      content: savedContent,
+      tenant_content: scope === "tenant" ? savedContent : "",
+      project_content: scope === "project" ? savedContent : "",
       updated_at: typeof tp.updated_at === "string" ? tp.updated_at : undefined,
     };
   }
@@ -635,7 +838,7 @@ export class KromaApiClient {
     );
 
     if (!res.ok || !res.body) {
-      throw new Error(`SSE 连接失败 (HTTP ${res.status})`);
+      throw new ApiError(`SSE 连接失败 (HTTP ${res.status})`, res.status);
     }
 
     const reader = res.body.getReader();
@@ -665,34 +868,45 @@ export class KromaApiClient {
   public async downloadSignedUrl(url: string): Promise<Blob> {
     const full = url.startsWith("http") ? url : `${this.baseUrl}${url}`;
     const res = await fetch(full);
-    if (!res.ok) throw new Error(`下载失败 (HTTP ${res.status})`);
+    if (!res.ok) throw new ApiError(`下载失败 (HTTP ${res.status})`, res.status);
     return await res.blob();
   }
 
   public async exportAsset(assetId: string, params: ExportAssetParams): Promise<Blob> {
+    const bodyPayload: Record<string, unknown> = {
+      revision_id: params.revision_id ?? "",
+      format: params.format,
+      quality: params.quality,
+      max_edge: params.max_edge ?? 0,
+      color_space: params.color_space,
+      preserve_exif: params.preserve_exif,
+    };
+    if (params.recipe) {
+      bodyPayload.recipe = serializeSparseRecipe(params.recipe);
+    }
     const res = await fetch(
       `${this.baseUrl}/api/v1/assets/${encodeURIComponent(assetId)}/export`,
       {
         method: "POST",
         headers: this.headers({ "Content-Type": "application/json" }),
-        body: JSON.stringify({
-          revision_id: params.revision_id ?? "",
-          format: params.format,
-          quality: params.quality,
-          max_edge: params.max_edge ?? 0,
-          color_space: params.color_space,
-          preserve_exif: params.preserve_exif,
-        }),
+        body: JSON.stringify(bodyPayload),
       },
     );
     if (!res.ok) {
-      throw new Error(`导出失败 (HTTP ${res.status})`);
+      let detail = `导出失败 (HTTP ${res.status})`;
+      try {
+        const errBody = (await res.json()) as { error?: string; message?: string };
+        detail = errBody.message ?? errBody.error ?? detail;
+      } catch {
+        // fallback to status
+      }
+      throw new ApiError(detail, res.status);
     }
     const ct = res.headers.get("Content-Type") ?? "";
     if (ct.includes("application/json")) {
       const body = (await res.json()) as { download_url?: string };
       if (!body.download_url) {
-        throw new Error("服务端未返回导出下载地址");
+        throw new ApiError("服务端未返回导出下载地址", 500);
       }
       return await this.downloadSignedUrl(body.download_url);
     }
@@ -774,35 +988,34 @@ export class KromaApiClient {
   public async auditBatch(
     batchId: string,
     clusterId?: string,
-  ): Promise<{ audit_summary: string; contact_sheet_url?: string; repaired_count?: number }> {
-    try {
-      const raw = await this.requestJson<Record<string, unknown>>(
-        `/api/v1/batches/${encodeURIComponent(batchId)}/audit`,
-        {
-          method: "POST",
-          body: JSON.stringify({ cluster_id: clusterId ?? "" }),
-        },
-      );
-      return {
-        audit_summary: String(raw.audit_summary ?? raw.summary ?? "已完成离群帧视觉抽检"),
-        contact_sheet_url:
-          typeof raw.contact_sheet_url === "string" ? raw.contact_sheet_url : undefined,
-        repaired_count: typeof raw.repaired_count === "number" ? raw.repaired_count : undefined,
-      };
-    } catch {
-      // Fallback to propagate with run_audit=true if /audit endpoint is not mounted
-      const res = await this.propagateBatch(batchId, {
-        cluster_id: clusterId ?? "",
-        adapt_exposure: true,
-        adapt_wb: true,
-        rebind_regions: true,
-        run_audit: true,
-      });
-      return {
-        audit_summary: res.audit_summary ?? "已完成离群帧 3×3 联系表抽检",
-        contact_sheet_url: res.contact_sheet_url,
-      };
-    }
+  ): Promise<{
+    audit_summary: string;
+    contact_sheet_url?: string;
+    repaired_count: number;
+    applied: number;
+  }> {
+    const raw = await this.requestJson<Record<string, unknown>>(
+      `/api/v1/batches/${encodeURIComponent(batchId)}/audit`,
+      {
+        method: "POST",
+        body: JSON.stringify({ cluster_id: clusterId ?? "" }),
+      },
+    );
+    const repairsLen = Array.isArray(raw.repairs) ? raw.repairs.length : 0;
+    const repairedCount =
+      typeof raw.repaired_count === "number"
+        ? raw.repaired_count
+        : typeof raw.applied === "number"
+          ? raw.applied
+          : repairsLen;
+    const applied = typeof raw.applied === "number" ? raw.applied : repairedCount;
+    return {
+      audit_summary: String(raw.audit_summary ?? raw.summary ?? "已完成离群帧视觉抽检"),
+      contact_sheet_url:
+        typeof raw.contact_sheet_url === "string" ? raw.contact_sheet_url : undefined,
+      repaired_count: repairedCount,
+      applied,
+    };
   }
 
   public async exportBatch(
@@ -894,15 +1107,40 @@ export function normalizeBatchEnvelope(
     };
   });
 
+  const repairsLen = Array.isArray(raw.repairs) ? raw.repairs.length : undefined;
+  const repairedCount =
+    typeof raw.repaired_count === "number"
+      ? raw.repaired_count
+      : typeof raw.applied === "number"
+        ? raw.applied
+        : repairsLen;
+  const applied = typeof raw.applied === "number" ? raw.applied : repairedCount;
+
   return {
     batch_id: batchId,
     project_id: projectId,
     clusters,
     skipped_geometric_shapes: Boolean(raw.skipped_geometric_shapes),
-    audit_summary: typeof raw.audit_summary === "string" ? raw.audit_summary : undefined,
+    audit_summary:
+      typeof raw.audit_summary === "string"
+        ? raw.audit_summary
+        : typeof raw.summary === "string"
+          ? raw.summary
+          : undefined,
     contact_sheet_url:
       typeof raw.contact_sheet_url === "string" ? raw.contact_sheet_url : undefined,
+    repaired_count: repairedCount,
+    applied,
   };
+}
+
+function parseMaybeJson(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
 }
 
 function buildBatchCard(
@@ -914,6 +1152,7 @@ function buildBatchCard(
   const aid = String(it.asset_id ?? "");
   const asset = assetMap.get(aid);
   const isAnchor = Boolean(it.is_anchor) || aid === anchorAssetId;
+  const rawRecipe = it.recipe ?? parseMaybeJson(it.recipe_json);
   return {
     asset_id: aid,
     filename: String(it.filename ?? asset?.filename ?? aid),
@@ -925,6 +1164,7 @@ function buildBatchCard(
     deviation_score: Number(it.deviation_score ?? 0),
     is_outlier: Boolean(it.is_outlier),
     critic: normalizeCritic(it.critic),
+    recipe: rawRecipe && typeof rawRecipe === "object" ? canonicalizeRecipe(rawRecipe) : undefined,
     applied_revision_id:
       typeof it.applied_revision_id === "string" ? it.applied_revision_id : undefined,
   };

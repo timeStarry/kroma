@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ApiError,
+  KromaApiClient,
   normalizeBatchEnvelope,
   normalizeCritic,
   parseSseChunkBuffer,
@@ -17,6 +19,7 @@ import {
   createDefaultRecipe,
   enforceFieldLocks,
   formatLockLabel,
+  parseStrictSliderNumber,
   toggleFieldLock,
 } from "../src/engine/recipe";
 
@@ -67,12 +70,13 @@ describe("Anti-AI-Overwrite Lock Gate & Local Agent", () => {
     expect(res.blockedLockedFields).toContain("look");
   });
 
-  it("generates 3 blind-selection variants with Critic reports", () => {
+  it("generates 3 blind-selection variants without fabricated offline Critic scores", () => {
     const base = createDefaultRecipe();
     const res = runLocalDeterministicAgent("生成 3 方案", "variants", base, []);
     expect(res.routeTier).toBe("tier_1_variants");
     expect(res.variants).toHaveLength(3);
-    expect(res.variants?.[0].critic?.verdict).toBe("PASS");
+    expect(res.variants?.[0].critic).toBeNull();
+    expect(res.critic).toBeNull();
   });
 });
 
@@ -142,6 +146,12 @@ describe("3D LUT .cube & Honest Lightroom .xmp", () => {
             threshold: "<= 2.0%",
             message: "高光轻微溢出",
           },
+          {
+            id: "corrupt_check",
+            status: "GARBAGE_STATE",
+            value: 0,
+            message: "未知状态不得伪装 PASS",
+          },
         ],
       },
     });
@@ -150,10 +160,13 @@ describe("3D LUT .cube & Honest Lightroom .xmp", () => {
     expect(nested?.score).toBe(84.5);
     expect(nested?.checks[0].name).toBe("highlight_clip");
     expect(nested?.checks[0].threshold).toBe("<= 2.0%");
+    expect(nested?.checks[1].status).toBe("UNKNOWN");
 
     const batch = normalizeBatchEnvelope(
       {
         batch_id: "b_1",
+        repaired_count: 2,
+        applied: 2,
         clusters: [
           {
             cluster_id: "c_0",
@@ -172,6 +185,7 @@ describe("3D LUT .cube & Honest Lightroom .xmp", () => {
             is_anchor: true,
             delta_ev: 0,
             delta_cct: 0,
+            recipe: { version: 2, tone: { exposure: 0.4 } },
           },
           {
             asset_id: "a_2",
@@ -187,10 +201,147 @@ describe("3D LUT .cube & Honest Lightroom .xmp", () => {
       [],
     );
     expect(batch.batch_id).toBe("b_1");
+    expect(batch.repaired_count).toBe(2);
+    expect(batch.applied).toBe(2);
     expect(batch.clusters).toHaveLength(1);
     expect(batch.clusters[0].items).toHaveLength(2);
+    expect(batch.clusters[0].items[0].recipe?.tone.exposure).toBeCloseTo(0.4, 4);
     expect(batch.clusters[0].items[1].is_outlier).toBe(true);
     expect(batch.clusters[0].items[1].delta_ev).toBe(0.65);
+  });
+
+  it("validates slider inline numeric strings strictly without silent mutation", () => {
+    expect(parseStrictSliderNumber("0.35")).toBe(0.35);
+    expect(parseStrictSliderNumber("+1.5")).toBe(1.5);
+    expect(parseStrictSliderNumber("-42")).toBe(-42);
+    expect(parseStrictSliderNumber(".5")).toBe(0.5);
+    expect(parseStrictSliderNumber("1,5")).toBeNull();
+    expect(parseStrictSliderNumber("1e2")).toBeNull();
+    expect(parseStrictSliderNumber("1.2.3")).toBeNull();
+    expect(parseStrictSliderNumber("--5")).toBeNull();
+    expect(parseStrictSliderNumber("")).toBeNull();
+  });
+});
+
+describe("KromaApiClient Auth, Error Status, Audit & Export Contracts", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("preserves stored token on HTTP 429/500 and clears token ONLY on HTTP 401", async () => {
+    const client = new KromaApiClient("http://localhost:8080");
+    client.setToken("tok_keep_me");
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/mode")) {
+        return new Response(JSON.stringify({ dev_auth_enabled: false, password_auth_enabled: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/v1/me")) {
+        return new Response(JSON.stringify({ error: "rate limited" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const rateLimited = await client.initSession();
+    expect(rateLimited.authenticated).toBe(false);
+    expect(rateLimited.serverReachable).toBe(true);
+    expect(client.getToken()).toBe("tok_keep_me");
+
+    // Now return 401 on /me -> MUST clear token and report production unauthenticated state
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/mode")) {
+        return new Response(JSON.stringify({ dev_auth_enabled: false, password_auth_enabled: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/v1/me")) {
+        return new Response(JSON.stringify({ error: "unauthorized" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const expired = await client.initSession();
+    expect(expired.authenticated).toBe(false);
+    expect(expired.serverReachable).toBe(true);
+    expect(expired.authMode.dev_auth_enabled).toBe(false);
+    expect(client.getToken()).toBeNull();
+  });
+
+  it("never falls back to propagateBatch when auditBatch fails, and sends recipe on exportAsset", async () => {
+    const client = new KromaApiClient("http://localhost:8080");
+    client.setToken("tok_valid");
+
+    const calledUrls: string[] = [];
+    let capturedExportBody: Record<string, unknown> | null = null;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes("/audit")) {
+        return new Response(JSON.stringify({ error: "vlm quota exceeded" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/export")) {
+        capturedExportBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(new Blob(["ok"]), {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    await expect(client.auditBatch("batch_1", "cl_1")).rejects.toBeInstanceOf(ApiError);
+    expect(calledUrls.some((u) => u.includes("/propagate"))).toBe(false);
+
+    const rec = createDefaultRecipe();
+    rec.tone.exposure = 0.75;
+    await client.exportAsset("asset_1", { format: "jpeg", quality: 92, recipe: rec });
+    expect(capturedExportBody).not.toBeNull();
+    expect((capturedExportBody as unknown as { recipe?: { tone?: { exposure?: number } } }).recipe?.tone?.exposure).toBe(0.75);
+  });
+
+  it("preserves server scope and separates tenant_content vs project_content in getTaste", async () => {
+    const client = new KromaApiClient("http://localhost:8080");
+    client.setToken("tok_valid");
+
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          scope: "project",
+          project_id: "proj_9",
+          content: "",
+          tenant_profile: { content: "全局偏胶片柔和" },
+          project_profile: { content: "" },
+          taste_profile: { scope: "project", content: "", merged: "全局偏胶片柔和" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const tp = await client.getTaste("proj_9");
+    expect(tp.scope).toBe("project");
+    expect(tp.project_content).toBe("");
+    expect(tp.tenant_content).toBe("全局偏胶片柔和");
+    expect(tp.content).toBe("");
+    expect(tp.merged_content).toBe("全局偏胶片柔和");
   });
 
   it("honestly discloses unmapped 3D LUT and local masks in XMP export", () => {

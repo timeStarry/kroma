@@ -33,23 +33,27 @@ const (
 // Server serves Kroma's public B/S API, Fetch SSE, stateless HMAC media, and static Web UI.
 // It NEVER mounts /metrics (internal ops port only).
 type Server struct {
-	cfg       config.Config
-	store     *store.Store
-	storage   storage.ObjectStore
-	engine    engine.Engine
-	orch      *harness.Orchestrator
-	signer    *security.MediaSigner
-	limiter   *security.TenantRateLimiter
-	metrics   *metrics.Registry
-	logger    *slog.Logger
-	mux       *http.ServeMux
-	exportSem chan struct{}
-	exportWG  sync.WaitGroup
+	baseCtx     context.Context
+	cfg         config.Config
+	store       *store.Store
+	storage     storage.ObjectStore
+	engine      engine.Engine
+	orch        *harness.Orchestrator
+	signer      *security.MediaSigner
+	limiter     *security.TenantRateLimiter
+	metrics     *metrics.Registry
+	logger      *slog.Logger
+	mux         *http.ServeMux
+	exportQueue chan struct{}
+	exportSem   chan struct{}
+	exportWG    sync.WaitGroup
 }
 
 type authPrincipal struct {
-	TenantID string
-	UserID   string
+	TenantID  string
+	UserID    string
+	AuthType  string // "session" | "api_key"
+	TokenHash string
 }
 
 type ctxKey string
@@ -70,20 +74,29 @@ func NewServer(
 		logger = slog.Default()
 	}
 	s := &Server{
-		cfg:       cfg,
-		store:     st,
-		storage:   objStore,
-		engine:    eng,
-		orch:      orch,
-		signer:    signer,
-		limiter:   security.NewTenantRateLimiter(30, 60),
-		metrics:   reg,
-		logger:    logger,
-		mux:       http.NewServeMux(),
-		exportSem: make(chan struct{}, 2), // bounded batch export concurrency
+		baseCtx:     context.Background(),
+		cfg:         cfg,
+		store:       st,
+		storage:     objStore,
+		engine:      eng,
+		orch:        orch,
+		signer:      signer,
+		limiter:     security.NewTenantRateLimiter(30, 60),
+		metrics:     reg,
+		logger:      logger,
+		mux:         http.NewServeMux(),
+		exportQueue: make(chan struct{}, 4), // bounded queued+running batch export cap
+		exportSem:   make(chan struct{}, 2), // bounded concurrent batch export renders
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetBaseContext binds background tasks (such as async batch exports) to the service root context.
+func (s *Server) SetBaseContext(ctx context.Context) {
+	if ctx != nil {
+		s.baseCtx = ctx
+	}
 }
 
 // WaitExports waits for in-flight background batch export jobs to finish during graceful shutdown.
@@ -105,6 +118,9 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) registerRoutes() {
 	// Auth & Account
+	s.mux.HandleFunc("GET /api/v1/auth/mode", s.handleAuthMode)
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handlePasswordLogin)
+	s.mux.Handle("POST /api/v1/auth/logout", s.requireAuth(s.handleLogout))
 	s.mux.HandleFunc("POST /api/v1/auth/dev-login", s.handleDevLogin)
 	s.mux.Handle("POST /api/v1/auth/api-keys", s.requireAuth(s.handleCreateAPIKey))
 	s.mux.Handle("GET /api/v1/auth/api-keys", s.requireAuth(s.handleListAPIKeys))
@@ -192,13 +208,29 @@ func (s *Server) instrument(next http.Handler) http.Handler {
 			}
 		}()
 
-		// CORS & security headers emitted on ALL responses (not only OPTIONS)
+		// Security headers emitted on ALL responses
 		sr.Header().Set("X-Content-Type-Options", "nosniff")
-		sr.Header().Set("Access-Control-Allow-Origin", "*")
-		sr.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		sr.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
-		sr.Header().Set("Access-Control-Expose-Headers", "X-Kroma-LUT-Size, X-Kroma-LUT-Format, X-Kroma-Domain-Min, X-Kroma-Domain-Max")
-		if r.Method == http.MethodOptions {
+		sr.Header().Set("X-Frame-Options", "DENY")
+		sr.Header().Set("Referrer-Policy", "no-referrer")
+
+		// CORS headers emitted ONLY when explicitly configured or in local development mode (same-origin by default).
+		allowOrigin := strings.TrimSpace(s.cfg.CORSAllowedOrigin)
+		if allowOrigin == "" && s.cfg.AppEnv == "development" {
+			allowOrigin = "*"
+		}
+		if allowOrigin != "" {
+			sr.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+			if allowOrigin != "*" {
+				sr.Header().Add("Vary", "Origin")
+			}
+			sr.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			sr.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
+			sr.Header().Set("Access-Control-Expose-Headers", "X-Kroma-LUT-Size, X-Kroma-LUT-Format, X-Kroma-Domain-Min, X-Kroma-Domain-Max")
+			if r.Method == http.MethodOptions {
+				sr.WriteHeader(http.StatusNoContent)
+				return
+			}
+		} else if r.Method == http.MethodOptions {
 			sr.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -227,12 +259,33 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.Handler {
 
 		var p authPrincipal
 		if sess, err := s.store.LookupSessionByHash(r.Context(), hash); err == nil {
-			p = authPrincipal{TenantID: sess.TenantID, UserID: sess.UserID}
-		} else if key, err := s.store.LookupAPIKeyByHash(r.Context(), hash); err == nil {
-			p = authPrincipal{TenantID: key.TenantID, UserID: key.UserID}
-		} else {
-			writeError(w, http.StatusUnauthorized, "invalid or expired token")
+			p = authPrincipal{
+				TenantID:  sess.TenantID,
+				UserID:    sess.UserID,
+				AuthType:  "session",
+				TokenHash: hash,
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			s.logger.Error("session lookup backend error", "err", err)
+			writeError(w, http.StatusServiceUnavailable, "authentication service unavailable")
 			return
+		} else {
+			key, kerr := s.store.LookupAPIKeyByHash(r.Context(), hash)
+			if kerr == nil {
+				p = authPrincipal{
+					TenantID:  key.TenantID,
+					UserID:    key.UserID,
+					AuthType:  "api_key",
+					TokenHash: hash,
+				}
+			} else if !errors.Is(kerr, store.ErrNotFound) {
+				s.logger.Error("api key lookup backend error", "err", kerr)
+				writeError(w, http.StatusServiceUnavailable, "authentication service unavailable")
+				return
+			} else {
+				writeError(w, http.StatusUnauthorized, "invalid or expired token")
+				return
+			}
 		}
 
 		if !s.limiter.Allow(p.TenantID) {
@@ -251,8 +304,103 @@ func getPrincipal(r *http.Request) authPrincipal {
 
 // --- Auth & Account Handlers ---
 
+func (s *Server) isDevAuthActive() bool {
+	return s.cfg.DevAuthEnabled && (s.cfg.AppEnv == "development" || s.cfg.AppEnv == "test")
+}
+
+func (s *Server) handleAuthMode(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app_env":               s.cfg.AppEnv,
+		"dev_auth_enabled":      s.isDevAuthActive(),
+		"password_auth_enabled": true,
+		"self_signup_enabled":   false,
+	})
+}
+
+func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		TenantID string `json:"tenant_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	if email == "" || req.Password == "" {
+		writeError(w, http.StatusBadRequest, "email and password are required")
+		return
+	}
+
+	ctx := r.Context()
+	var usr store.User
+	var err error
+	if tid := strings.TrimSpace(req.TenantID); tid != "" {
+		usr, err = s.store.GetTenantUserByEmail(ctx, tid, email)
+	} else {
+		usr, err = s.store.GetUserByEmail(ctx, email)
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusUnauthorized, "invalid email or password")
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, "authentication service unavailable")
+		return
+	}
+	if usr.PasswordHash == "" || !security.VerifyPassword(req.Password, usr.PasswordHash) {
+		writeError(w, http.StatusUnauthorized, "invalid email or password")
+		return
+	}
+
+	ten, err := s.store.GetTenant(ctx, usr.TenantID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load tenant")
+		return
+	}
+
+	rawTok, hashTok, err := security.GenerateToken("krs_")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate session token")
+		return
+	}
+	sess, err := s.store.CreateSession(ctx, store.Session{
+		TenantID:  ten.ID,
+		UserID:    usr.ID,
+		TokenHash: hashTok,
+		ExpiresAt: time.Now().UTC().Add(30 * 24 * time.Hour),
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create session")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":      rawTok,
+		"expires_at": sess.ExpiresAt,
+		"user_id":    usr.ID,
+		"tenant_id":  ten.ID,
+		"email":      usr.Email,
+		"name":       usr.DisplayName,
+		"tenant":     ten,
+		"user":       usr,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	p := getPrincipal(r)
+	if p.AuthType == "session" && p.TokenHash != "" {
+		if err := s.store.RevokeSessionByHash(r.Context(), p.TokenHash); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to revoke session")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
-	if !s.cfg.DevAuthEnabled || s.cfg.AppEnv == "production" {
+	if !s.isDevAuthActive() {
 		writeError(w, http.StatusForbidden, "dev-login is disabled")
 		return
 	}
@@ -262,7 +410,10 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 		Email       string `json:"email"`
 		DisplayName string `json:"display_name"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
 	if req.TenantID == "" {
 		req.TenantID = "ten_dev"
 	}
@@ -291,7 +442,7 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	usr, err := s.store.GetUserByEmail(ctx, ten.ID, req.Email)
+	usr, err := s.store.GetTenantUserByEmail(ctx, ten.ID, req.Email)
 	if errors.Is(err, store.ErrNotFound) {
 		usr, err = s.store.CreateUser(ctx, store.User{
 			TenantID:    ten.ID,
@@ -335,6 +486,10 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
+	if p.AuthType != "session" {
+		writeError(w, http.StatusForbidden, "session authentication required to create API keys")
+		return
+	}
 	var req struct {
 		Name string `json:"name"`
 	}
@@ -379,6 +534,10 @@ func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
+	if p.AuthType != "session" {
+		writeError(w, http.StatusForbidden, "session authentication required to revoke API keys")
+		return
+	}
 	if err := s.store.RevokeAPIKey(r.Context(), p.TenantID, r.PathValue("id")); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "api key not found")
@@ -522,38 +681,33 @@ func (s *Server) handleStreamAgentRun(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	sendEvent := func(ev store.AgentEvent) bool {
+	sendEvent := func(ev store.AgentEvent) (done bool, writeErr error) {
 		if ev.ID <= lastID {
-			return false
+			return false, nil
 		}
 		lastID = ev.ID
-		fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.EventType, ev.PayloadJSON)
+		if _, werr := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.EventType, ev.PayloadJSON); werr != nil {
+			return false, werr
+		}
 		flusher.Flush()
-		return ev.EventType == "done"
+		return ev.EventType == "done", nil
 	}
 
-	// 1. Replay persisted events after Last-Event-ID
-	backlog, err := s.store.ListAgentEventsAfter(r.Context(), p.TenantID, runID, lastID)
-	if err == nil {
-		for _, ev := range backlog {
-			if sendEvent(ev) {
-				return
+	checkTerminalAndFinish := func() (finished bool) {
+		freshRun, ferr := s.store.GetAgentRun(r.Context(), p.TenantID, runID)
+		if ferr != nil || !isTerminalRunStatus(freshRun.Status) {
+			return false
+		}
+		more, merr := s.store.ListAgentEventsAfter(r.Context(), p.TenantID, runID, lastID)
+		if merr == nil {
+			for _, ev := range more {
+				done, werr := sendEvent(ev)
+				if werr != nil || done {
+					return true
+				}
 			}
 		}
-	}
-
-	// P1-6 Race Fix: ALWAYS re-query GetAgentRun AFTER Subscribe + backlog replay.
-	// If the run reached a terminal state between initial lookup and subscribe, replay any
-	// stragglers and terminate immediately so clients NEVER hang on reconnect!
-	freshRun, ferr := s.store.GetAgentRun(r.Context(), p.TenantID, runID)
-	if ferr == nil && isTerminalRunStatus(freshRun.Status) {
-		more, _ := s.store.ListAgentEventsAfter(r.Context(), p.TenantID, runID, lastID)
-		for _, ev := range more {
-			if sendEvent(ev) {
-				return
-			}
-		}
-		// Synthesize terminal done event if somehow absent after Last-Event-ID
+		// Synthesize terminal done event if absent after Last-Event-ID
 		donePayload, _ := json.Marshal(map[string]any{
 			"run_id":             freshRun.ID,
 			"status":             freshRun.Status,
@@ -561,29 +715,56 @@ func (s *Server) handleStreamAgentRun(w http.ResponseWriter, r *http.Request) {
 			"result_revision_id": freshRun.ResultRevisionID,
 			"error":              freshRun.ErrorMsg,
 		})
-		fmt.Fprintf(w, "event: done\ndata: %s\n\n", string(donePayload))
+		_, _ = fmt.Fprintf(w, "event: done\ndata: %s\n\n", string(donePayload))
 		flusher.Flush()
+		return true
+	}
+
+	// 1. Replay persisted events after Last-Event-ID (abort immediately if replay fails!)
+	backlog, err := s.store.ListAgentEventsAfter(r.Context(), p.TenantID, runID, lastID)
+	if err != nil {
+		s.logger.Warn("sse backlog replay failed", "run_id", runID, "err", err)
+		return
+	}
+	for _, ev := range backlog {
+		done, werr := sendEvent(ev)
+		if werr != nil || done {
+			return
+		}
+	}
+
+	// P1-6 Race Fix: ALWAYS re-query GetAgentRun AFTER Subscribe + backlog replay.
+	if checkTerminalAndFinish() {
 		return
 	}
 	_ = run
 
-	// 2. Stream live events with keepalive
+	// 2. Stream live events with keepalive + periodic terminal-state recheck
 	keepalive := time.NewTicker(15 * time.Second)
 	defer keepalive.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case ev := <-liveCh:
+		case ev, ok := <-liveCh:
+			if !ok {
+				return
+			}
 			if ev.TenantID != p.TenantID {
 				continue
 			}
-			if sendEvent(ev) {
+			done, werr := sendEvent(ev)
+			if werr != nil || done {
 				return
 			}
 		case <-keepalive.C:
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			if _, werr := fmt.Fprint(w, ": keepalive\n\n"); werr != nil {
+				return
+			}
 			flusher.Flush()
+			if checkTerminalAndFinish() {
+				return
+			}
 		}
 	}
 }
@@ -601,7 +782,8 @@ func isTerminalRunStatus(st string) bool {
 
 func (s *Server) handleServeMedia(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
-	claims, err := s.signer.Verify(token, time.Now().UTC())
+	now := time.Now().UTC()
+	claims, err := s.signer.Verify(token, now)
 	if err != nil {
 		if errors.Is(err, security.ErrExpiredMediaToken) {
 			writeError(w, http.StatusForbidden, "media url expired")
@@ -635,23 +817,40 @@ func (s *Server) handleServeMedia(w http.ResponseWriter, r *http.Request) {
 			ct = "application/octet-stream"
 		}
 	}
+	// Clamp Cache-Control max-age strictly to remaining token TTL (capped at 900s).
+	remainingTTL := claims.ExpBucket - now.Unix()
+	if remainingTTL < 0 {
+		remainingTTL = 0
+	}
+	if remainingTTL > security.MediaBucketSeconds {
+		remainingTTL = security.MediaBucketSeconds
+	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	w.Header().Set("Cache-Control", "private, max-age=900, immutable")
+	w.Header().Set("Cache-Control", fmt.Sprintf("private, max-age=%d, immutable", remainingTTL))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, rc)
 }
 
-func (s *Server) signMediaURL(tenantID, objectKey, purpose string) string {
+func (s *Server) signMediaURLChecked(tenantID, objectKey, purpose string) (string, error) {
 	if objectKey == "" {
-		return ""
+		return "", nil
 	}
 	tok, _, err := s.signer.Sign(tenantID, objectKey, purpose, time.Now().UTC())
 	if err != nil {
+		return "", err
+	}
+	return "/media/" + tok, nil
+}
+
+func (s *Server) signMediaURL(tenantID, objectKey, purpose string) string {
+	urlStr, err := s.signMediaURLChecked(tenantID, objectKey, purpose)
+	if err != nil {
+		s.logger.Warn("sign media url failed", "tenant_id", tenantID, "purpose", purpose, "err", err)
 		return ""
 	}
-	return "/media/" + tok
+	return urlStr
 }
 
 // --- Static Web UI (web/dist) ---

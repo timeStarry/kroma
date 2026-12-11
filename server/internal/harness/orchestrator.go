@@ -67,13 +67,14 @@ func (b *EventBroker) Publish(ev store.AgentEvent) {
 
 // Config holds Orchestrator dependencies.
 type Config struct {
-	Store       *store.Store
-	Storage     storage.ObjectStore
-	Engine      engine.Engine
-	LLM         llm.Client
-	Metrics     *metrics.Registry
-	VLMModel    string
-	FastModel   string
+	BaseCtx        context.Context
+	Store          *store.Store
+	Storage        storage.ObjectStore
+	Engine         engine.Engine
+	LLM            llm.Client
+	Metrics        *metrics.Registry
+	VLMModel       string
+	FastModel      string
 	ScratchRoot    string
 	SandboxTTL     time.Duration
 	MinWallTimeout time.Duration
@@ -82,6 +83,7 @@ type Config struct {
 
 // Orchestrator executes the Kroma Bounded Agent Harness v1.1 state machine.
 type Orchestrator struct {
+	baseCtx        context.Context
 	store          *store.Store
 	storage        storage.ObjectStore
 	engine         engine.Engine
@@ -96,9 +98,13 @@ type Orchestrator struct {
 	Broker         *EventBroker
 
 	activeCancels sync.Map // runID -> context.CancelFunc
+	runWG         sync.WaitGroup
 }
 
 func NewOrchestrator(cfg Config) *Orchestrator {
+	if cfg.BaseCtx == nil {
+		cfg.BaseCtx = context.Background()
+	}
 	if cfg.VLMModel == "" {
 		cfg.VLMModel = "gpt-5.4"
 	}
@@ -115,18 +121,19 @@ func NewOrchestrator(cfg Config) *Orchestrator {
 		cfg.Logger = slog.Default()
 	}
 	return &Orchestrator{
-		store:       cfg.Store,
-		storage:     cfg.Storage,
-		engine:      cfg.Engine,
-		llm:         cfg.LLM,
-		metrics:     cfg.Metrics,
-		vlmModel:    cfg.VLMModel,
-		fastModel:   cfg.FastModel,
+		baseCtx:        cfg.BaseCtx,
+		store:          cfg.Store,
+		storage:        cfg.Storage,
+		engine:         cfg.Engine,
+		llm:            cfg.LLM,
+		metrics:        cfg.Metrics,
+		vlmModel:       cfg.VLMModel,
+		fastModel:      cfg.FastModel,
 		scratchRoot:    cfg.ScratchRoot,
 		sandboxTTL:     cfg.SandboxTTL,
 		minWallTimeout: cfg.MinWallTimeout,
 		logger:         cfg.Logger,
-		Broker:      NewEventBroker(),
+		Broker:         NewEventBroker(),
 	}
 }
 
@@ -155,20 +162,35 @@ type RunOutcome struct {
 }
 
 // StartRun validates tenancy, classifies intent, atomically reserves quota, creates the
-// agent_runs record, and starts asynchronous execution.
+// agent_runs record, and starts asynchronous execution bound to the service root context.
 func (o *Orchestrator) StartRun(ctx context.Context, in StartRunInput) (store.AgentRun, RouteDecision, error) {
 	run, decision, err := o.prepareRun(ctx, in)
 	if err != nil {
 		return store.AgentRun{}, RouteDecision{}, err
 	}
-	runCtx, cancel := context.WithCancel(context.Background())
+	runCtx, cancel := context.WithCancel(o.baseCtx)
 	o.activeCancels.Store(run.ID, cancel)
+	o.runWG.Add(1)
 	go func() {
+		defer o.runWG.Done()
 		defer cancel()
 		defer o.activeCancels.Delete(run.ID)
 		_ = o.executePreparedRun(runCtx, run, decision)
 	}()
 	return run, decision, nil
+}
+
+// WaitRuns waits for all in-flight asynchronous agent runs to settle, up to ctx deadline.
+func (o *Orchestrator) WaitRuns(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		o.runWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // ExecuteRunSync runs the full harness state machine synchronously (for tests & kroma-bench).
@@ -355,7 +377,7 @@ func (o *Orchestrator) executePreparedRun(parentCtx context.Context, run store.A
 	// Isolated 0700 per-run scratch workspace
 	err := engine.WithScratchDir(o.scratchRoot, func(scratchDir string) error {
 		// Stage 1: PRE_PERCEIVE (deterministic, zero LLM token!)
-		pp, err := o.prePerceive(ctx, run, scratchDir)
+		pp, err := o.prePerceive(ctx, run, decision.Route, scratchDir)
 		if err != nil {
 			return fmt.Errorf("pre_perceive: %w", err)
 		}
@@ -415,7 +437,7 @@ func (o *Orchestrator) executePreparedRun(parentCtx context.Context, run store.A
 	return outcome
 }
 
-func (o *Orchestrator) prePerceive(ctx context.Context, run store.AgentRun, scratchDir string) (*prePerceiveData, error) {
+func (o *Orchestrator) prePerceive(ctx context.Context, run store.AgentRun, route string, scratchDir string) (*prePerceiveData, error) {
 	asset, err := o.store.GetAsset(ctx, run.TenantID, run.AssetID)
 	if err != nil {
 		return nil, err
@@ -426,11 +448,15 @@ func (o *Orchestrator) prePerceive(ctx context.Context, run store.AgentRun, scra
 	}
 	baseRecipe, err := recipe.Parse([]byte(baseRev.RecipeJSON))
 	if err != nil {
-		baseRecipe = recipe.Default()
+		return nil, fmt.Errorf("parse base recipe json: %w", err)
 	}
 
 	var lockedFields []string
-	_ = json.Unmarshal([]byte(asset.LockedFieldsJSON), &lockedFields)
+	if strings.TrimSpace(asset.LockedFieldsJSON) != "" {
+		if err := json.Unmarshal([]byte(asset.LockedFieldsJSON), &lockedFields); err != nil {
+			return nil, fmt.Errorf("parse asset locked_fields_json: %w", err)
+		}
+	}
 
 	var exif engine.OpticalExif
 	_ = json.Unmarshal([]byte(asset.ExifJSON), &exif)
@@ -499,28 +525,30 @@ func (o *Orchestrator) prePerceive(ctx context.Context, run store.AgentRun, scra
 		}
 	}
 
-	// Stage reference image if present
+	// Stage reference image if present (fail loudly if required reference image cannot be loaded)
 	refLocal := ""
 	if run.RefAssetID != "" {
 		refAsset, err := o.store.GetAsset(ctx, run.TenantID, run.RefAssetID)
-		if err == nil {
-			key := refAsset.AIProxyKey
-			if key == "" {
-				key = refAsset.WorkKey
-			}
-			if key == "" {
-				key = refAsset.SrcKey
-			}
-			if key != "" {
-				refLocal = filepath.Join(scratchDir, "ref.jpg")
-				if err := o.storage.CopyToPath(ctx, run.TenantID, key, refLocal); err != nil {
-					refLocal = ""
-				}
-			}
+		if err != nil {
+			return nil, fmt.Errorf("load reference asset %s: %w", run.RefAssetID, err)
+		}
+		key := refAsset.AIProxyKey
+		if key == "" {
+			key = refAsset.WorkKey
+		}
+		if key == "" {
+			key = refAsset.SrcKey
+		}
+		if key == "" {
+			return nil, fmt.Errorf("reference asset %s has no readable image", run.RefAssetID)
+		}
+		refLocal = filepath.Join(scratchDir, "ref.jpg")
+		if err := o.storage.CopyToPath(ctx, run.TenantID, key, refLocal); err != nil {
+			return nil, fmt.Errorf("stage reference image %s: %w", run.RefAssetID, err)
 		}
 	}
 
-	allRevs, _ := o.store.ListRevisions(ctx, run.TenantID, asset.ID, 100)
+	allRevs, _ := o.store.ListLatestRevisions(ctx, run.TenantID, asset.ID, 100)
 	recentRevs := allRevs
 	if len(recentRevs) > 5 {
 		recentRevs = recentRevs[len(recentRevs)-5:]
@@ -583,12 +611,13 @@ func (o *Orchestrator) prePerceive(ctx context.Context, run store.AgentRun, scra
 		BuiltinLooks:         engine.BuiltinLooks(),
 	}
 
-	// P0-1 Product Fix: In multi-turn refinement (non-identity BaseRecipe), render the CURRENT
-	// graded frame so VLM visually inspects the actual current look instead of raw ungraded photo!
-	if !baseRecipe.IsIdentity() {
+	// P0-1 Product Fix: In multi-turn refinement (non-identity BaseRecipe) for vision routes,
+	// render the CURRENT graded frame so VLM visually inspects the actual current look instead of raw ungraded photo!
+	// Fail loudly if rendering the current visual frame fails.
+	if !baseRecipe.IsIdentity() && route != RouteRuleFast && route != RouteFastDelta {
 		currentOut := filepath.Join(scratchDir, "current_rendered.jpg")
 		customLUT := o.stageCustomLUT(ctx, run.TenantID, pp, baseRecipe.Look.LookID, scratchDir)
-		if rres, rerr := o.engine.RenderSandbox(ctx, engine.RenderSandboxParams{
+		rres, rerr := o.engine.RenderSandbox(ctx, engine.RenderSandboxParams{
 			WorkPath:      workLocal,
 			MasksDir:      masksDir,
 			Recipe:        baseRecipe,
@@ -597,13 +626,16 @@ func (o *Orchestrator) prePerceive(ctx context.Context, run store.AgentRun, scra
 			CompareMode:   "none",
 			MaxEdge:       1024,
 			Exif:          &exif,
-		}); rerr == nil {
-			if _, serr := os.Stat(currentOut); serr == nil {
-				pp.VisualInputLocalPath = currentOut
-				pp.RenderedCurrentFrame = true
-				pp.CurrentRegionStats = rres.RegionAfterStats
-			}
+		})
+		if rerr != nil {
+			return nil, fmt.Errorf("render current graded frame: %w", rerr)
 		}
+		if _, serr := os.Stat(currentOut); serr != nil {
+			return nil, fmt.Errorf("current graded frame missing after render: %w", serr)
+		}
+		pp.VisualInputLocalPath = currentOut
+		pp.RenderedCurrentFrame = true
+		pp.CurrentRegionStats = rres.RegionAfterStats
 	}
 
 	return pp, nil
@@ -739,6 +771,10 @@ func (o *Orchestrator) executeBoundedLoop(
 
 	budget := decision.Budget
 	tools := ToolsForRoute(decision.Route)
+	allowedTools := make(map[string]bool, len(tools))
+	for _, td := range tools {
+		allowedTools[td.Function.Name] = true
+	}
 	model := o.vlmModel
 	if decision.Route == RouteFastDelta {
 		model = o.fastModel
@@ -746,7 +782,9 @@ func (o *Orchestrator) executeBoundedLoop(
 
 	candidates := make(map[string]*candidateRecord)
 	var latestCand *candidateRecord
-	var bestPassOrWarn *candidateRecord
+	var bestModelPassOrWarn *candidateRecord
+	var finalizedModelCand *candidateRecord
+	modelProposed := false
 	stepCounter := 0
 	llmCalls := 0
 	visionCalls := 0
@@ -766,9 +804,6 @@ func (o *Orchestrator) executeBoundedLoop(
 				cand.BlockedLockedFields = blocked
 				candidates[cand.ID] = cand
 				previewCand = cand
-				if cand.Critic.Verdict != "FAIL" {
-					bestPassOrWarn = cand
-				}
 				o.emit(ctx, run.TenantID, run.ID, "preview_candidate", map[string]any{
 					"candidate_id":          cand.ID,
 					"recipe":                cand.Recipe,
@@ -790,9 +825,6 @@ func (o *Orchestrator) executeBoundedLoop(
 				cand.BlockedLockedFields = blocked
 				candidates[cand.ID] = cand
 				previewCand = cand
-				if cand.Critic.Verdict != "FAIL" {
-					bestPassOrWarn = cand
-				}
 				o.emit(ctx, run.TenantID, run.ID, "preview_candidate", map[string]any{
 					"candidate_id":          cand.ID,
 					"recipe":                cand.Recipe,
@@ -818,22 +850,30 @@ func (o *Orchestrator) executeBoundedLoop(
 		if visualPath == "" {
 			visualPath = pp.ProxyLocalPath
 		}
-		if visualPath != "" {
-			if dataURL, derr := llm.EncodeImageDataURL(visualPath, "image/jpeg"); derr == nil {
-				parts = append(parts, llm.ContentPart{
-					Type:     "image_url",
-					ImageURL: &llm.ImageURL{URL: dataURL, Detail: "auto"},
-				})
-			}
+		if visualPath == "" {
+			return "failed", "", nil, firstCritic, totalUsage, errors.New("visual input image path is missing")
 		}
-		if decision.Route == RouteReference && pp.RefLocalPath != "" {
-			if refURL, derr := llm.EncodeImageDataURL(pp.RefLocalPath, "image/jpeg"); derr == nil {
-				parts = append(parts, llm.ContentPart{Type: "text", Text: "参考目标图（Reference Photo）："})
-				parts = append(parts, llm.ContentPart{
-					Type:     "image_url",
-					ImageURL: &llm.ImageURL{URL: refURL, Detail: "auto"},
-				})
+		dataURL, derr := llm.EncodeImageDataURL(visualPath, "image/jpeg")
+		if derr != nil {
+			return "failed", "", nil, firstCritic, totalUsage, fmt.Errorf("encode visual input image: %w", derr)
+		}
+		parts = append(parts, llm.ContentPart{
+			Type:     "image_url",
+			ImageURL: &llm.ImageURL{URL: dataURL, Detail: "auto"},
+		})
+		if decision.Route == RouteReference {
+			if pp.RefLocalPath == "" {
+				return "failed", "", nil, firstCritic, totalUsage, errors.New("reference route requires staged reference image")
 			}
+			refURL, rerr := llm.EncodeImageDataURL(pp.RefLocalPath, "image/jpeg")
+			if rerr != nil {
+				return "failed", "", nil, firstCritic, totalUsage, fmt.Errorf("encode reference image: %w", rerr)
+			}
+			parts = append(parts, llm.ContentPart{Type: "text", Text: "参考目标图（Reference Photo）："})
+			parts = append(parts, llm.ContentPart{
+				Type:     "image_url",
+				ImageURL: &llm.ImageURL{URL: refURL, Detail: "auto"},
+			})
 		}
 		messages = append(messages, llm.Message{Role: "user", Parts: parts})
 	}
@@ -847,7 +887,7 @@ func (o *Orchestrator) executeBoundedLoop(
 	for llmCalls < budget.MaxTotalLLMCalls && toolSteps < budget.MaxToolSteps {
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.Canceled) {
-				return "cancelled", "", bestPassOrWarn, firstCritic, totalUsage, err
+				return "cancelled", "", bestModelPassOrWarn, firstCritic, totalUsage, err
 			}
 			break // wall timeout -> proceed to best non-FAIL or safe_abort
 		}
@@ -879,9 +919,9 @@ func (o *Orchestrator) executeBoundedLoop(
 		})
 		if cerr != nil {
 			if errors.Is(cerr, context.Canceled) {
-				return "cancelled", "", bestPassOrWarn, firstCritic, totalUsage, cerr
+				return "cancelled", "", bestModelPassOrWarn, firstCritic, totalUsage, cerr
 			}
-			return "failed", "", bestPassOrWarn, firstCritic, totalUsage, cerr
+			return "failed", "", bestModelPassOrWarn, firstCritic, totalUsage, cerr
 		}
 		llmCalls++
 		if callHasImg {
@@ -920,6 +960,11 @@ func (o *Orchestrator) executeBoundedLoop(
 				"tool": tc.Function.Name,
 			})
 
+			if !allowedTools[tc.Function.Name] {
+				messages = append(messages, toolMsg(tc, map[string]any{"error": "tool not allowed for current route"}))
+				continue
+			}
+
 			switch tc.Function.Name {
 			case "inspect_history":
 				receipt := o.execInspectHistory(ctx, run, pp, tc.Function.Arguments)
@@ -938,8 +983,8 @@ func (o *Orchestrator) executeBoundedLoop(
 				} else {
 					candidates[cand.ID] = cand
 					latestCand = cand
-					if cand.Critic.Verdict != "FAIL" && (bestPassOrWarn == nil || cand.Critic.Score >= bestPassOrWarn.Critic.Score) {
-						bestPassOrWarn = cand
+					if isCommittableVerdict(cand.Critic.Verdict) && (bestModelPassOrWarn == nil || cand.Critic.Score >= bestModelPassOrWarn.Critic.Score) {
+						bestModelPassOrWarn = cand
 					}
 					messages = append(messages, toolMsg(tc, receipt))
 					o.emit(ctx, run.TenantID, run.ID, "tool_result", map[string]any{"tool": tc.Function.Name, "candidate_id": cand.ID})
@@ -957,14 +1002,15 @@ func (o *Orchestrator) executeBoundedLoop(
 				} else {
 					candidates[cand.ID] = cand
 					latestCand = cand
-					if cand.Critic.Verdict != "FAIL" && (bestPassOrWarn == nil || cand.Critic.Score >= bestPassOrWarn.Critic.Score) {
-						bestPassOrWarn = cand
+					if isCommittableVerdict(cand.Critic.Verdict) && (bestModelPassOrWarn == nil || cand.Critic.Score >= bestModelPassOrWarn.Critic.Score) {
+						bestModelPassOrWarn = cand
 					}
 					messages = append(messages, toolMsg(tc, receipt))
 					o.emit(ctx, run.TenantID, run.ID, "tool_result", map[string]any{"tool": tc.Function.Name, "candidate_id": cand.ID})
 				}
 
 			case "propose_recipe":
+				modelProposed = true
 				cand, wantFinalize, receipt, perr := o.execProposeRecipe(ctx, run, pp, candidates, tc.Function.Arguments, scratchDir, stepCounter)
 				if perr != nil {
 					messages = append(messages, toolMsg(tc, map[string]any{"error": perr.Error()}))
@@ -976,9 +1022,9 @@ func (o *Orchestrator) executeBoundedLoop(
 					cp := cand.Critic
 					firstCritic = &cp
 				}
-				if cand.Critic.Verdict != "FAIL" {
-					if bestPassOrWarn == nil || cand.Critic.Score >= bestPassOrWarn.Critic.Score {
-						bestPassOrWarn = cand
+				if isCommittableVerdict(cand.Critic.Verdict) {
+					if bestModelPassOrWarn == nil || cand.Critic.Score >= bestModelPassOrWarn.Critic.Score {
+						bestModelPassOrWarn = cand
 					}
 				}
 				messages = append(messages, toolMsg(tc, receipt))
@@ -995,7 +1041,7 @@ func (o *Orchestrator) executeBoundedLoop(
 					"diff_chips":            cand.DiffChips,
 				})
 
-				if cand.Critic.Verdict == "FAIL" {
+				if !isCommittableVerdict(cand.Critic.Verdict) {
 					repairsAttempted++
 					// First repair: text-only numerical diagnostic feedback (0 image tokens!).
 					// Second repair (if still FAIL and vision budget remains): attach compare image.
@@ -1004,6 +1050,7 @@ func (o *Orchestrator) executeBoundedLoop(
 					}
 				} else if wantFinalize {
 					finalized = true
+					finalizedModelCand = cand
 				}
 
 			case "generate_variants":
@@ -1017,7 +1064,7 @@ func (o *Orchestrator) executeBoundedLoop(
 						cp := variantList[0].Critic
 						firstCritic = &cp
 					}
-					bestPassOrWarn = variantList[0]
+					bestModelPassOrWarn = variantList[0]
 				}
 				messages = append(messages, toolMsg(tc, map[string]any{
 					"status":         "awaiting_selection",
@@ -1052,11 +1099,11 @@ func (o *Orchestrator) executeBoundedLoop(
 
 		if awaitingSelection {
 			// Variants terminal state: NEVER mutate Revision DAG until user selects a candidate!
-			return "awaiting_selection", "", bestPassOrWarn, firstCritic, totalUsage, nil
+			return "awaiting_selection", "", bestModelPassOrWarn, firstCritic, totalUsage, nil
 		}
 
 		// If Critic FAILED and we still have repair budget, explicitly guide text-first repair.
-		if latestCand != nil && latestCand.Critic.Verdict == "FAIL" && llmCalls < budget.MaxTotalLLMCalls {
+		if latestCand != nil && !isCommittableVerdict(latestCand.Critic.Verdict) && llmCalls < budget.MaxTotalLLMCalls {
 			repairText := buildCriticRepairFeedback(latestCand)
 			if repairVisualAttachPath != "" {
 				if dataURL, derr := llm.EncodeImageDataURL(repairVisualAttachPath, "image/jpeg"); derr == nil {
@@ -1076,34 +1123,53 @@ func (o *Orchestrator) executeBoundedLoop(
 			continue
 		}
 
-		if finalized && latestCand != nil && latestCand.Critic.Verdict != "FAIL" {
+		if finalized && finalizedModelCand != nil && isCommittableVerdict(finalizedModelCand.Critic.Verdict) {
 			break
 		}
 	}
 
+	// Strictly forbid auto-commit when variants mode was requested without variants_ready!
+	if decision.Route == RouteVariants || strings.EqualFold(run.Mode, RouteVariants) {
+		o.emit(ctx, run.TenantID, run.ID, "safe_abort", map[string]any{
+			"reason": "多方案模式未生成有效对比方案，已安全中止且未污染版本树",
+		})
+		return "safe_abort", "", latestCand, firstCritic, totalUsage, nil
+	}
+
+	// Select winning candidate: model-finalized valid candidate > best model PASS/WARN > math preview (only if model never proposed)
+	var selectedCand *candidateRecord
+	switch {
+	case finalizedModelCand != nil && isCommittableVerdict(finalizedModelCand.Critic.Verdict):
+		selectedCand = finalizedModelCand
+	case bestModelPassOrWarn != nil && isCommittableVerdict(bestModelPassOrWarn.Critic.Verdict):
+		selectedCand = bestModelPassOrWarn
+	case !modelProposed && previewCand != nil && isCommittableVerdict(previewCand.Critic.Verdict):
+		selectedCand = previewCand
+	}
+
 	// Optional VLM_VISUAL_VERIFY (Vision #2): for reference mode or complex high-impact standard edits
-	if bestPassOrWarn != nil && shouldVisualVerify(decision.Route, bestPassOrWarn) &&
+	if selectedCand != nil && shouldVisualVerify(decision.Route, selectedCand) &&
 		visionCalls < budget.MaxVLMVisionCalls && llmCalls < budget.MaxTotalLLMCalls && ctx.Err() == nil {
 		// Ensure we have a before_after or triptych compare render for visual verification
 		cmpMode := "before_after"
 		if decision.Route == RouteReference && pp.RefLocalPath != "" {
 			cmpMode = "triptych"
 		}
-		if bestPassOrWarn.CompareLocalPath == "" {
+		if selectedCand.CompareLocalPath == "" {
 			stepCounter++
-			if cmpCand, cerr := o.evaluateCandidate(ctx, run, pp, bestPassOrWarn.Recipe, "verify_cmp", bestPassOrWarn.Summary, cmpMode, scratchDir, stepCounter); cerr == nil {
-				bestPassOrWarn.CompareLocalPath = cmpCand.CompareLocalPath
-				bestPassOrWarn.CompareKey = cmpCand.CompareKey
+			if cmpCand, cerr := o.evaluateCandidate(ctx, run, pp, selectedCand.Recipe, "verify_cmp", selectedCand.Summary, cmpMode, scratchDir, stepCounter); cerr == nil {
+				selectedCand.CompareLocalPath = cmpCand.CompareLocalPath
+				selectedCand.CompareKey = cmpCand.CompareKey
 			}
 		}
-		if bestPassOrWarn.CompareLocalPath != "" {
-			if dataURL, derr := llm.EncodeImageDataURL(bestPassOrWarn.CompareLocalPath, "image/jpeg"); derr == nil {
+		if selectedCand.CompareLocalPath != "" {
+			if dataURL, derr := llm.EncodeImageDataURL(selectedCand.CompareLocalPath, "image/jpeg"); derr == nil {
 				verifyMsgs := llm.FoldVisionHistory(append(messages, llm.Message{
 					Role: "user",
 					Parts: []llm.ContentPart{
 						{
 							Type: "text",
-							Text: fmt.Sprintf("视觉终审（VLM_VISUAL_VERIFY）：当前候选 candidate_id=%s 已通过物理门禁（Critic %.0f · %s）。请审查对比图：若满意请直接回复 APPROVE（不调用工具）；若仍有明显视觉瑕疵，最多调用 1 次 propose_recipe(base_candidate_id=%q) 微调。", bestPassOrWarn.ID, bestPassOrWarn.Critic.Score, bestPassOrWarn.Critic.Verdict, bestPassOrWarn.ID),
+							Text: fmt.Sprintf("视觉终审（VLM_VISUAL_VERIFY）：当前候选 candidate_id=%s 已通过物理门禁（Critic %.0f · %s）。请审查对比图：若满意请直接回复 APPROVE（不调用工具）；若仍有明显视觉瑕疵，最多调用 1 次 propose_recipe(base_candidate_id=%q) 微调。", selectedCand.ID, selectedCand.Critic.Score, selectedCand.Critic.Verdict, selectedCand.ID),
 						},
 						{Type: "image_url", ImageURL: &llm.ImageURL{URL: dataURL, Detail: "auto"}},
 					},
@@ -1118,17 +1184,20 @@ func (o *Orchestrator) executeBoundedLoop(
 					visionCalls++
 					totalUsage.Add(vresp.Usage)
 					for _, tc := range vresp.ToolCalls {
-						if tc.Function.Name == "propose_recipe" {
+						if tc.Function.Name == "propose_recipe" && toolSteps < budget.MaxToolSteps {
+							toolSteps++
 							stepCounter++
-							// During visual-verify refine, default base to bestPassOrWarn if caller omitted base_candidate_id
+							// During visual-verify refine, validate non-null JSON object args before injecting default base_candidate_id
 							argsStr := tc.Function.Arguments
 							var rawArgs map[string]any
-							if json.Unmarshal([]byte(argsStr), &rawArgs) == nil {
-								if _, hasCand := rawArgs["base_candidate_id"]; !hasCand {
-									rawArgs["base_candidate_id"] = bestPassOrWarn.ID
-									if b, merr := json.Marshal(rawArgs); merr == nil {
-										argsStr = string(b)
-									}
+							if uerr := json.Unmarshal([]byte(argsStr), &rawArgs); uerr != nil || rawArgs == nil {
+								o.logger.Warn("visual verify returned null or invalid tool arguments", "run_id", run.ID, "err", uerr)
+								break
+							}
+							if _, hasCand := rawArgs["base_candidate_id"]; !hasCand {
+								rawArgs["base_candidate_id"] = selectedCand.ID
+								if b, merr := json.Marshal(rawArgs); merr == nil {
+									argsStr = string(b)
 								}
 							}
 							refined, _, _, rerr := o.execProposeRecipe(ctx, run, pp, candidates, argsStr, scratchDir, stepCounter)
@@ -1140,8 +1209,8 @@ func (o *Orchestrator) executeBoundedLoop(
 									"diff_chips":            refined.DiffChips,
 									"stage":                 "visual_verify_refine",
 								})
-								if refined.Critic.Verdict != "FAIL" {
-									bestPassOrWarn = refined
+								if isCommittableVerdict(refined.Critic.Verdict) {
+									selectedCand = refined
 								}
 							}
 							break // At most ONE refine!
@@ -1152,8 +1221,8 @@ func (o *Orchestrator) executeBoundedLoop(
 		}
 	}
 
-	// Terminal decision: commit highest-scoring non-FAIL candidate, OR FAILED_SAFE_ABORT!
-	if bestPassOrWarn == nil {
+	// Terminal decision: commit highest-priority PASS/WARN candidate, OR FAILED_SAFE_ABORT!
+	if selectedCand == nil || !isCommittableVerdict(selectedCand.Critic.Verdict) {
 		draftID := ""
 		var draftCritic *engine.CriticReport
 		if latestCand != nil {
@@ -1169,8 +1238,12 @@ func (o *Orchestrator) executeBoundedLoop(
 		return "safe_abort", "", latestCand, firstCritic, totalUsage, nil
 	}
 
-	st, committedID, cerr := o.commitWithThreeWayMerge(ctx, run, pp, bestPassOrWarn, "agent", scratchDir)
-	return st, committedID, bestPassOrWarn, firstCritic, totalUsage, cerr
+	st, committedID, cerr := o.commitWithThreeWayMerge(ctx, run, pp, selectedCand, "agent", scratchDir)
+	return st, committedID, selectedCand, firstCritic, totalUsage, cerr
+}
+
+func isCommittableVerdict(v string) bool {
+	return v == "PASS" || v == "WARN"
 }
 
 func (o *Orchestrator) evaluateCandidate(
@@ -1276,13 +1349,20 @@ func (o *Orchestrator) commitWithThreeWayMerge(
 	authorType string,
 	scratchDir string,
 ) (string, string, error) {
+	if cand == nil || !isCommittableVerdict(cand.Critic.Verdict) {
+		return "safe_abort", "", errors.New("refused to commit candidate without PASS/WARN critic verdict")
+	}
+
 	// P0-3: Re-read latest locked_fields from DB right before commit so locks toggled while
-	// the agent was running can NEVER be bypassed!
-	latestLocks := pp.LockedFields
-	if freshAsset, aerr := o.store.GetAsset(ctx, run.TenantID, run.AssetID); aerr == nil {
-		var freshLocks []string
-		if json.Unmarshal([]byte(freshAsset.LockedFieldsJSON), &freshLocks) == nil {
-			latestLocks = freshLocks
+	// the agent was running can NEVER be bypassed! Fail loudly on store/JSON corruption.
+	freshAsset, aerr := o.store.GetAsset(ctx, run.TenantID, run.AssetID)
+	if aerr != nil {
+		return "failed", "", fmt.Errorf("reload asset before commit: %w", aerr)
+	}
+	var latestLocks []string
+	if strings.TrimSpace(freshAsset.LockedFieldsJSON) != "" {
+		if uerr := json.Unmarshal([]byte(freshAsset.LockedFieldsJSON), &latestLocks); uerr != nil {
+			return "failed", "", fmt.Errorf("parse latest asset locked_fields_json: %w", uerr)
 		}
 	}
 	if len(latestLocks) > 0 {
@@ -1292,7 +1372,7 @@ func (o *Orchestrator) commitWithThreeWayMerge(
 			if rerr != nil {
 				return "failed", "", rerr
 			}
-			if reCand.Critic.Verdict == "FAIL" {
+			if !isCommittableVerdict(reCand.Critic.Verdict) {
 				o.emit(ctx, run.TenantID, run.ID, "safe_abort", map[string]any{
 					"candidate_id": reCand.ID,
 					"reason":       "提交前实时应用新增锁后触发物理门禁 FAIL，已安全中止",
@@ -1353,14 +1433,24 @@ func (o *Orchestrator) commitWithThreeWayMerge(
 	if herr != nil {
 		return "failed", "", herr
 	}
-	currentHeadRecipe, _ := recipe.Parse([]byte(currentHeadRev.RecipeJSON))
+	currentHeadRecipe, perr := recipe.Parse([]byte(currentHeadRev.RecipeJSON))
+	if perr != nil {
+		return "failed", "", fmt.Errorf("parse current head recipe: %w", perr)
+	}
+	if freshAsset2, ferr := o.store.GetAsset(ctx, run.TenantID, run.AssetID); ferr == nil && strings.TrimSpace(freshAsset2.LockedFieldsJSON) != "" {
+		var freshLocks2 []string
+		if json.Unmarshal([]byte(freshAsset2.LockedFieldsJSON), &freshLocks2) == nil {
+			latestLocks = freshLocks2
+			locksJSON, _ = json.Marshal(latestLocks)
+		}
+	}
 	merged, conflicts := recipe.ThreeWayMerge(pp.BaseRecipe, currentHeadRecipe, cand.Recipe)
 
 	if len(conflicts) == 0 {
 		// Re-enforce latest locks and re-run 30ms Rust Critic on merged recipe!
 		mergedSanitized, mergedBlocked := recipe.EnforceLocks(currentHeadRecipe, merged, latestLocks)
 		mergedCand, merr := o.evaluateCandidate(ctx, run, pp, mergedSanitized, "three_way_merge", summary+"（三向合并）", "none", scratchDir, 999)
-		if merr == nil && mergedCand.Critic.Verdict != "FAIL" {
+		if merr == nil && isCommittableVerdict(mergedCand.Critic.Verdict) {
 			mRecJSON, _ := json.Marshal(mergedCand.Recipe)
 			mCritJSON, _ := json.Marshal(mergedCand.Critic)
 			mChips := recipe.ComputeDiffChips(currentHeadRecipe, mergedCand.Recipe)
@@ -1548,21 +1638,24 @@ func (o *Orchestrator) execSearchLooks(pp *prePerceiveData, argsJSON string) map
 
 func (o *Orchestrator) execSolveBaseline(ctx context.Context, run store.AgentRun, pp *prePerceiveData, argsJSON, scratchDir string, step int) (*candidateRecord, map[string]any, error) {
 	var args struct {
-		Style    string  `json:"style"`
-		Strength float64 `json:"strength"`
+		Style    string   `json:"style"`
+		Strength *float64 `json:"strength"`
 	}
-	_ = json.Unmarshal([]byte(argsJSON), &args)
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return nil, nil, fmt.Errorf("invalid solve_baseline arguments: %w", err)
+	}
 	if args.Style == "" {
 		args.Style = "natural"
 	}
-	if args.Strength <= 0 {
-		args.Strength = 70
+	strength := 70.0
+	if args.Strength != nil {
+		strength = clampRange(*args.Strength, 0, 100)
 	}
 	res, err := o.engine.SolveBaseline(ctx, engine.SolveBaselineParams{
 		ImagePath: pp.WorkLocalPath,
 		Exif:      &pp.Exif,
 		Style:     args.Style,
-		Strength:  args.Strength,
+		Strength:  strength,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1576,7 +1669,9 @@ func (o *Orchestrator) execSolveBaseline(ctx context.Context, run store.AgentRun
 	return cand, map[string]any{
 		"candidate_id":          cand.ID,
 		"applied_actions":       res.AppliedActions,
+		"recipe":                cand.Recipe,
 		"critic":                cand.Critic,
+		"region_after_stats":    compactRegionStats(cand.RegionAfterStats),
 		"blocked_locked_fields": blocked,
 		"diff_chips":            cand.DiffChips,
 	}, nil
@@ -1598,20 +1693,20 @@ func (o *Orchestrator) execFitReferenceTransfer(ctx context.Context, run store.A
 		return nil, nil, errors.New("no reference image attached to this run")
 	}
 	var args struct {
-		Strength float64 `json:"strength"`
+		Strength *float64 `json:"strength"`
 	}
-	_ = json.Unmarshal([]byte(argsJSON), &args)
-	if args.Strength <= 0 {
-		args.Strength = 55
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return nil, nil, fmt.Errorf("invalid fit_reference_transfer arguments: %w", err)
 	}
-	if args.Strength > 65 {
-		args.Strength = 65
+	strength := 55.0
+	if args.Strength != nil {
+		strength = clampRange(*args.Strength, 0, 65)
 	}
 	res, err := o.engine.FitReferenceTransfer(ctx, engine.FitReferenceTransferParams{
 		WorkPath:     pp.WorkLocalPath,
 		MasksDir:     pp.MasksLocalDir,
 		RefImagePath: pp.RefLocalPath,
-		Strength:     args.Strength,
+		Strength:     strength,
 		ProtectSkin:  true,
 	})
 	if err != nil {
@@ -1626,7 +1721,9 @@ func (o *Orchestrator) execFitReferenceTransfer(ctx context.Context, run store.A
 	return cand, map[string]any{
 		"candidate_id":          cand.ID,
 		"signature":             res.Signature,
+		"recipe":                cand.Recipe,
 		"critic":                cand.Critic,
+		"region_after_stats":    compactRegionStats(cand.RegionAfterStats),
 		"blocked_locked_fields": blocked,
 		"diff_chips":            cand.DiffChips,
 	}, nil
@@ -1786,6 +1883,7 @@ type BatchAuditRepair struct {
 type BatchAuditResult struct {
 	ContactSheetKey string             `json:"contact_sheet_key"`
 	Summary         string             `json:"summary"`
+	RepairedCount   int                `json:"repaired_count"`
 	Repairs         []BatchAuditRepair `json:"repairs"`
 }
 
@@ -1801,6 +1899,12 @@ func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID stri
 	if len(outlierItems) > 9 {
 		outlierItems = outlierItems[:9]
 	}
+	customLooks, _ := o.store.ListCustomLooks(ctx, tenantID)
+	customByID := make(map[string]store.CustomLook, len(customLooks))
+	for _, cl := range customLooks {
+		customByID[cl.ID] = cl
+	}
+
 	err := engine.WithScratchDir(o.scratchRoot, func(dir string) error {
 		sheetItems := make([]engine.ContactSheetItem, 0, len(outlierItems))
 		indexToItem := make(map[int]store.BatchItem, len(outlierItems))
@@ -1832,8 +1936,7 @@ func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID stri
 			mappingLines = append(mappingLines, fmt.Sprintf("#%d -> asset_id=%s (ΔEV=%+.2f, ΔCCT=%+.0fK)", idx, it.AssetID, it.DeltaEV, it.DeltaCCT))
 		}
 		if len(sheetItems) == 0 {
-			result.Summary = "无可抽检预览图"
-			return nil
+			return errors.New("no readable preview images available for batch audit")
 		}
 		sheetOut := filepath.Join(dir, "contact_sheet.jpg")
 		if _, err := o.engine.RenderContactSheet(ctx, engine.RenderContactSheetParams{
@@ -1843,7 +1946,7 @@ func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID stri
 		}); err != nil {
 			return err
 		}
-		contactKey := storage.TenantKey(tenantID, "batches", batchID, "audit_contact_sheet.jpg")
+		contactKey := storage.TenantKey(tenantID, "batches", batchID, fmt.Sprintf("audit_contact_%s.jpg", uuid.NewString()[:8]))
 		if _, err := o.storage.PutFile(ctx, tenantID, contactKey, sheetOut); err != nil {
 			return err
 		}
@@ -1879,26 +1982,34 @@ func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID stri
 			},
 		})
 		if cerr != nil {
-			result.Summary = fmt.Sprintf("联系表已生成，VLM 抽检跳过：%v", cerr)
-			return nil
+			return fmt.Errorf("batch audit VLM call failed: %w", cerr)
 		}
 
-		proposals := parseBatchAuditRepairs(resp.Content)
+		proposals, perr := parseBatchAuditRepairs(resp.Content)
+		if perr != nil {
+			return fmt.Errorf("invalid batch audit VLM JSON output: %w", perr)
+		}
+
+		seenAssets := make(map[string]bool, len(proposals))
 		appliedCount := 0
+		attemptedCount := 0
 		for _, prop := range proposals {
 			it, ok := idToItem[prop.AssetID]
 			if !ok && prop.Index > 0 {
 				it, ok = indexToItem[prop.Index]
 			}
-			if !ok {
+			if !ok || seenAssets[it.AssetID] {
 				continue
 			}
+			seenAssets[it.AssetID] = true
+
 			dev := clampRange(prop.DeltaEV, -1.5, 1.5)
 			dtemp := clampRange(prop.DeltaTemp, -800, 800)
 			dtint := clampRange(prop.DeltaTint, -30, 30)
 			if dev == 0 && dtemp == 0 && dtint == 0 {
 				continue
 			}
+			attemptedCount++
 			rep := BatchAuditRepair{
 				AssetID:   it.AssetID,
 				DeltaEV:   dev,
@@ -1912,6 +2023,7 @@ func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID stri
 				result.Repairs = append(result.Repairs, rep)
 				continue
 			}
+			expectedHead := asset.HeadRevisionID
 			revID := it.AppliedRevisionID
 			if revID == "" {
 				revID = asset.HeadRevisionID
@@ -1921,75 +2033,116 @@ func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID stri
 				result.Repairs = append(result.Repairs, rep)
 				continue
 			}
-			baseRec, _ := recipe.Parse([]byte(baseRev.RecipeJSON))
-			patched, _, perr := recipe.ApplyOps(baseRec, "delta", map[string]any{
+			baseRec, berr := recipe.Parse([]byte(baseRev.RecipeJSON))
+			if berr != nil {
+				result.Repairs = append(result.Repairs, rep)
+				continue
+			}
+			patched, _, oerr := recipe.ApplyOps(baseRec, "delta", map[string]any{
 				"tone.exposure": dev,
 				"wb.temp":       dtemp,
 				"wb.tint":       dtint,
 			}, nil)
-			if perr != nil {
+			if oerr != nil {
 				result.Repairs = append(result.Repairs, rep)
 				continue
 			}
 			var locks []string
-			_ = json.Unmarshal([]byte(asset.LockedFieldsJSON), &locks)
+			if strings.TrimSpace(asset.LockedFieldsJSON) != "" {
+				if lerr := json.Unmarshal([]byte(asset.LockedFieldsJSON), &locks); lerr != nil {
+					result.Repairs = append(result.Repairs, rep)
+					continue
+				}
+			}
 			sanitized, _ := recipe.EnforceLocks(baseRec, patched, locks)
 
-			// Verify repaired outlier via Rust Critic v2
+			// Stage asset work image, semantic masks, and custom LUT for accurate Critic v2 evaluation
 			workLocal := filepath.Join(dir, asset.ID+"_audit_work.jpg")
 			outLocal := filepath.Join(dir, asset.ID+"_audit_out.jpg")
 			if err := o.storage.CopyToPath(ctx, tenantID, asset.WorkKey, workLocal); err != nil {
 				result.Repairs = append(result.Repairs, rep)
 				continue
 			}
+			masksDir := ""
+			var regions []engine.RegionStat
+			if json.Unmarshal([]byte(asset.RegionsJSON), &regions) == nil && len(regions) > 0 {
+				mDir := filepath.Join(dir, asset.ID+"_audit_masks")
+				if os.MkdirAll(mDir, 0o700) == nil {
+					for _, rg := range regions {
+						if rg.MaskPath != "" {
+							_ = o.storage.CopyToPath(ctx, tenantID, rg.MaskPath, filepath.Join(mDir, rg.ID+".png"))
+						}
+					}
+					masksDir = mDir
+				}
+			}
+			customLUTPath := ""
+			if sanitized.Look.LookID != nil && strings.HasPrefix(*sanitized.Look.LookID, "custom:") {
+				cid := strings.TrimPrefix(*sanitized.Look.LookID, "custom:")
+				if cl, ok := customByID[cid]; ok && cl.CubeKey != "" {
+					dst := filepath.Join(dir, "audit_custom_"+cid+".cube")
+					if o.storage.CopyToPath(ctx, tenantID, cl.CubeKey, dst) == nil {
+						customLUTPath = dst
+					}
+				}
+			}
+
 			sbRes, serr := o.engine.RenderSandbox(ctx, engine.RenderSandboxParams{
-				WorkPath:    workLocal,
-				Recipe:      sanitized,
-				OutPath:     outLocal,
-				CompareMode: "none",
-				MaxEdge:     512,
+				WorkPath:      workLocal,
+				MasksDir:      masksDir,
+				Recipe:        sanitized,
+				CustomLUTPath: customLUTPath,
+				OutPath:       outLocal,
+				CompareMode:   "none",
+				MaxEdge:       512,
 			})
 			if serr != nil {
 				result.Repairs = append(result.Repairs, rep)
 				continue
 			}
 			rep.Verdict = sbRes.Critic.Verdict
-			if sbRes.Critic.Verdict == "FAIL" {
+			if !isCommittableVerdict(sbRes.Critic.Verdict) {
 				result.Repairs = append(result.Repairs, rep)
 				continue
 			}
 
+			newRevID := "rev_" + uuid.NewString()[:12]
+			previewKey := storage.TenantKey(tenantID, "batches", batchID, fmt.Sprintf("%s_audit_%s.jpg", asset.ID, newRevID))
+			if _, uerr := o.storage.PutFile(ctx, tenantID, previewKey, outLocal); uerr == nil {
+				it.PreviewKey = previewKey
+			}
 			recJSON, _ := json.Marshal(sanitized)
 			critJSON, _ := json.Marshal(sbRes.Critic)
 			chipsJSON, _ := json.Marshal(recipe.ComputeDiffChips(baseRec, sanitized))
-			newRev, cerr := o.store.CommitRevision(ctx, store.Revision{
+			it.DeltaEV += dev
+			it.DeltaCCT += dtemp
+			it.IsOutlier = false
+			it.CriticJSON = string(critJSON)
+			it.Status = "audited"
+
+			newRev, cerr := o.store.CommitBatchItemPropagation(ctx, tenantID, batchID, store.Revision{
+				ID:               newRevID,
 				TenantID:         tenantID,
 				AssetID:          asset.ID,
-				ParentRevisionID: baseRev.ID,
+				ParentRevisionID: expectedHead,
 				AuthorType:       "agent",
 				RecipeJSON:       string(recJSON),
 				LockedFieldsJSON: asset.LockedFieldsJSON,
 				CriticJSON:       string(critJSON),
 				Summary:          fmt.Sprintf("批量抽检离群修补 (ΔEV%+.2f, ΔCCT%+.0fK)", dev, dtemp),
 				DiffChipsJSON:    string(chipsJSON),
-			}, "")
+			}, expectedHead, it)
 			if cerr == nil {
-				previewKey := storage.TenantKey(tenantID, "batches", batchID, asset.ID+"_audit_preview.jpg")
-				if _, uerr := o.storage.PutFile(ctx, tenantID, previewKey, outLocal); uerr == nil {
-					it.PreviewKey = previewKey
-				}
-				it.AppliedRevisionID = newRev.ID
-				it.DeltaEV += dev
-				it.DeltaCCT += dtemp
-				it.IsOutlier = false
-				it.CriticJSON = string(critJSON)
-				it.Status = "audited"
-				_ = o.store.UpdateBatchItemPropagation(ctx, tenantID, batchID, it)
 				rep.RevisionID = newRev.ID
 				rep.Applied = true
 				appliedCount++
 			}
 			result.Repairs = append(result.Repairs, rep)
+		}
+
+		result.RepairedCount = appliedCount
+		if attemptedCount > 0 && appliedCount == 0 {
+			return fmt.Errorf("all %d proposed batch audit repairs failed critic/lock/commit checks", attemptedCount)
 		}
 		if appliedCount > 0 {
 			result.Summary = fmt.Sprintf("3x3 离群抽检完成：自动修补并提交 %d/%d 张离群帧", appliedCount, len(sheetItems))
@@ -2010,13 +2163,24 @@ type rawAuditRepair struct {
 	Reason    string  `json:"reason"`
 }
 
-func parseBatchAuditRepairs(content string) []rawAuditRepair {
+func parseBatchAuditRepairs(content string) ([]rawAuditRepair, error) {
 	s := strings.TrimSpace(content)
+	if s == "" {
+		return nil, errors.New("empty VLM batch audit response")
+	}
+	// Strip optional markdown code fences
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = s[nl+1:]
+		}
+		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
+		s = strings.TrimSpace(s)
+	}
 	if start := strings.IndexByte(s, '['); start >= 0 {
 		if end := strings.LastIndexByte(s, ']'); end > start {
 			var arr []rawAuditRepair
-			if json.Unmarshal([]byte(s[start:end+1]), &arr) == nil {
-				return arr
+			if err := json.Unmarshal([]byte(s[start:end+1]), &arr); err == nil {
+				return arr, nil
 			}
 		}
 	}
@@ -2025,12 +2189,12 @@ func parseBatchAuditRepairs(content string) []rawAuditRepair {
 	}
 	if start := strings.IndexByte(s, '{'); start >= 0 {
 		if end := strings.LastIndexByte(s, '}'); end > start {
-			if json.Unmarshal([]byte(s[start:end+1]), &wrapped) == nil {
-				return wrapped.Repairs
+			if err := json.Unmarshal([]byte(s[start:end+1]), &wrapped); err == nil && wrapped.Repairs != nil {
+				return wrapped.Repairs, nil
 			}
 		}
 	}
-	return nil
+	return nil, errors.New("could not parse JSON repair array from VLM response")
 }
 
 func clampRange(v, lo, hi float64) float64 {
@@ -2229,11 +2393,27 @@ func buildPrePerceiveUserPrompt(run store.AgentRun, pp *prePerceiveData, preview
 	if preview != nil {
 		pRec, _ := json.Marshal(preview.Recipe)
 		pCrit, _ := json.Marshal(preview.Critic)
-		fmt.Fprintf(&sb, "\n【确定性数学首帧候选 candidate_id=%s】\nCritic: %s\nRecipe: %s\n可直接以 base_candidate_id=%s 为基础精修。\n",
-			preview.ID, string(pCrit), string(pRec), preview.ID)
+		fmt.Fprintf(&sb, "\n【确定性数学首帧候选 candidate_id=%s】\nCritic: %s\nRecipe: %s\n",
+			preview.ID, string(pCrit), string(pRec))
+		if len(preview.RegionAfterStats) > 0 {
+			pReg, _ := json.Marshal(compactRegionStats(preview.RegionAfterStats))
+			fmt.Fprintf(&sb, "数学首帧应用后各语义区域亮度/裁切统计（region_after_stats）：%s\n（注意：若 sky/highlights 已充分回收，请勿在 base_candidate_id 基础上重复大幅压暗天空或高光。）\n", string(pReg))
+		}
+		fmt.Fprintf(&sb, "可直接以 base_candidate_id=%s 为基础精修。\n", preview.ID)
 	}
 
 	return sb.String()
+}
+
+func compactRegionStats(stats []engine.RegionStat) []map[string]any {
+	out := make([]map[string]any, 0, len(stats))
+	for _, r := range stats {
+		out = append(out, map[string]any{
+			"id": r.ID, "area_pct": r.AreaPct, "confidence": r.Confidence,
+			"mean_luma": r.MeanLuma, "clip_pct": r.ClipPct, "hue_deg": r.HueDeg, "chroma": r.Chroma, "wb_bias": r.WBBias,
+		})
+	}
+	return out
 }
 
 func buildCriticRepairFeedback(cand *candidateRecord) string {

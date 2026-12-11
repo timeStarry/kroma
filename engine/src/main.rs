@@ -44,7 +44,8 @@ fn run_self_check() -> Result<serde_json::Value, String> {
         masks: None,
         exif: None,
         exemptions: CriticExemptions::default(),
-    });
+    })
+    .map_err(|e| format!("Identity critic error: {e}"))?;
     if critic.verdict != "PASS" || critic.score != 100 {
         return Err(format!("Unexpected identity critic result: {critic:?}"));
     }

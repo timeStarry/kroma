@@ -51,3 +51,26 @@
 - **异构盲评胜率**：**Group B (Kroma Harness v1.1) 5 胜 1 负（83.3%，0 平局）**，在日光语义压暗（`case_01`）、低光电影青橙（`case_02`）、多轮跨版本去黄保通透（`case_03`）、富士森系分色（`case_05`）与参考图解耦迁移（`case_06`）全面胜出；
 - **锁零误覆写**：100.0%（0 违例）；Critic 0 FAIL（5 PASS + 1 预期内深邃森系 WARN 90）；
 - **唯一失分用例诊断（`case_04_high_contrast_backlit`）**：两者均彻底救回原片 `38.56%` 过曝高光（降至 `0.00%`），但 Group B 在 `auto_tone` 之后再次叠压全局曝光导致天空略偏暗灰，已沉淀为 v1.2 明确改进项（`auto_tone` 返回后置天空亮度反馈以防重复降曝）；详情见 [BENCHMARK.md](BENCHMARK.md)。
+
+---
+
+## Round 4：五领域异构高强度独立评审与全面加固（2026-12-12）
+
+在 `main@6f72a21` 基准上并行发起覆盖 **UI/UX 布局、产品设计、系统架构、工程实现、信息安全** 五大领域的独立只读审查，逐条对照源码核验并一次性闭环所有高优先级与关键中优先级缺陷：
+
+### 核心闭环项
+1. **生产认证与安全边界**：
+   - 新增基于 Go 1.24 标准库 `crypto/pbkdf2`（SHA-256, 210k 迭代）的正式口令认证链路（`GET /api/v1/auth/mode`、`POST /api/v1/auth/login`、`POST /api/v1/auth/logout` 与启动期 `ADMIN_EMAIL`/`ADMIN_PASSWORD` 管理员引导）及零彩度暗房登录界面 `LoginDialog`；
+   - 收紧默认 `PUBLIC_LISTEN_ADDR=127.0.0.1:8090` 与 `DEV_AUTH_ENABLED`（仅限 `development`/`test`），清除 `.env.example` 示例密钥并封堵长度绕过熵校验的占位符；限制 API Key 管理仅限 `session` 凭据；分离认证不存在（`401`）与存储故障（`503`），前端仅在 `401` 清理会话 Token；收紧默认 CORS 为同源并补充 `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer`；`Dockerfile` 强制 `--locked` / `--frozen-lockfile` 且仅授予 `/app/data` 运行用户写权限；`ops.service.json` 对齐真实 `ops-hub` 分组 `internal`。
+2. **双端 14 阶数学同构终极对齐（Rust ↔ WebGL2）**：
+   - 双端统一归一化 13-tap 高斯核（权重和精确为 `1.00000000`），WebGL2 以 `texelFetch` 单 pass 精确整数分箱面积平均替代近似双 pass 下采样，彻底消除 256px 金字塔低频偏差；
+   - 修复 WebGL2 Stage 12a 色度降噪 `>50%` 切半径 3 分叉（固定半径 2）、Stage 10 径向零羽化与旋转越界反选误激活、Stage 6 下降曲线端斜率归零、Stage 13 软肩先于 P3/Adobe RGB 色域矩阵、最小输出尺寸 `1px` 与降级 RGBA8 禁止伪装高精度导出；
+   - 强化语义蒙版与 `custom:` Look 前置完整性校验及 Stage 10 有限值护卫。
+3. **并发、生命周期、Harness 与工作台状态机**：
+   - 重构 `lanePool` 关闭广播（`closeCh` + `inFlight` 追踪），消除排队永久阻塞与 `slot.proc` 数据竞争，移除脏进程盲目重放，子进程环境仅传递白名单变量；`/healthz` 不再阻塞于重任务导出且不泄漏原始 stderr；启动期自动恢复遗留 `running` 任务；
+   - 修复 `router.go`「旋转180/270度」「色温提高2000K」「回到上一版」与否定语（如「不要黑白/高调」）误开 Critic 豁免；修复视觉终审 `null` 参数 map 写 panic、`0` 强度被覆盖、工具白名单校验、禁止变体模式自动提交、`solve_baseline` 注入后置区域统计缓解逆光过暗；
+   - 修复批量传播反向剥离锚点几何蒙版、强制事务内更新修订与不可变预览键、移除 `auditBatch` 失败误触发传播与前端模拟批量假结果、修复导出未传显式 `recipe` 与偏好作用域覆盖、拆分混合滑块独立状态防止拖动中重建 DOM、停止全局劫持 `Tab`、并将桌面双栏紧凑断点对齐 `>= 1280px` 保证舞台占比恒 `>= 57.5%`。
+
+### Round 4 回归验收结果
+- **零补丁 Headless Chrome WebGL2 vs Rust CIEDE2000（18/18 PASS）**：全 14 阶综合 Mean $\Delta E_{00} = \mathbf{0.0145}$、P95 $= \mathbf{0.0429}$、P99 $= \mathbf{0.4043}$（`C02_presence` 从 `0.0553` 降至 `0.0095`）；
+- **三端自动化检查**：Rust `cargo fmt` + `clippy -D warnings` + **50/50** 测试通过；Go `go vet` + **11/11** 包测试通过；Web **8/8** 设计门禁（0 违例）+ **23/23** Vitest + `tsc` + `vite build` 通过。

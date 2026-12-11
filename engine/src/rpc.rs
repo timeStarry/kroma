@@ -30,7 +30,7 @@ use crate::{
     lut::{get_builtin_look, list_builtin_looks, load_cube_file, ExportLookTextureResult, Lut3D},
     pipeline::{
         bake_recipe_to_lut, render_before_after_sprite, render_pipeline, render_triptych_sprite,
-        RenderOptions,
+        validate_render_inputs, RenderOptions,
     },
     recipe::EditRecipe,
     regions::{compute_region_after_stats, BuiltinPerceptualMaskProvider, MaskProvider, MaskSet},
@@ -140,6 +140,7 @@ pub fn handle_raw_line(line: &str) -> RpcResponse {
 
 enum BoundedLine {
     Line(String),
+    InvalidUtf8,
     TooLong,
     Eof,
 }
@@ -189,7 +190,36 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     }
     match String::from_utf8(buf) {
         Ok(s) => Ok(BoundedLine::Line(s)),
-        Err(_) => Ok(BoundedLine::Line(String::new())),
+        Err(_) => Ok(BoundedLine::InvalidUtf8),
+    }
+}
+
+fn serialize_bounded_response(resp: &RpcResponse, max_bytes: usize) -> String {
+    let json_line = serde_json::to_string(resp).unwrap_or_else(|e| {
+        format!(
+            r#"{{"id":null,"ok":false,"error":{{"code":"E_INTERNAL","message":"Response serialization failed: {e}"}}}}"#
+        )
+    });
+    if json_line.len() <= max_bytes {
+        return json_line;
+    }
+    let err_resp = RpcResponse::err(
+        resp.id.clone(),
+        "E_LIMIT",
+        format!(
+            "RPC response exceeds {max_bytes} bytes limit ({} bytes)",
+            json_line.len()
+        ),
+    );
+    let err_line = serde_json::to_string(&err_resp).unwrap_or_else(|_| {
+        r#"{"id":null,"ok":false,"error":{"code":"E_LIMIT","message":"RPC response exceeds size limit"}}"#
+            .to_owned()
+    });
+    if err_line.len() <= max_bytes {
+        err_line
+    } else {
+        r#"{"id":null,"ok":false,"error":{"code":"E_LIMIT","message":"RPC response exceeds size limit"}}"#
+            .to_owned()
     }
 }
 
@@ -204,8 +234,17 @@ pub fn run_worker_loop<R: BufRead, W: Write>(mut input: R, mut output: W) -> io:
                     "E_LIMIT",
                     format!("RPC request line exceeds {MAX_RPC_LINE_BYTES} bytes limit"),
                 );
-                let json_line = serde_json::to_string(&resp)
-                    .unwrap_or_else(|_| r#"{"id":null,"ok":false,"error":{"code":"E_INTERNAL","message":"serialize"}}"#.to_owned());
+                let json_line = serialize_bounded_response(&resp, MAX_RPC_LINE_BYTES);
+                writeln!(output, "{json_line}")?;
+                output.flush()?;
+            }
+            BoundedLine::InvalidUtf8 => {
+                let resp = RpcResponse::err(
+                    Value::Null,
+                    "E_INVALID",
+                    "RPC request line is not valid UTF-8",
+                );
+                let json_line = serialize_bounded_response(&resp, MAX_RPC_LINE_BYTES);
                 writeln!(output, "{json_line}")?;
                 output.flush()?;
             }
@@ -215,11 +254,7 @@ pub fn run_worker_loop<R: BufRead, W: Write>(mut input: R, mut output: W) -> io:
                     continue;
                 }
                 let resp = handle_raw_line(trimmed);
-                let json_line = serde_json::to_string(&resp).unwrap_or_else(|e| {
-                    format!(
-                        r#"{{"id":null,"ok":false,"error":{{"code":"E_INTERNAL","message":"Response serialization failed: {e}"}}}}"#
-                    )
-                });
+                let json_line = serialize_bounded_response(&resp, MAX_RPC_LINE_BYTES);
                 writeln!(output, "{json_line}")?;
                 output.flush()?;
             }
@@ -329,12 +364,12 @@ struct RenderSandboxParams {
     masks_dir: Option<String>,
     #[serde(default)]
     recipe: EditRecipe,
-    #[serde(default)]
+    #[serde(default, alias = "custom_cube_path")]
     custom_lut_path: Option<String>,
     out_path: String,
     #[serde(default = "default_compare_none")]
     compare_mode: String,
-    #[serde(default)]
+    #[serde(default, alias = "ref_image_path")]
     ref_path: Option<String>,
     #[serde(default = "default_sandbox_edge")]
     max_edge: u32,
@@ -357,7 +392,7 @@ struct RenderExportParams {
     masks_dir: Option<String>,
     #[serde(default)]
     recipe: EditRecipe,
-    #[serde(default)]
+    #[serde(default, alias = "custom_cube_path")]
     custom_lut_path: Option<String>,
     out_path: String,
     #[serde(default = "default_format_jpeg")]
@@ -392,7 +427,7 @@ struct ExportXmpParams {
 struct ExportCubeParams {
     #[serde(default)]
     recipe: EditRecipe,
-    #[serde(default)]
+    #[serde(default, alias = "custom_cube_path")]
     custom_lut_path: Option<String>,
     #[serde(default = "default_cube_33")]
     size: usize,
@@ -419,7 +454,7 @@ struct PropagateAnchorParams {
     anchor_work_path: String,
     #[serde(default)]
     anchor_recipe: EditRecipe,
-    #[serde(default)]
+    #[serde(default, alias = "custom_cube_path")]
     custom_lut_path: Option<String>,
     targets: Vec<PropagateTargetInput>,
     #[serde(default = "default_true")]
@@ -536,33 +571,59 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
 
         "export_look_texture" => {
             let p: ExportLookTextureParams = parse_params(params)?;
-            let res = if let Some(cube_path) = p
+            let look_id = p
+                .look_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cube_path = p
                 .custom_cube_path
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let lut = load_cube_file(Path::new(cube_path))?;
-                lut.export_rgba32f_flat(Path::new(&p.out_bin_path))?;
-                ExportLookTextureResult {
-                    size: lut.size,
-                    format: "rgba32f_flat".to_owned(),
-                    domain_min: lut.domain_min,
-                    domain_max: lut.domain_max,
+                .filter(|s| !s.is_empty());
+
+            let res = match (look_id, cube_path) {
+                (Some(id), Some(cp)) if id.starts_with("custom:") => {
+                    let lut = load_cube_file(Path::new(cp))?;
+                    lut.export_rgba32f_flat(Path::new(&p.out_bin_path))?;
+                    ExportLookTextureResult {
+                        size: lut.size,
+                        format: "rgba32f_flat".to_owned(),
+                        domain_min: lut.domain_min,
+                        domain_max: lut.domain_max,
+                    }
                 }
-            } else {
-                let id = p
-                    .look_id
-                    .as_deref()
-                    .context("E_INVALID: Either look_id or custom_cube_path is required")?;
-                let look = get_builtin_look(id)
-                    .with_context(|| format!("E_INVALID: Unknown built-in look_id '{id}'"))?;
-                look.lut.export_rgba32f_flat(Path::new(&p.out_bin_path))?;
-                ExportLookTextureResult {
-                    size: look.lut.size,
-                    format: "rgba32f_flat".to_owned(),
-                    domain_min: look.lut.domain_min,
-                    domain_max: look.lut.domain_max,
+                (Some(id), Some(_)) => {
+                    bail!(
+                        "E_INVALID: Built-in look '{id}' cannot be overridden by custom_cube_path"
+                    )
+                }
+                (Some(id), None) if id.starts_with("custom:") => {
+                    bail!("E_INVALID: Custom look '{id}' requires custom_cube_path")
+                }
+                (Some(id), None) => {
+                    let look = get_builtin_look(id)
+                        .with_context(|| format!("E_INVALID: Unknown built-in look_id '{id}'"))?;
+                    look.lut.export_rgba32f_flat(Path::new(&p.out_bin_path))?;
+                    ExportLookTextureResult {
+                        size: look.lut.size,
+                        format: "rgba32f_flat".to_owned(),
+                        domain_min: look.lut.domain_min,
+                        domain_max: look.lut.domain_max,
+                    }
+                }
+                (None, Some(cp)) => {
+                    let lut = load_cube_file(Path::new(cp))?;
+                    lut.export_rgba32f_flat(Path::new(&p.out_bin_path))?;
+                    ExportLookTextureResult {
+                        size: lut.size,
+                        format: "rgba32f_flat".to_owned(),
+                        domain_min: lut.domain_min,
+                        domain_max: lut.domain_max,
+                    }
+                }
+                (None, None) => {
+                    bail!("E_INVALID: Either look_id or custom_cube_path is required")
                 }
             };
             Ok(serde_json::to_value(res)?)
@@ -604,14 +665,39 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
             p.recipe.canonicalize();
             p.recipe.validate()?;
 
+            // Validate compare_mode & triptych reference BEFORE rendering
+            ensure!(
+                matches!(
+                    p.compare_mode.as_str(),
+                    "none" | "before_after" | "triptych"
+                ),
+                "E_INVALID: Unknown compare_mode '{}'",
+                p.compare_mode
+            );
+            let triptych_ref = if p.compare_mode == "triptych" {
+                let rp = p
+                    .ref_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context(
+                        "E_INVALID: compare_mode 'triptych' requires ref_path / ref_image_path",
+                    )?;
+                Some(load_oriented_image(Path::new(rp))?)
+            } else {
+                None
+            };
+
+            let masks = load_optional_masks(p.masks_dir.as_deref())?;
+            let custom_lut = load_optional_lut(p.custom_lut_path.as_deref())?;
+            validate_render_inputs(&p.recipe, masks.as_ref(), custom_lut.as_ref())?;
+
             let mut loaded = load_oriented_image(Path::new(&p.work_path))?;
             if let Some(ov) = &p.exif {
                 loaded.exif.merge_from_json(ov);
             }
             let max_edge = p.max_edge.clamp(64, 4096);
             let work = resize_long_edge(&loaded.rgb, max_edge);
-            let masks = load_optional_masks(p.masks_dir.as_deref())?;
-            let custom_lut = load_optional_lut(p.custom_lut_path.as_deref())?;
 
             // Geometry-aligned Before frame so Critic v2 compares identical framing
             let geom_only = EditRecipe {
@@ -651,7 +737,7 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
                 masks: masks.as_ref(),
                 exif: Some(&loaded.exif),
                 exemptions: p.exemptions,
-            });
+            })?;
 
             let region_after_stats = masks
                 .as_ref()
@@ -671,17 +757,10 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
             let out_img = match p.compare_mode.as_str() {
                 "before_after" => render_before_after_sprite(&before.rgb, &after.rgb, max_edge),
                 "triptych" => {
-                    if let Some(rp) = p
-                        .ref_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let ref_loaded = load_oriented_image(Path::new(rp))?;
-                        render_triptych_sprite(&ref_loaded.rgb, &before.rgb, &after.rgb, max_edge)
-                    } else {
-                        render_before_after_sprite(&before.rgb, &after.rgb, max_edge)
-                    }
+                    let ref_loaded = triptych_ref
+                        .as_ref()
+                        .context("E_INVALID: Missing triptych reference image")?;
+                    render_triptych_sprite(&ref_loaded.rgb, &before.rgb, &after.rgb, max_edge)
                 }
                 "none" => after.rgb.clone(),
                 other => bail!("E_INVALID: Unknown compare_mode '{other}'"),
@@ -720,10 +799,12 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
                 "E_INVALID: format must be jpeg or png"
             );
 
-            // Stage 0 EXIF Orientation applied inside `load_oriented_image`
-            let loaded = load_oriented_image(Path::new(&p.src_path))?;
             let masks = load_optional_masks(p.masks_dir.as_deref())?;
             let custom_lut = load_optional_lut(p.custom_lut_path.as_deref())?;
+            validate_render_inputs(&p.recipe, masks.as_ref(), custom_lut.as_ref())?;
+
+            // Stage 0 EXIF Orientation applied inside `load_oriented_image`
+            let loaded = load_oriented_image(Path::new(&p.src_path))?;
 
             let rendered = render_pipeline(
                 &loaded.rgb,
@@ -820,5 +901,49 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
         }
 
         other => bail!("E_INVALID: Unknown JSON-RPC method '{other}'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn worker_loop_emits_structured_error_on_invalid_utf8_and_stays_alive() {
+        let mut raw_input = Vec::new();
+        raw_input.extend_from_slice(&[0xFF, 0xFE, 0xFD, b'\n']);
+        raw_input.extend_from_slice(br#"{"id":42,"method":"ping","params":{}}"#);
+        raw_input.push(b'\n');
+
+        let mut output = Vec::new();
+        run_worker_loop(Cursor::new(raw_input), &mut output).unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "Expected 2 JSON response lines, got: {text}"
+        );
+
+        let r0: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r0["ok"], false);
+        assert_eq!(r0["error"]["code"], "E_INVALID");
+
+        let r1: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(r1["id"], 42);
+        assert_eq!(r1["ok"], true);
+    }
+
+    #[test]
+    fn serialize_bounded_response_enforces_limit_with_matching_id() {
+        let huge = RpcResponse::ok(json!(77), json!({ "blob": "a".repeat(256) }));
+        let bounded = serialize_bounded_response(&huge, 180);
+        assert!(bounded.len() <= 180, "bounded len = {}", bounded.len());
+        let parsed: Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(parsed["id"], 77);
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "E_LIMIT");
     }
 }

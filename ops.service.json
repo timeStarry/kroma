@@ -1,6 +1,6 @@
 {
   "id": "kroma",
-  "groupId": "apps",
+  "groupId": "internal",
   "nodeId": "server",
   "title": "Kroma AI Color Studio",
   "desc": "Multi-tenant B/S parametric AI color-grading studio & Agent service",

@@ -32,6 +32,10 @@ type Config struct {
 	VLMModel                 string
 	FastModel                string
 	DevAuthEnabled           bool
+	AdminEmail               string
+	AdminPassword            string
+	AdminTenantID            string
+	CORSAllowedOrigin        string
 	HMACSecret               string
 	HMACKeyID                string
 	SessionSecret            string
@@ -39,6 +43,18 @@ type Config struct {
 	MaxUploadBytes           int64
 	SandboxTTL               time.Duration
 	UseFakeEngine            bool
+}
+
+// sanitizeURL strips userinfo, query parameters, and fragments from a URL before logging.
+func sanitizeURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 // RedactedSummary returns a safe diagnostic view of the config with all secrets masked.
@@ -52,11 +68,15 @@ func (c Config) RedactedSummary() map[string]any {
 		"engine_bin":                 c.EngineBin,
 		"engine_interactive_workers": c.EngineInteractiveWorkers,
 		"engine_heavy_workers":       c.EngineHeavyWorkers,
-		"openai_base_url":            c.OpenAIBaseURL,
+		"openai_base_url":            sanitizeURL(c.OpenAIBaseURL),
 		"openai_api_key_set":         c.OpenAIAPIKey != "",
 		"vlm_model":                  c.VLMModel,
 		"fast_model":                 c.FastModel,
 		"dev_auth_enabled":           c.DevAuthEnabled,
+		"admin_email_set":            c.AdminEmail != "",
+		"admin_password_set":         c.AdminPassword != "",
+		"admin_tenant_id":            c.AdminTenantID,
+		"cors_allowed_origin":        c.CORSAllowedOrigin,
 		"hmac_key_id":                c.HMACKeyID,
 		"hmac_secret_set":            c.HMACSecret != "",
 		"session_secret_set":         c.SessionSecret != "",
@@ -246,14 +266,6 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		}
 		return def
 	}
-	getFirst := func(def string, keys ...string) string {
-		for _, k := range keys {
-			if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
-			}
-		}
-		return def
-	}
 	getIntFirst := func(def int, keys ...string) int {
 		for _, k := range keys {
 			if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
@@ -293,15 +305,26 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	appEnv := strings.ToLower(get("APP_ENV", "development"))
 	defaultEngine := defaultEngineBin()
 
-	devAuthDefault := appEnv != "production"
+	devAuthDefault := appEnv == "development" || appEnv == "test"
 	sandboxTTLMin := getInt("SANDBOX_TTL_MINUTES", 24*60)
 	if sandboxTTLMin <= 0 {
 		sandboxTTLMin = 24 * 60
 	}
 
+	// Canonical MEDIA_HMAC_SECRET vs legacy HMAC_SECRET: reject conflicting values.
+	mediaHMAC := get("MEDIA_HMAC_SECRET", "")
+	legacyHMAC := get("HMAC_SECRET", "")
+	if mediaHMAC != "" && legacyHMAC != "" && mediaHMAC != legacyHMAC {
+		return Config{}, errors.New("conflicting MEDIA_HMAC_SECRET and HMAC_SECRET: both are set with different values")
+	}
+	hmacSecret := mediaHMAC
+	if hmacSecret == "" {
+		hmacSecret = legacyHMAC
+	}
+
 	cfg := Config{
 		AppEnv:                   appEnv,
-		PublicListenAddr:         get("PUBLIC_LISTEN_ADDR", ":8090"),
+		PublicListenAddr:         get("PUBLIC_LISTEN_ADDR", "127.0.0.1:8090"),
 		OpsListenAddr:            get("OPS_LISTEN_ADDR", "127.0.0.1:18092"),
 		DataDir:                  get("DATA_DIR", "./data"),
 		WebDistDir:               get("WEB_DIST_DIR", defaultWebDistDir()),
@@ -314,7 +337,11 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		VLMModel:                 get("VLM_MODEL", "gpt-5.4"),
 		FastModel:                get("FAST_MODEL", "gpt-5.4-mini"),
 		DevAuthEnabled:           getBool("DEV_AUTH_ENABLED", devAuthDefault),
-		HMACSecret:               getFirst("", "HMAC_SECRET", "MEDIA_HMAC_SECRET"),
+		AdminEmail:               strings.ToLower(get("ADMIN_EMAIL", "")),
+		AdminPassword:            get("ADMIN_PASSWORD", ""),
+		AdminTenantID:            get("ADMIN_TENANT_ID", "ten_default"),
+		CORSAllowedOrigin:        get("CORS_ALLOWED_ORIGIN", ""),
+		HMACSecret:               hmacSecret,
 		HMACKeyID:                get("HMAC_KEY_ID", "k1"),
 		SessionSecret:            get("SESSION_SECRET", ""),
 		DefaultMonthlyQuotaUnits: getInt64("DEFAULT_MONTHLY_QUOTA_UNITS", 10000),
@@ -376,12 +403,18 @@ func (c Config) Validate() error {
 		return fmt.Errorf("invalid OPENAI_BASE_URL %q: must be http(s) URL with host", c.OpenAIBaseURL)
 	}
 
+	if c.AppEnv == "staging" && c.DevAuthEnabled {
+		return errors.New("fail-closed: DEV_AUTH_ENABLED must be false in staging")
+	}
 	if c.AppEnv == "production" {
 		if c.DevAuthEnabled {
 			return errors.New("fail-closed: DEV_AUTH_ENABLED must be false in production")
 		}
 		if c.UseFakeEngine {
 			return errors.New("fail-closed: USE_FAKE_ENGINE must be false in production")
+		}
+		if u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
+			return fmt.Errorf("fail-closed: OPENAI_BASE_URL must use https for non-loopback host %q in production", u.Hostname())
 		}
 		if err := validateProductionSecret("HMAC_SECRET", c.HMACSecret); err != nil {
 			return err
@@ -396,6 +429,11 @@ func (c Config) Validate() error {
 	return nil
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 func validateProductionSecret(name, secret string) error {
 	if len(secret) < 32 {
 		return fmt.Errorf("fail-closed: %s must be at least 32 bytes in production", name)
@@ -408,9 +446,19 @@ func validateProductionSecret(name, secret string) error {
 
 func hasLowEntropy(s string) bool {
 	lower := strings.ToLower(s)
-	weak := []string{"changeme", "secret", "password", "default", "example", "dev-secret", "12345678"}
+	weak := []string{
+		"dev-only",
+		"replace-in-production",
+		"changeme",
+		"example",
+		"default",
+		"secret",
+		"password",
+		"dev-secret",
+		"12345678",
+	}
 	for _, w := range weak {
-		if strings.Contains(lower, w) && len(s) < 48 {
+		if strings.Contains(lower, w) {
 			return true
 		}
 	}

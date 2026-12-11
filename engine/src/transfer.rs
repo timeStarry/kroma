@@ -624,6 +624,11 @@ pub fn fit_reference_transfer(
                 ..CriticExemptions::default()
             },
         })
+        .unwrap_or_else(|_| CriticReport {
+            verdict: "FAIL".to_owned(),
+            score: 0,
+            checks: Vec::new(),
+        })
     };
 
     let mut critic = render_and_crit(&recipe);

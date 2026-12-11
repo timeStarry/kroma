@@ -241,4 +241,41 @@ func TestAssetRoleFilteringChronologicalRevisionsAndQuotaReset(t *testing.T) {
 	if err != nil || len(revs) != 3 || revs[0].ID != rev0.ID || revs[1].ID != rev1.ID || revs[2].ID != rev2.ID {
 		t.Fatalf("expected chronological revision order [rev0, rev1, rev2], got %+v", revs)
 	}
+
+	// ListLatestRevisions returns the latest N in chronological order (never dropping head!)
+	latest2, err := st.ListLatestRevisions(ctx, ten.ID, photo.ID, 2)
+	if err != nil || len(latest2) != 2 || latest2[0].ID != rev1.ID || latest2[1].ID != rev2.ID {
+		t.Fatalf("expected ListLatestRevisions(2) = [rev1, rev2], got %+v", latest2)
+	}
+
+	// MarkInterruptedJobsFailed marks stale runs/exports failed AND releases orphaned quota reservations
+	if _, err := st.ReserveQuota(ctx, ten.ID, "run_crashed", 20); err != nil {
+		t.Fatalf("ReserveQuota crashed: %v", err)
+	}
+	_, err = st.CreateAgentRun(ctx, AgentRun{
+		ID: "run_crashed", TenantID: ten.ID, AssetID: photo.ID, BaseRevisionID: rev2.ID,
+		Mode: "standard", Route: "standard", Prompt: "crash", Status: "running",
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentRun: %v", err)
+	}
+	_, err = st.CreateExportJob(ctx, ExportJob{
+		ID: "exp_crashed", TenantID: ten.ID, ProjectID: proj.ID, Format: "zip_jpeg", Status: "running",
+	})
+	if err != nil {
+		t.Fatalf("CreateExportJob: %v", err)
+	}
+	runsN, expN, err := st.MarkInterruptedJobsFailed(ctx)
+	if err != nil || runsN != 1 || expN != 1 {
+		t.Fatalf("MarkInterruptedJobsFailed: runs=%d exports=%d err=%v", runsN, expN, err)
+	}
+	crashedRun, _ := st.GetAgentRun(ctx, ten.ID, "run_crashed")
+	crashedExp, _ := st.GetExportJob(ctx, ten.ID, "exp_crashed")
+	if crashedRun.Status != "failed" || crashedExp.Status != "failed" {
+		t.Fatalf("expected interrupted run/export marked failed, got run=%s exp=%s", crashedRun.Status, crashedExp.Status)
+	}
+	tenRecovered, _ := st.GetTenant(ctx, ten.ID)
+	if tenRecovered.ReservedQuotaUnits != 40 { // only run_after_reset's 40 remains; run_crashed's 20 was released!
+		t.Fatalf("expected orphaned 20 quota units released (40 left), got %d", tenRecovered.ReservedQuotaUnits)
+	}
 }

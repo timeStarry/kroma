@@ -2,10 +2,10 @@
 //! (`sky`, `skin`, `subject`, `foliage`, `background`, `highlights_zone`, `shadows_zone`)
 //! refined with an O(N) Box Guided Filter, plus a pluggable `MaskProvider` trait for v1.5 ONNX/SAM-2.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
-use anyhow::{Context, Result};
-use image::{GrayImage, ImageReader, Luma, RgbImage};
+use anyhow::{bail, ensure, Context, Result};
+use image::{GrayImage, ImageFormat, ImageReader, Limits, Luma, RgbImage};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -18,6 +18,9 @@ use crate::{
 };
 
 pub const MASK_MAX_EDGE: u32 = 512;
+pub const MAX_MASK_DIM: u32 = 2048;
+const MAX_MASK_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Single-channel `[0.0, 1.0]` mask plane in Stage 0 oriented image coordinates.
 #[derive(Debug, Clone)]
@@ -116,22 +119,99 @@ impl MaskSet {
     }
 
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
+        ensure!(
+            dir.is_dir(),
+            "E_IO: masks_dir does not exist or is not a directory: {}",
+            dir.display()
+        );
         let mut masks = BTreeMap::new();
-        if !dir.is_dir() {
-            return Ok(Self { masks });
-        }
         for region in VALID_REGIONS {
             let p = dir.join(format!("{region}.png"));
-            if p.is_file() {
-                let gray = ImageReader::open(&p)
-                    .with_context(|| format!("E_IO: Cannot open mask {}", p.display()))?
-                    .with_guessed_format()
-                    .context("E_DECODE: Cannot identify mask image format")?
-                    .decode()
-                    .with_context(|| format!("E_DECODE: Failed decoding mask {}", p.display()))?
-                    .to_luma8();
-                masks.insert(region.to_owned(), MaskPlane::from_gray_image(&gray));
+            if !p.exists() {
+                continue;
             }
+            ensure!(
+                p.is_file(),
+                "E_IO: Mask path is not a regular file: {}",
+                p.display()
+            );
+            let meta = fs::metadata(&p)
+                .with_context(|| format!("E_IO: Cannot stat mask {}", p.display()))?;
+            ensure!(
+                meta.len() >= 29 && meta.len() <= MAX_MASK_FILE_BYTES,
+                "E_LIMIT: Mask {} size ({} bytes) is outside allowed bounds",
+                p.display(),
+                meta.len()
+            );
+
+            // Pre-decode PNG magic, IHDR dimensions, and readable color-type validation
+            let mut hdr = [0u8; 29];
+            fs::File::open(&p)
+                .with_context(|| format!("E_IO: Cannot open mask {}", p.display()))?
+                .read_exact(&mut hdr)
+                .with_context(|| format!("E_DECODE: Mask {} header is truncated", p.display()))?;
+            ensure!(
+                hdr[0..8] == PNG_MAGIC,
+                "E_DECODE: Mask {} does not have valid PNG signature",
+                p.display()
+            );
+            ensure!(
+                hdr[8..12] == [0, 0, 0, 13] && &hdr[12..16] == b"IHDR",
+                "E_DECODE: Mask {} missing valid PNG IHDR chunk",
+                p.display()
+            );
+            let w = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+            let h = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+            ensure!(
+                w > 0 && h > 0 && w <= MAX_MASK_DIM && h <= MAX_MASK_DIM,
+                "E_LIMIT: Mask {} dimensions {}x{} exceed {}px limit",
+                p.display(),
+                w,
+                h,
+                MAX_MASK_DIM
+            );
+            let bit_depth = hdr[24];
+            let color_type = hdr[25];
+            ensure!(
+                matches!(bit_depth, 1 | 2 | 4 | 8 | 16) && matches!(color_type, 0 | 2 | 3 | 4 | 6),
+                "E_DECODE: Mask {} has unsupported PNG bit_depth={bit_depth} color_type={color_type}",
+                p.display()
+            );
+
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(MAX_MASK_DIM);
+            limits.max_image_height = Some(MAX_MASK_DIM);
+            limits.max_alloc = Some(32 * 1024 * 1024);
+
+            let mut probe = ImageReader::open(&p)
+                .with_context(|| format!("E_IO: Cannot open mask {}", p.display()))?
+                .with_guessed_format()
+                .context("E_DECODE: Cannot identify mask image format")?;
+            if probe.format() != Some(ImageFormat::Png) {
+                bail!("E_DECODE: Mask {} is not a PNG image", p.display());
+            }
+            probe.limits(limits.clone());
+            let (rw, rh) = probe
+                .into_dimensions()
+                .with_context(|| format!("E_DECODE: Failed probing mask {}", p.display()))?;
+            ensure!(
+                rw == w && rh == h && rw > 0 && rh > 0 && rw <= MAX_MASK_DIM && rh <= MAX_MASK_DIM,
+                "E_LIMIT: Mask {} dimensions {}x{} exceed {}px limit",
+                p.display(),
+                rw,
+                rh,
+                MAX_MASK_DIM
+            );
+
+            let mut decoder = ImageReader::open(&p)
+                .with_context(|| format!("E_IO: Cannot open mask {}", p.display()))?;
+            decoder.set_format(ImageFormat::Png);
+            decoder.limits(limits);
+            let gray = decoder
+                .decode()
+                .with_context(|| format!("E_DECODE: Failed decoding mask {}", p.display()))?
+                .to_luma8();
+            masks.insert(region.to_owned(), MaskPlane::from_gray_image(&gray));
         }
         Ok(Self { masks })
     }
@@ -795,5 +875,45 @@ mod tests {
         let q = guided_filter_box(&guide, &src, w, h, 4, 0.002);
         assert!(q[32 * w + 30] < 0.08);
         assert!(q[32 * w + 33] > 0.92);
+    }
+
+    #[test]
+    fn mask_set_load_rejects_missing_dir_non_png_and_oversized_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does_not_exist");
+        let err = MaskSet::load_from_dir(&missing).unwrap_err();
+        assert!(err.to_string().contains("E_IO"), "unexpected err: {err}");
+
+        // Non-PNG content named sky.png must fail with E_DECODE
+        let bad_dir = dir.path().join("bad_magic");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(
+            bad_dir.join("sky.png"),
+            b"not a valid png payload at all!!!!!!!!",
+        )
+        .unwrap();
+        let err_magic = MaskSet::load_from_dir(&bad_dir).unwrap_err();
+        assert!(
+            err_magic.to_string().contains("E_DECODE"),
+            "unexpected err: {err_magic}"
+        );
+
+        // Oversized 4096x4096 PNG header must fail BEFORE decode with E_LIMIT
+        let big_dir = dir.path().join("oversized");
+        fs::create_dir_all(&big_dir).unwrap();
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(&PNG_MAGIC);
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&4096u32.to_be_bytes());
+        fake_png.extend_from_slice(&4096u32.to_be_bytes());
+        fake_png.extend_from_slice(&[8, 0, 0, 0, 0]);
+        fake_png.extend_from_slice(&[0u8; 4]); // placeholder CRC
+        fs::write(big_dir.join("sky.png"), &fake_png).unwrap();
+        let err_big = MaskSet::load_from_dir(&big_dir).unwrap_err();
+        assert!(
+            err_big.to_string().contains("E_LIMIT"),
+            "unexpected err: {err_big}"
+        );
     }
 }

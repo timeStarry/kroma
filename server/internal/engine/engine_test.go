@@ -47,6 +47,14 @@ func TestHelperWorkerProcess(t *testing.T) {
 			case "slow":
 				time.Sleep(5 * time.Second)
 				_ = enc.Encode(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}})
+			case "check_env":
+				leaked := os.Getenv("OPENAI_API_KEY") + os.Getenv("MEDIA_HMAC_SECRET") + os.Getenv("ADMIN_PASSWORD")
+				_ = enc.Encode(map[string]any{
+					"id": req.ID, "ok": true,
+					"result": map[string]any{"analysis": map[string]any{"auto_level": map[string]any{"reason": leaked}}},
+				})
+			case "empty_result":
+				_ = enc.Encode(map[string]any{"id": req.ID, "ok": true})
 			case "desync":
 				// Deliberately return wrong req_id
 				_ = enc.Encode(map[string]any{"id": req.ID + 99, "ok": true, "result": map[string]any{}})
@@ -170,21 +178,52 @@ func TestWorkerPoolDirtyKillOnTimeoutAndDesync(t *testing.T) {
 
 func TestWorkerPoolCloseMidFlightKillsOrphansCleanly(t *testing.T) {
 	pool := newTestHelperPool(t)
-	done := make(chan error, 1)
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	// Caller 1 occupies the single interactive slot
 	go func() {
 		_, err := pool.Analyze(context.Background(), AnalyzeParams{ImagePath: "slow"})
-		done <- err
+		done1 <- err
 	}()
 	time.Sleep(80 * time.Millisecond)
+	// Caller 2 queues waiting on lp.slots
+	go func() {
+		_, err := pool.Analyze(context.Background(), AnalyzeParams{ImagePath: "slow"})
+		done2 <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
 	_ = pool.Close()
 
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatalf("expected error when pool closes mid-flight")
+	for idx, ch := range []chan error{done1, done2} {
+		select {
+		case err := <-ch:
+			if err == nil {
+				t.Fatalf("caller %d: expected error when pool closes mid-flight/queued", idx+1)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("caller %d did not unblock after Pool.Close()", idx+1)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatalf("mid-flight call did not unblock after Pool.Close()")
+	}
+}
+
+func TestWorkerPoolEnvIsolationAndEmptyResultValidation(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-must-not-leak-to-worker")
+	t.Setenv("MEDIA_HMAC_SECRET", "hmac-must-not-leak-to-worker")
+	t.Setenv("ADMIN_PASSWORD", "admin-pw-must-not-leak")
+	pool := newTestHelperPool(t)
+	ctx := context.Background()
+
+	res, err := pool.Analyze(ctx, AnalyzeParams{ImagePath: "check_env"})
+	if err != nil {
+		t.Fatalf("check_env analyze: %v", err)
+	}
+	if res.Analysis.AutoLevel.Reason != "" {
+		t.Fatalf("server secret leaked into worker subprocess env: %q", res.Analysis.AutoLevel.Reason)
+	}
+
+	// Empty result on ok:true must fail protocol validation and kill dirty worker
+	if _, err := pool.Analyze(ctx, AnalyzeParams{ImagePath: "empty_result"}); err == nil || !strings.Contains(err.Error(), "empty rpc result") {
+		t.Fatalf("expected empty rpc result error, got %v", err)
 	}
 }
 

@@ -50,7 +50,10 @@ func TestMediaSignerTimeBucketingAndVerification(t *testing.T) {
 		t.Fatalf("expected ErrInvalidMediaToken for wrong key, got %v", err)
 	}
 
-	// Expired token rejected
+	// Exact expiry boundary (now == exp) and post-expiry rejected
+	if _, err := signer.Verify(tok0, time.Unix(exp0, 0)); !errors.Is(err, ErrExpiredMediaToken) {
+		t.Fatalf("expected ErrExpiredMediaToken at exact expiry boundary, got %v", err)
+	}
 	if _, err := signer.Verify(tok0, time.Unix(exp0+1, 0)); !errors.Is(err, ErrExpiredMediaToken) {
 		t.Fatalf("expected ErrExpiredMediaToken after expiry, got %v", err)
 	}
@@ -68,6 +71,9 @@ func TestPasswordAndTokenHelpers(t *testing.T) {
 	hash, err := HashPassword("kroma-darkroom-42")
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
+	}
+	if !strings.HasPrefix(hash, "pbkdf2_sha256$210000$") {
+		t.Fatalf("expected pbkdf2_sha256$210000$ prefix, got %s", hash)
 	}
 	if !VerifyPassword("kroma-darkroom-42", hash) {
 		t.Fatalf("expected valid password verification")

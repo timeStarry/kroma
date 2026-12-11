@@ -20,8 +20,8 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.PublicListenAddr != ":8090" {
-		t.Fatalf("expected :8090, got %s", cfg.PublicListenAddr)
+	if cfg.PublicListenAddr != "127.0.0.1:8090" {
+		t.Fatalf("expected 127.0.0.1:8090, got %s", cfg.PublicListenAddr)
 	}
 	if cfg.OpsListenAddr != "127.0.0.1:18092" {
 		t.Fatalf("expected 127.0.0.1:18092, got %s", cfg.OpsListenAddr)
@@ -109,6 +109,43 @@ func TestProductionFailClosed(t *testing.T) {
 			},
 			want: "isolated distinct",
 		},
+		{
+			name: "long placeholder secret rejected regardless of length",
+			env: map[string]string{
+				"APP_ENV":           "production",
+				"MEDIA_HMAC_SECRET": "dev-only-media-hmac-secret-replace-in-production-0123456789abcdef",
+				"SESSION_SECRET":    goodSess,
+			},
+			want: "insufficient entropy",
+		},
+		{
+			name: "conflicting MEDIA_HMAC_SECRET and HMAC_SECRET",
+			env: map[string]string{
+				"APP_ENV":           "production",
+				"MEDIA_HMAC_SECRET": goodHMAC,
+				"HMAC_SECRET":       goodSess,
+				"SESSION_SECRET":    goodSess,
+			},
+			want: "conflicting MEDIA_HMAC_SECRET and HMAC_SECRET",
+		},
+		{
+			name: "non-https non-loopback OPENAI_BASE_URL in production",
+			env: map[string]string{
+				"APP_ENV":           "production",
+				"MEDIA_HMAC_SECRET": goodHMAC,
+				"SESSION_SECRET":    goodSess,
+				"OPENAI_BASE_URL":   "http://proxy.example.com/v1",
+			},
+			want: "must use https",
+		},
+		{
+			name: "staging disables dev auth by default and rejects true",
+			env: map[string]string{
+				"APP_ENV":          "staging",
+				"DEV_AUTH_ENABLED": "true",
+			},
+			want: "DEV_AUTH_ENABLED",
+		},
 	}
 
 	for _, tc := range cases {
@@ -123,6 +160,15 @@ func TestProductionFailClosed(t *testing.T) {
 		})
 	}
 
+	// Staging defaults DEV_AUTH_ENABLED=false
+	stCfg, err := Load(mapLookup(map[string]string{"APP_ENV": "staging"}))
+	if err != nil {
+		t.Fatalf("expected staging defaults to pass, got: %v", err)
+	}
+	if stCfg.DevAuthEnabled {
+		t.Fatalf("expected staging DEV_AUTH_ENABLED=false by default")
+	}
+
 	// Valid production config succeeds (also verify MEDIA_HMAC_SECRET & ENGINE_FAST_WORKERS aliases)
 	cfg, err := Load(mapLookup(map[string]string{
 		"APP_ENV":             "production",
@@ -130,6 +176,9 @@ func TestProductionFailClosed(t *testing.T) {
 		"SESSION_SECRET":      goodSess,
 		"ENGINE_FAST_WORKERS": "4",
 		"OPENAI_API_KEY":      "sk-secret-value-never-log",
+		"OPENAI_BASE_URL":     "https://user:superpass@api.openai.com/v1?api_key=leak",
+		"ADMIN_EMAIL":         "admin@kroma.local",
+		"ADMIN_PASSWORD":      "admin-pw-never-log",
 	}))
 	if err != nil {
 		t.Fatalf("expected valid production config with aliases to pass, got: %v", err)
@@ -137,8 +186,15 @@ func TestProductionFailClosed(t *testing.T) {
 	if cfg.EngineInteractiveWorkers != 4 {
 		t.Fatalf("expected ENGINE_FAST_WORKERS=4, got %d", cfg.EngineInteractiveWorkers)
 	}
-	if strings.Contains(cfg.String(), "sk-secret-value-never-log") {
-		t.Fatalf("Config.String leaked OPENAI_API_KEY!")
+	if strings.Contains(cfg.String(), "sk-secret-value-never-log") || strings.Contains(cfg.String(), "admin-pw-never-log") {
+		t.Fatalf("Config.String leaked secrets!")
+	}
+	summary := cfg.RedactedSummary()
+	if gotURL, _ := summary["openai_base_url"].(string); strings.Contains(gotURL, "superpass") || strings.Contains(gotURL, "leak") {
+		t.Fatalf("RedactedSummary leaked URL credentials/query: %q", gotURL)
+	}
+	if _, hasRawPw := summary["admin_password"]; hasRawPw {
+		t.Fatalf("RedactedSummary must not expose admin_password")
 	}
 }
 

@@ -1,12 +1,12 @@
 /**
- * Precision Darkroom Grading Slider (`DESIGN.md` Section 4 · R2 Hardened)
+ * Precision Darkroom Grading Slider (`DESIGN.md` Section 4 · R4 Hardened)
  * - 36px total height on native <input type="range">
- * - Resolves single-click inline edit vs double-click reset conflict cleanly
- * - Supports Shift+drag AND Shift+Arrow 0.1x precision, native keyboard stepping + onCommit
+ * - Strict decimal regex validation (rejects `1,5`, `1e2`, `1.2.3` with zero silent mutation)
+ * - Local per-instance Shift fine-tuning (zero global mutable Shift flag) + pointerId / pointercancel / lostpointercapture safety
  * - Resting neutral silver-gray fill; amber ONLY while dragging / focused / pulsing
  */
 import { createSignal, onCleanup, Show } from "solid-js";
-import { clamp } from "../engine/recipe";
+import { clamp, parseStrictSliderNumber } from "../engine/recipe";
 
 export interface GradingSliderProps {
   id?: string;
@@ -31,6 +31,7 @@ export function GradingSlider(props: GradingSliderProps) {
   const [draftText, setDraftText] = createSignal("");
   const [shiftHeld, setShiftHeld] = createSignal(false);
   let editRef: HTMLInputElement | undefined;
+  let activePointerId: number | null = null;
   let lastRawVal: number | null = null;
   let shiftAnchorVal: number | null = null;
   let shiftAnchorRaw: number | null = null;
@@ -41,7 +42,9 @@ export function GradingSlider(props: GradingSliderProps) {
   });
 
   const baseStep = () => props.step ?? 1;
+  const fineStep = () => Number((baseStep() * 0.1).toFixed(6));
   const digits = () => props.precision ?? (baseStep() < 1 ? 2 : 0);
+  const fineDigits = () => Math.max(digits() + 1, 2);
   const isBidirectional = () => props.min < 0 && props.max > 0;
   const isModified = () => Math.abs(props.value - props.defaultValue) > baseStep() * 0.25;
 
@@ -68,26 +71,39 @@ export function GradingSlider(props: GradingSliderProps) {
 
   const centerTickPct = () => (isBidirectional() ? pct(0) : pct(props.defaultValue));
 
+  const finishPointerSession = (shouldCommit: boolean) => {
+    if (!dragging() && activePointerId === null) return;
+    activePointerId = null;
+    setDragging(false);
+    setShiftHeld(false);
+    shiftAnchorVal = null;
+    shiftAnchorRaw = null;
+    lastRawVal = null;
+    if (shouldCommit) props.onCommit?.();
+  };
+
   const handleInput = (e: InputEvent & { currentTarget: HTMLInputElement }) => {
     const raw = Number.parseFloat(e.currentTarget.value);
     if (!Number.isFinite(raw)) return;
 
     const nativeEv = e as unknown as { shiftKey?: boolean };
-    const fineMode = Boolean(nativeEv.shiftKey) || globalShiftKeyHeld || shiftHeld();
+    const fineMode = Boolean(nativeEv.shiftKey) || shiftHeld();
     if (dragging() && fineMode) {
       if (shiftAnchorVal === null || shiftAnchorRaw === null) {
         shiftAnchorVal = lastRawVal ?? props.value;
         shiftAnchorRaw = raw;
       }
+      const fStep = fineStep();
       const fine = clamp(shiftAnchorVal + (raw - shiftAnchorRaw) * 0.1, props.min, props.max);
-      const fineStep = baseStep() * 0.1;
-      const quantized = Math.round(fine / fineStep) * fineStep;
-      props.onChange(Number(quantized.toFixed(Math.max(digits() + 1, 2))));
+      const quantized = Math.round(fine / fStep) * fStep;
+      props.onChange(Number(quantized.toFixed(fineDigits())));
     } else {
       shiftAnchorVal = null;
       shiftAnchorRaw = null;
       lastRawVal = raw;
-      props.onChange(raw);
+      const step = fineMode ? fineStep() : baseStep();
+      const quantized = clamp(Math.round(raw / step) * step, props.min, props.max);
+      props.onChange(Number(quantized.toFixed(fineMode ? fineDigits() : Math.max(digits(), 2))));
     }
   };
 
@@ -110,8 +126,8 @@ export function GradingSlider(props: GradingSliderProps) {
   };
 
   const commitInlineEdit = () => {
-    const parsed = Number.parseFloat(draftText().replace(/[^\d.+-]/g, ""));
-    if (Number.isFinite(parsed)) {
+    const parsed = parseStrictSliderNumber(draftText());
+    if (parsed !== null) {
       props.onChange(clamp(parsed, props.min, props.max));
       props.onCommit?.();
     }
@@ -199,7 +215,7 @@ export function GradingSlider(props: GradingSliderProps) {
           class="kr-slider-input"
           min={props.min}
           max={props.max}
-          step={shiftHeld() || globalShiftKeyHeld ? baseStep() * 0.1 : baseStep()}
+          step={shiftHeld() ? fineStep() : baseStep()}
           value={props.value}
           disabled={props.disabled}
           aria-label={props.label}
@@ -209,6 +225,7 @@ export function GradingSlider(props: GradingSliderProps) {
           aria-valuetext={formatVal(props.value)}
           onInput={handleInput}
           onChange={() => props.onCommit?.()}
+          onBlur={() => setShiftHeld(false)}
           onKeyDown={(e) => {
             if (e.key === "Shift") setShiftHeld(true);
             if (e.key === "Backspace" || e.key === "Delete") {
@@ -218,41 +235,39 @@ export function GradingSlider(props: GradingSliderProps) {
           }}
           onKeyUp={(e) => {
             if (e.key === "Shift") setShiftHeld(false);
-            if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
+            if (
+              ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)
+            ) {
               props.onCommit?.();
             }
           }}
           onPointerDown={(e) => {
+            if (props.disabled) return;
+            activePointerId = e.pointerId;
             setDragging(true);
             lastRawVal = props.value;
-            globalShiftKeyHeld = e.shiftKey;
             setShiftHeld(e.shiftKey);
             shiftAnchorVal = null;
             shiftAnchorRaw = null;
           }}
           onPointerMove={(e) => {
-            globalShiftKeyHeld = e.shiftKey;
+            if (activePointerId !== null && e.pointerId !== activePointerId) return;
             if (shiftHeld() !== e.shiftKey) setShiftHeld(e.shiftKey);
           }}
-          onPointerUp={() => {
-            setDragging(false);
-            shiftAnchorVal = null;
-            shiftAnchorRaw = null;
-            props.onCommit?.();
+          onPointerUp={(e) => {
+            if (activePointerId !== null && e.pointerId !== activePointerId) return;
+            finishPointerSession(true);
+          }}
+          onPointerCancel={(e) => {
+            if (activePointerId !== null && e.pointerId !== activePointerId) return;
+            finishPointerSession(true);
+          }}
+          onLostPointerCapture={() => {
+            finishPointerSession(true);
           }}
           onDblClick={resetValue}
         />
       </div>
     </div>
   );
-}
-
-let globalShiftKeyHeld = false;
-if (typeof window !== "undefined") {
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Shift") globalShiftKeyHeld = true;
-  });
-  window.addEventListener("keyup", (e) => {
-    if (e.key === "Shift") globalShiftKeyHeld = false;
-  });
 }

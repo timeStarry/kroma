@@ -51,6 +51,7 @@ export interface AgentConflictInfo {
 
 export interface AgentTurn {
   id: string;
+  assetId: string;
   role: "user" | "assistant";
   text: string;
   sourcePrompt?: string;
@@ -64,15 +65,18 @@ export interface AgentTurn {
   conflict?: AgentConflictInfo | null;
   tasteSuggestion?: string | null;
   refThumbUrl?: string | null;
+  parentRevisionId?: string | null;
+  resultRevisionId?: string | null;
   baseRecipe?: EditRecipe | null;
   committedRecipe?: EditRecipe | null;
-  blendPercent?: number;
   isError?: boolean;
   isSafeAbort?: boolean;
 }
 
 export interface AgentPanelProps {
   turns: readonly AgentTurn[];
+  blendPctByTurnId: Readonly<Record<string, number>>;
+  blendableTurnId: string | null;
   tasteSummary: string;
   lockedFields: readonly string[];
   localOps: readonly LocalOp[];
@@ -81,7 +85,13 @@ export interface AgentPanelProps {
   activeVariantIndex: number | null;
   multiUpMode: "off" | "2up" | "3up";
   hasActiveAsset: boolean;
-  refImage: { name: string; thumbUrl: string; uploading?: boolean; assetId?: string } | null;
+  refImage: {
+    id: string;
+    name: string;
+    thumbUrl: string;
+    uploading?: boolean;
+    assetId?: string;
+  } | null;
   onOpenTaste: () => void;
   onQuickSaveTaste: (snippet: string) => void;
   onSubmitPrompt: (prompt: string, mode: AgentRunMode) => void;
@@ -89,7 +99,7 @@ export interface AgentPanelProps {
   onAttachRefImage: (file: File) => void;
   onClearRefImage: () => void;
   onUnlockField: (lockKey: string) => void;
-  onRetryUnlocked: (blockedKeys: string[], promptText: string) => void;
+  onRetryUnlocked: (blockedKeys: string[], promptText: string, mode: AgentRunMode) => void;
   onBlendTurn: (turnId: string, percent: number) => void;
   onCommitBlend: () => void;
   onHoverDiffChip: (region: RegionKind | null) => void;
@@ -133,12 +143,23 @@ export function AgentPanel(props: AgentPanelProps) {
   const [expandedTraceTurns, setExpandedTraceTurns] = createSignal<Set<string>>(new Set());
   let refFileInput: HTMLInputElement | undefined;
   let feedEndRef: HTMLDivElement | undefined;
+  let prevTurnsCount = 0;
+
+  // Reset `reference` mode automatically when reference photo is removed
+  createEffect(() => {
+    if (!props.refImage && mode() === "reference") {
+      setMode("auto");
+    }
+  });
 
   createEffect(() => {
-    void props.turns.length;
-    queueMicrotask(() => {
-      feedEndRef?.scrollIntoView({ behavior: "smooth", block: "end" });
-    });
+    const len = props.turns.length;
+    if (len > prevTurnsCount) {
+      queueMicrotask(() => {
+        feedEndRef?.scrollIntoView({ behavior: "smooth", block: "end" });
+      });
+    }
+    prevTurnsCount = len;
   });
 
   const toggleTurnSet = (
@@ -321,20 +342,27 @@ export function AgentPanel(props: AgentPanelProps) {
                             props.onRetryUnlocked(
                               turn.blockedLockedFields!,
                               turn.sourcePrompt ?? "重新调整当前画面",
+                              turn.mode ?? "auto",
                             )
                           }
                         >
-                          临时解锁重调
+                          解锁并重试
                         </button>
                       </div>
                     </Show>
 
-                    {/* Real-time AI Grading Blend Intensity Slider (0%–150%, 0ms WebGL2, 0 Token) */}
-                    <Show when={turn.baseRecipe && turn.committedRecipe}>
+                    {/* Real-time AI Grading Blend Intensity Slider (strictly bound to latest committed turn of active asset; external signal map prevents DOM remount & scroll jump!) */}
+                    <Show
+                      when={
+                        turn.id === props.blendableTurnId &&
+                        turn.baseRecipe &&
+                        turn.committedRecipe
+                      }
+                    >
                       <div class="kr-blend-box">
                         <GradingSlider
                           label="AI 调色混合强度"
-                          value={turn.blendPercent ?? 100}
+                          value={props.blendPctByTurnId[turn.id] ?? 100}
                           defaultValue={100}
                           min={0}
                           max={150}
@@ -581,7 +609,10 @@ export function AgentPanel(props: AgentPanelProps) {
               <button
                 type="button"
                 class="kr-icon-btn kr-icon-btn-xs"
-                onClick={props.onClearRefImage}
+                onClick={() => {
+                  if (mode() === "reference") setMode("auto");
+                  props.onClearRefImage();
+                }}
                 aria-label="移除参考图"
               >
                 <CloseIcon size={13} />

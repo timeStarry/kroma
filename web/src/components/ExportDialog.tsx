@@ -14,6 +14,7 @@ export interface ExportDialogProps {
   filename: string;
   recipe: EditRecipe;
   exporting: boolean;
+  degradedLocalRaster?: boolean;
   onClose: () => void;
   onExport: (params: ExportAssetParams) => void;
 }
@@ -284,6 +285,12 @@ export function ExportDialog(props: ExportDialogProps) {
             </div>
           </Show>
 
+          <Show when={isRaster() && props.degradedLocalRaster}>
+            <div class="kr-dialog-error" role="alert">
+              当前 GPU 已降级为 8-bit 预览且未连接云端引擎，已禁止本地光栅导出以防止色彩精度失真；可连接服务端导出或选择 XMP / .cube / JSON。
+            </div>
+          </Show>
+
           <Show when={format() === "xmp"}>
             <div class="kr-info-box">
               <div class="kr-info-title">Lightroom 兼容参数映射说明</div>
@@ -293,8 +300,8 @@ export function ExportDialog(props: ExportDialogProps) {
               <p class="kr-info-line">
                 <strong>边界提示：</strong>
                 {props.recipe.look.look_id
-                  ? "当前包含 3D LUT 风格 Look，标准 .xmp 无法无损内嵌三维查找表，建议另导出 33³ .cube 文件搭配使用。"
-                  : "语义局部蒙版不写入标准 .xmp，如需 100% 像素一致请导出栅格成片或 33³ .cube。"}
+                  ? "当前包含 3D LUT 风格 Look，标准 .xmp 无法无损内嵌三维查找表；语义局部蒙版亦不写入 .xmp，如需 100% 像素一致请导出栅格成片。"
+                  : "语义局部蒙版不写入标准 .xmp，如需 100% 像素一致请导出栅格成片。"}
               </p>
             </div>
           </Show>
@@ -303,7 +310,10 @@ export function ExportDialog(props: ExportDialogProps) {
             <div class="kr-info-box">
               <div class="kr-info-title">标准 33³ 3D LUT (.cube)</div>
               <p class="kr-info-line">
-                烘焙全部全局色彩、曲线、三向色轮、HSL 与风格 Look 为行业通用 33³ .cube，可直接导入 DaVinci Resolve、Premiere 或相机监看。
+                烘焙全部全局色彩分级（白平衡、色调、曲线、三向色轮、HSL 与风格 Look）为行业通用 33³ .cube，可直接导入 DaVinci Resolve、Premiere 或相机监看。
+              </p>
+              <p class="kr-info-line">
+                <strong>边界提示：</strong>3D LUT 仅记录全局色彩查找映射，不包含空间局部蒙版、裁剪旋转、降噪锐化与胶片颗粒。
               </p>
             </div>
           </Show>
@@ -317,7 +327,11 @@ export function ExportDialog(props: ExportDialogProps) {
             <button type="button" class="kr-control-btn" onClick={props.onClose}>
               取消
             </button>
-            <button type="submit" class="kr-primary-btn" disabled={props.exporting}>
+            <button
+              type="submit"
+              class="kr-primary-btn"
+              disabled={props.exporting || (isRaster() && Boolean(props.degradedLocalRaster))}
+            >
               <DownloadIcon size={14} />
               <span>{props.exporting ? "导出处理中…" : "确认导出"}</span>
             </button>

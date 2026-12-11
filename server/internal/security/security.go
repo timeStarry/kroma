@@ -2,6 +2,7 @@ package security
 
 import (
 	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -121,7 +122,7 @@ func (s *MediaSigner) Verify(token string, now time.Time) (MediaClaims, error) {
 	if !hmac.Equal(sigBytes, expectedMAC) {
 		return zero, ErrInvalidMediaToken
 	}
-	if now.Unix() > claims.ExpBucket {
+	if !now.Before(time.Unix(claims.ExpBucket, 0)) {
 		return zero, ErrExpiredMediaToken
 	}
 	if err := ValidateTenantObjectKey(claims.TenantID, claims.ObjectKey); err != nil {
@@ -178,14 +179,17 @@ func ConstantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// HashPassword produces an iterated salted HMAC-SHA256 password hash using stdlib only.
+// HashPassword produces an iterated salted PBKDF2-HMAC-SHA256 password hash using Go stdlib crypto/pbkdf2.
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	const iterations = 60000
-	dk := pbkdf2SHA256([]byte(password), salt, iterations)
+	const iterations = 210000
+	dk, err := pbkdf2.Key(sha256.New, password, salt, iterations, sha256.Size)
+	if err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("pbkdf2_sha256$%d$%s$%s", iterations, hex.EncodeToString(salt), hex.EncodeToString(dk)), nil
 }
 
@@ -207,35 +211,23 @@ func VerifyPassword(password, encoded string) bool {
 	if err != nil || len(want) != sha256.Size {
 		return false
 	}
-	got := pbkdf2SHA256([]byte(password), salt, iters)
-	return hmac.Equal(got, want)
-}
-
-func pbkdf2SHA256(password, salt []byte, iterations int) []byte {
-	prf := hmac.New(sha256.New, password)
-	prf.Write(salt)
-	prf.Write([]byte{0, 0, 0, 1})
-	u := prf.Sum(nil)
-	out := make([]byte, len(u))
-	copy(out, u)
-	for i := 1; i < iterations; i++ {
-		prf.Reset()
-		prf.Write(u)
-		u = prf.Sum(u[:0])
-		for j := range out {
-			out[j] ^= u[j]
-		}
+	got, err := pbkdf2.Key(sha256.New, password, salt, iters, sha256.Size)
+	if err != nil {
+		return false
 	}
-	return out
+	return hmac.Equal(got, want)
 }
 
 // TenantRateLimiter implements a bounded-memory per-tenant token bucket limiter.
 type TenantRateLimiter struct {
-	mu      sync.Mutex
-	rate    float64 // tokens per second
-	burst   float64
-	buckets map[string]*tokenBucket
-	nowFunc func() time.Time
+	mu            sync.Mutex
+	rate          float64 // tokens per second
+	burst         float64
+	maxBuckets    int
+	sweepInterval time.Duration
+	lastSweep     time.Time
+	buckets       map[string]*tokenBucket
+	nowFunc       func() time.Time
 }
 
 type tokenBucket struct {
@@ -245,10 +237,12 @@ type tokenBucket struct {
 
 func NewTenantRateLimiter(ratePerSec, burst float64) *TenantRateLimiter {
 	return &TenantRateLimiter{
-		rate:    ratePerSec,
-		burst:   burst,
-		buckets: make(map[string]*tokenBucket),
-		nowFunc: time.Now,
+		rate:          ratePerSec,
+		burst:         burst,
+		maxBuckets:    4096,
+		sweepInterval: 30 * time.Second,
+		buckets:       make(map[string]*tokenBucket),
+		nowFunc:       time.Now,
 	}
 }
 
@@ -261,17 +255,55 @@ func (l *TenantRateLimiter) Allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if len(l.buckets) > 4096 {
+	maxB := l.maxBuckets
+	if maxB <= 0 {
+		maxB = 4096
+	}
+	sweepInt := l.sweepInterval
+	if sweepInt <= 0 {
+		sweepInt = 30 * time.Second
+	}
+
+	// Periodic sweep at most once per sweepInterval to avoid O(N) scan on every hot request.
+	if len(l.buckets) >= maxB && (l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= sweepInt) {
 		cutoff := now.Add(-10 * time.Minute)
 		for k, b := range l.buckets {
 			if b.lastSeen.Before(cutoff) {
 				delete(l.buckets, k)
 			}
 		}
+		l.lastSweep = now
 	}
 
 	b, ok := l.buckets[key]
 	if !ok {
+		// Bounded O(1) eviction if still at capacity under high-cardinality traffic.
+		if len(l.buckets) >= maxB {
+			const evictBatch = 32
+			evicted := 0
+			cutoff := now.Add(-10 * time.Minute)
+			for k, cand := range l.buckets {
+				if cand.lastSeen.Before(cutoff) {
+					delete(l.buckets, k)
+					evicted++
+					if evicted >= evictBatch {
+						break
+					}
+				}
+			}
+			// If all sampled entries are hot, evict a small bounded count to preserve memory cap.
+			if len(l.buckets) >= maxB {
+				const maxDrop = 8
+				dropped := 0
+				for k := range l.buckets {
+					delete(l.buckets, k)
+					dropped++
+					if dropped >= maxDrop {
+						break
+					}
+				}
+			}
+		}
 		l.buckets[key] = &tokenBucket{tokens: l.burst - 1, lastSeen: now}
 		return true
 	}
