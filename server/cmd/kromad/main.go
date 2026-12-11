@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -33,6 +34,14 @@ func main() {
 	}
 	logger.Info("starting kromad", "config", cfg.RedactedSummary())
 
+	if indexPath := filepath.Join(cfg.WebDistDir, "index.html"); cfg.WebDistDir != "" {
+		if _, statErr := os.Stat(indexPath); statErr != nil {
+			absDist, _ := filepath.Abs(cfg.WebDistDir)
+			logger.Warn("WEB_DIST_DIR does not contain index.html; browser '/' will return 404 until web is built or WEB_DIST_DIR is fixed",
+				"web_dist_dir", cfg.WebDistDir, "abs_path", absDist)
+		}
+	}
+
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
 		logger.Error("failed to create DATA_DIR", "err", err)
 		os.Exit(1)
@@ -59,6 +68,14 @@ func main() {
 		logger.Warn("USE_FAKE_ENGINE=true active (non-production only)")
 		eng = engine.NewFakeEngine()
 	} else {
+		if _, statErr := os.Stat(cfg.EngineBin); statErr != nil {
+			if _, lookErr := exec.LookPath(cfg.EngineBin); lookErr != nil {
+				absBin, _ := filepath.Abs(cfg.EngineBin)
+				logger.Error("ENGINE_BIN not found; build engine (`cargo build --release --manifest-path engine/Cargo.toml`) or set ENGINE_BIN",
+					"engine_bin", cfg.EngineBin, "abs_path", absBin)
+				os.Exit(1)
+			}
+		}
 		pool, perr := engine.NewPool(engine.PoolConfig{
 			BinPath:            cfg.EngineBin,
 			ScratchRoot:        scratchRoot,

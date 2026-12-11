@@ -1,6 +1,9 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -136,5 +139,52 @@ func TestProductionFailClosed(t *testing.T) {
 	}
 	if strings.Contains(cfg.String(), "sk-secret-value-never-log") {
 		t.Fatalf("Config.String leaked OPENAI_API_KEY!")
+	}
+}
+
+func TestParseDotEnvAndResolvePaths(t *testing.T) {
+	tmp := t.TempDir()
+	envPath := filepath.Join(tmp, ".env")
+	webDist := filepath.Join(tmp, "web", "dist")
+	if err := os.MkdirAll(webDist, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(webDist, "index.html"), []byte("<!doctype html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	engDir := filepath.Join(tmp, "engine", "target", "release")
+	if err := os.MkdirAll(engDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binName := "kroma-engine"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	if err := os.WriteFile(filepath.Join(engDir, binName), []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rawEnv := "# comment\nWEB_DIST_DIR=\"./web/dist\"\nENGINE_BIN='./engine/target/release/kroma-engine'\nexport VLM_MODEL=gpt-5.6-sol\n"
+	if err := os.WriteFile(envPath, []byte(rawEnv), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	vals, ok := parseDotEnvFile(envPath)
+	if !ok {
+		t.Fatalf("expected .env to parse")
+	}
+	if vals["WEB_DIST_DIR"] != "./web/dist" || vals["VLM_MODEL"] != "gpt-5.6-sol" {
+		t.Fatalf("unexpected parsed dotenv values: %+v", vals)
+	}
+
+	// Simulate launching from a subdirectory while relative paths are anchored to envDir.
+	resolvedWeb := resolveExistingDir("./web/dist", "index.html", tmp)
+	if resolvedWeb != webDist {
+		t.Fatalf("expected resolved web dist %s, got %s", webDist, resolvedWeb)
+	}
+	resolvedBin := resolveExistingBinary("./engine/target/release/kroma-engine", tmp)
+	wantBin := filepath.Join(engDir, binName)
+	if resolvedBin != wantBin {
+		t.Fatalf("expected resolved engine bin %s, got %s", wantBin, resolvedBin)
 	}
 }

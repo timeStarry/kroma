@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -75,9 +76,166 @@ func (c Config) String() string {
 	)
 }
 
-// LoadFromEnv loads configuration from process environment variables and validates security guards.
+// LoadFromEnv loads configuration from process environment variables (auto-loading a local .env
+// file without overriding already-exported environment variables) and validates security guards.
 func LoadFromEnv() (Config, error) {
-	return Load(os.LookupEnv)
+	envDir := loadDotEnvFiles(".env", filepath.Join("..", ".env"))
+	cfg, err := Load(os.LookupEnv)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.WebDistDir = resolveExistingDir(cfg.WebDistDir, "index.html", envDir)
+	cfg.EngineBin = resolveExistingBinary(cfg.EngineBin, envDir)
+	return cfg, nil
+}
+
+// loadDotEnvFiles loads the first existing .env file from candidates into process env
+// without overwriting variables that are already explicitly set. Returns the directory of
+// the loaded file (or "" if none found).
+func loadDotEnvFiles(candidates ...string) string {
+	for _, p := range candidates {
+		vals, ok := parseDotEnvFile(p)
+		if !ok {
+			continue
+		}
+		for k, v := range vals {
+			if _, exists := os.LookupEnv(k); !exists {
+				_ = os.Setenv(k, v)
+			}
+		}
+		abs, err := filepath.Abs(p)
+		if err == nil {
+			return filepath.Dir(abs)
+		}
+		return filepath.Dir(p)
+	}
+	return ""
+}
+
+func parseDotEnvFile(path string) (map[string]string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+
+	out := make(map[string]string)
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		val := strings.TrimSpace(line[idx+1:])
+		if key == "" {
+			continue
+		}
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		out[key] = val
+	}
+	return out, true
+}
+
+func defaultWebDistDir() string {
+	candidates := []string{
+		filepath.Join("web", "dist"),
+		filepath.Join("..", "web", "dist"),
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "..", "..", "web", "dist"),
+			filepath.Join(exeDir, "..", "web", "dist"),
+		)
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(filepath.Join(c, "index.html")); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return filepath.Join("web", "dist")
+}
+
+func defaultEngineBin() string {
+	binName := "kroma-engine"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	candidates := []string{
+		filepath.Join("engine", "target", "release", binName),
+		filepath.Join("..", "engine", "target", "release", binName),
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "..", "..", "engine", "target", "release", binName),
+			filepath.Join(exeDir, binName),
+		)
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return filepath.Join("engine", "target", "release", binName)
+}
+
+func resolveExistingDir(raw, markerFile, envDir string) string {
+	if raw == "" {
+		return raw
+	}
+	check := func(dir string) bool {
+		if markerFile == "" {
+			st, err := os.Stat(dir)
+			return err == nil && st.IsDir()
+		}
+		st, err := os.Stat(filepath.Join(dir, markerFile))
+		return err == nil && !st.IsDir()
+	}
+	if check(raw) {
+		return raw
+	}
+	if !filepath.IsAbs(raw) && envDir != "" {
+		joined := filepath.Join(envDir, raw)
+		if check(joined) {
+			return joined
+		}
+	}
+	return raw
+}
+
+func resolveExistingBinary(raw, envDir string) string {
+	if raw == "" {
+		return raw
+	}
+	tryFile := func(p string) (string, bool) {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p, true
+		}
+		if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(p), ".exe") {
+			if st, err := os.Stat(p + ".exe"); err == nil && !st.IsDir() {
+				return p + ".exe", true
+			}
+		}
+		return "", false
+	}
+	if found, ok := tryFile(raw); ok {
+		return found
+	}
+	if !filepath.IsAbs(raw) && envDir != "" {
+		if found, ok := tryFile(filepath.Join(envDir, raw)); ok {
+			return found
+		}
+	}
+	return raw
 }
 
 // Load parses configuration from an arbitrary env lookup function (deterministic for tests).
@@ -133,10 +291,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	}
 
 	appEnv := strings.ToLower(get("APP_ENV", "development"))
-	defaultEngine := filepath.Join("..", "engine", "target", "release", "kroma-engine")
-	if runtime.GOOS == "windows" {
-		defaultEngine += ".exe"
-	}
+	defaultEngine := defaultEngineBin()
 
 	devAuthDefault := appEnv != "production"
 	sandboxTTLMin := getInt("SANDBOX_TTL_MINUTES", 24*60)
@@ -149,7 +304,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		PublicListenAddr:         get("PUBLIC_LISTEN_ADDR", ":8090"),
 		OpsListenAddr:            get("OPS_LISTEN_ADDR", "127.0.0.1:18092"),
 		DataDir:                  get("DATA_DIR", "./data"),
-		WebDistDir:               get("WEB_DIST_DIR", filepath.Join("..", "web", "dist")),
+		WebDistDir:               get("WEB_DIST_DIR", defaultWebDistDir()),
 		SamplesDir:               get("SAMPLES_DIR", ""),
 		EngineBin:                get("ENGINE_BIN", defaultEngine),
 		EngineInteractiveWorkers: getIntFirst(2, "ENGINE_INTERACTIVE_WORKERS", "ENGINE_FAST_WORKERS"),
