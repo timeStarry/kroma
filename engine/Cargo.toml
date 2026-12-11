@@ -1,0 +1,30 @@
+[package]
+name = "kroma-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+description = "Pure Rust headless linear-light imaging, color science, semantic region, and critic engine for Kroma"
+
+[lib]
+name = "kroma_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kroma-engine"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "tiff"] }
+kamadak-exif = "0.6"
+quick-xml = "0.37"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
+opt-level = 3

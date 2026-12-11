@@ -1,0 +1,130 @@
+/* ============================================================================
+ * Kroma Design System Tokens (`DESIGN.md` · v1.1)
+ * Precision Darkroom Instrument — Strict Zero-Chroma Achromatic Neutrals
+ * Every --kr-bg-* and --kr-text-* 6-digit hex MUST satisfy R === G === B.
+ * ============================================================================ */
+
+:root {
+  color-scheme: only dark;
+
+  /* ---- Achromatic Darkroom Surface Ladder (R === G === B) ---- */
+  --kr-bg-stage: #0d0d0d;
+  --kr-bg-stage-dark: #0d0d0d;
+  --kr-bg-stage-mid: #1e1e1e;
+  --kr-bg-stage-gray18: #4a4a4a;
+  --kr-bg-inset: #101010;
+  --kr-bg-rail: #131313;
+  --kr-bg-panel: #181818;
+  --kr-bg-raised: #202020;
+  --kr-bg-control: #282828;
+  --kr-bg-control-hover: #323232;
+  --kr-bg-control-active: #3b3b3b;
+
+  /* ---- Achromatic Text Hierarchy (R === G === B, WCAG AA >= 4.5:1) ---- */
+  --kr-text-primary: #f2f2f2;
+  --kr-text-secondary: #adadad;
+  --kr-text-tertiary: #909090;
+  --kr-text-muted: #6b6b6b;
+
+  /* ---- Restrained Amber-Gold Accent (< 5% Viewport Area) ---- */
+  --kr-accent: #d99b43;
+  --kr-accent-hover: #e2a954;
+  --kr-accent-subtle: rgba(217, 155, 67, 0.14);
+  --kr-accent-border: rgba(217, 155, 67, 0.44);
+  --kr-accent-ink: #0d0d0d;
+
+  /* ---- Slider & Scrollbar Achromatic Controls ---- */
+  --kr-slider-fill-rest: #8c8c8c;
+  --kr-slider-track: #343434;
+  --kr-slider-thumb: #e6e6e6;
+  --kr-slider-tick: #5a5a5a;
+  --kr-scrollbar-thumb: #666666;
+  --kr-scrollbar-track: #181818;
+
+  /* ---- Subtle Low-Saturation Optical Tracks (WB Only) ---- */
+  --kr-track-temp: linear-gradient(90deg, #4d6782 0%, #343434 50%, #826a48 100%);
+  --kr-track-tint: linear-gradient(90deg, #4f755b 0%, #343434 50%, #7d5272 100%);
+
+  /* ---- Borders & Dividers ---- */
+  --kr-border-subtle: rgba(255, 255, 255, 0.07);
+  --kr-border-default: rgba(255, 255, 255, 0.12);
+  --kr-border-strong: rgba(255, 255, 255, 0.22);
+  --kr-border-stage-frame: rgba(255, 255, 255, 0.08);
+
+  /* ---- Semantic Status Colors (Paired with Geometric Icon + Text) ---- */
+  --kr-status-pass: #5bb88c;
+  --kr-status-pass-bg: rgba(73, 160, 120, 0.14);
+  --kr-status-warn: #dfc256;
+  --kr-status-warn-bg: rgba(223, 194, 86, 0.12);
+  --kr-status-fail: #e27878;
+  --kr-status-fail-bg: rgba(212, 91, 91, 0.14);
+
+  /* ---- Optical Overlays & Telemetry ---- */
+  --kr-clip-high: rgba(224, 72, 72, 0.82);
+  --kr-clip-low: rgba(68, 134, 224, 0.82);
+  --kr-mask-ruby: rgba(218, 68, 83, 0.38);
+  --kr-mask-emerald: rgba(68, 198, 128, 0.36);
+  --kr-mask-white: rgba(255, 255, 255, 0.82);
+  --kr-backdrop: rgba(0, 0, 0, 0.66);
+  --kr-stage-wipe: rgba(242, 242, 242, 0.9);
+  --kr-stage-pill-bg: rgba(16, 16, 16, 0.82);
+  --kr-crop-veil: rgba(0, 0, 0, 0.58);
+
+  /* ---- Histogram, Curves & 8-Band HSL Swatches ---- */
+  --kr-hist-r: rgba(214, 92, 92, 0.5);
+  --kr-hist-g: rgba(98, 188, 124, 0.5);
+  --kr-hist-b: rgba(94, 146, 218, 0.5);
+  --kr-hist-luma: rgba(235, 235, 235, 0.28);
+  --kr-curve-rgb: #e6e6e6;
+  --kr-curve-r: #d66868;
+  --kr-curve-g: #68b882;
+  --kr-curve-b: #6898d8;
+  --kr-hsl-red: #b85c5c;
+  --kr-hsl-orange: #bd8352;
+  --kr-hsl-yellow: #b5a654;
+  --kr-hsl-green: #619e6e;
+  --kr-hsl-aqua: #55999e;
+  --kr-hsl-blue: #5c7eb8;
+  --kr-hsl-purple: #8468ad;
+  --kr-hsl-magenta: #ad618f;
+
+  /* ---- Shadows (Blur <= 20px Strictly Enforced) ---- */
+  --kr-shadow-popover: 0 6px 16px rgba(0, 0, 0, 0.48);
+  --kr-shadow-modal: 0 10px 20px rgba(0, 0, 0, 0.56);
+  --kr-shadow-wipe: 0 1px 6px rgba(0, 0, 0, 0.6);
+
+  /* ---- Focus Ring (:focus-visible Only) ---- */
+  --kr-focus-ring: 0 0 0 2px var(--kr-bg-panel), 0 0 0 4px var(--kr-accent);
+
+  /* ---- Z-Index Layers ---- */
+  --kr-z-stage: 1;
+  --kr-z-panel: 10;
+  --kr-z-header: 20;
+  --kr-z-popover: 40;
+  --kr-z-toast: 50;
+  --kr-z-modal: 60;
+
+  /* ---- Spacing, Radii, Typography & Motion ---- */
+  --kr-radius-xs: 3px;
+  --kr-radius-sm: 4px;
+  --kr-radius-md: 6px;
+  --kr-radius-lg: 8px;
+  --kr-radius-pill: 999px;
+
+  --kr-space-1: 4px;
+  --kr-space-2: 8px;
+  --kr-space-3: 12px;
+  --kr-space-4: 16px;
+  --kr-space-5: 20px;
+
+  --kr-header-height: 44px;
+  --kr-stage-bar-height: 36px;
+  --kr-tray-height: 84px;
+
+  --kr-font-sans: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --kr-font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+
+  --kr-duration-fast: 120ms;
+  --kr-duration-normal: 180ms;
+  --kr-ease: cubic-bezier(0.2, 0, 0, 1);
+}

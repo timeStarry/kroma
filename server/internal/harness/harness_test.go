@@ -1,0 +1,552 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"kroma/server/internal/engine"
+	"kroma/server/internal/llm"
+	"kroma/server/internal/metrics"
+	"kroma/server/internal/recipe"
+	"kroma/server/internal/storage"
+	"kroma/server/internal/store"
+)
+
+func TestClassifyIntentFourTierAndEscalations(t *testing.T) {
+	looks := engine.BuiltinLooks()
+
+	cases := []struct {
+		prompt    string
+		mode      string
+		refID     string
+		wantRoute string
+		wantTier  string
+	}{
+		// Tier 0a deterministic local rules (0 LLM tokens)
+		{"撤销", "auto", "", RouteRuleFast, "tier_0a"},
+		{"复位", "auto", "", RouteRuleFast, "tier_0a"},
+		{"去掉颗粒", "auto", "", RouteRuleFast, "tier_0a"},
+		{"曝光 +0.3", "auto", "", RouteRuleFast, "tier_0a"},
+		{"色温 5600K", "auto", "", RouteRuleFast, "tier_0a"},
+		{"换富士经典负片", "auto", "", RouteRuleFast, "tier_0a"},
+
+		// Tier 0b fast_delta (0 vision tokens)
+		{"天空再压暗一点", "auto", "", RouteFastDelta, "tier_0b"},
+		{"对比度稍微柔和一点", "auto", "", RouteFastDelta, "tier_0b"},
+
+		// CRITICAL ESCALATIONS: color cast & cross-version MUST escalate to Tier 1 VLM!
+		{"太黄了保留第一版通透", "auto", "", RouteStandard, "tier_1"},
+		{"画面发绿有点脏", "auto", "", RouteStandard, "tier_1"},
+		{"人物偏色太黄", "auto", "", RouteStandard, "tier_1"},
+		{"回到第一版但保留现在的暗部层次", "auto", "", RouteStandard, "tier_1"},
+
+		// Tier 1 variants & reference
+		{"给我3个不同风格的方案对比", "auto", "", RouteVariants, "tier_1"},
+		{"参考这张电影剧照调色", "auto", "ast_ref1", RouteReference, "tier_1"},
+
+		// Tier 2 batch_audit
+		{"检查一致性", "batch_audit", "", RouteBatchAudit, "tier_2"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.prompt+"_"+tc.mode, func(t *testing.T) {
+			got := ClassifyIntent(tc.prompt, tc.mode, tc.refID, looks)
+			if got.Route != tc.wantRoute || got.Tier != tc.wantTier {
+				t.Fatalf("prompt=%q mode=%q -> got (%s, %s, reason=%s), want (%s, %s)",
+					tc.prompt, tc.mode, got.Route, got.Tier, got.Reason, tc.wantRoute, tc.wantTier)
+			}
+		})
+	}
+}
+
+func TestProgressiveToolRegistry(t *testing.T) {
+	baseTools := ToolsForRoute(RouteStandard)
+	if len(baseTools) != 5 {
+		t.Fatalf("expected exactly 5 core tools for base single-image mode, got %d", len(baseTools))
+	}
+	for _, td := range baseTools {
+		if td.Function.Name == "write_taste_memory" || td.Function.Name == "extract_style_ref" || td.Function.Name == "cluster_batch" {
+			t.Fatalf("unexpected tool %s in base mode", td.Function.Name)
+		}
+		if props, ok := td.Function.Parameters["properties"].(map[string]any); ok {
+			if _, hasTenant := props["tenant_id"]; hasTenant {
+				t.Fatalf("tool %s MUST NOT expose tenant_id parameter", td.Function.Name)
+			}
+		}
+	}
+
+	refTools := ToolsForRoute(RouteReference)
+	if len(refTools) != 7 {
+		t.Fatalf("expected 7 tools for reference mode, got %d", len(refTools))
+	}
+}
+
+func TestDeterministicExemptions(t *testing.T) {
+	monoID := "leica_monochrome"
+	ex1 := ComputeExemptions("调成高级感", &monoID, true)
+	if !ex1.Monochrome {
+		t.Fatalf("expected Monochrome exemption from monochrome Look metadata")
+	}
+	ex2 := ComputeExemptions("做成日系过曝高调清透感", nil, false)
+	if !ex2.HighKey {
+		t.Fatalf("expected HighKey exemption from prompt")
+	}
+	ex3 := ComputeExemptions("暗调黑金氛围", nil, false)
+	if !ex3.LowKey {
+		t.Fatalf("expected LowKey exemption from prompt")
+	}
+	ex4 := ComputeExemptions("赛博朋克霓虹夜景", nil, false)
+	if !ex4.NeonCyber {
+		t.Fatalf("expected NeonCyber exemption from prompt")
+	}
+}
+
+type harnessFixture struct {
+	st   *store.Store
+	fs   *storage.LocalFS
+	eng  *engine.FakeEngine
+	ten  store.Tenant
+	proj store.Project
+	ast  store.Asset
+	rev0 store.Revision
+}
+
+func setupHarnessFixture(t *testing.T) *harnessFixture {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "kroma.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	fs, err := storage.NewLocalFS(filepath.Join(tmp, "objects"))
+	if err != nil {
+		t.Fatalf("NewLocalFS: %v", err)
+	}
+	eng := engine.NewFakeEngine()
+
+	ten, err := st.CreateTenant(ctx, store.Tenant{Name: "Harness Studio", MonthlyQuotaUnits: 500})
+	if err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, store.Project{TenantID: ten.ID, Name: "Shoot 1"})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	// Create valid work/proxy JPEG in object store
+	workTmp := filepath.Join(tmp, "work.jpg")
+	thumbTmp := filepath.Join(tmp, "thumb.jpg")
+	proxyTmp := filepath.Join(tmp, "proxy.jpg")
+	if _, err := eng.PrepareAsset(ctx, engine.PrepareAssetParams{
+		SrcPath: workTmp, WorkOutPath: workTmp, ThumbOutPath: thumbTmp, AIProxyOutPath: proxyTmp,
+	}); err != nil {
+		t.Fatalf("PrepareAsset: %v", err)
+	}
+	workKey := storage.TenantKey(ten.ID, "assets", "ast_1", "work.jpg")
+	proxyKey := storage.TenantKey(ten.ID, "assets", "ast_1", "ai_proxy.jpg")
+	_, _ = fs.PutFile(ctx, ten.ID, workKey, workTmp)
+	_, _ = fs.PutFile(ctx, ten.ID, proxyKey, proxyTmp)
+
+	defJSON, _ := json.Marshal(recipe.Default())
+	ast, rev0, err := st.CreateAssetWithInitialRevision(ctx, store.Asset{
+		ID:         "ast_1",
+		TenantID:   ten.ID,
+		ProjectID:  proj.ID,
+		Filename:   "hero.jpg",
+		WorkKey:    workKey,
+		AIProxyKey: proxyKey,
+		Status:     "work_ready",
+	}, store.Revision{RecipeJSON: string(defJSON)})
+	if err != nil {
+		t.Fatalf("CreateAsset: %v", err)
+	}
+
+	return &harnessFixture{st: st, fs: fs, eng: eng, ten: ten, proj: proj, ast: ast, rev0: rev0}
+}
+
+func TestHarnessTier0aZeroLLMTokenAndFieldLocks(t *testing.T) {
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	// Lock wb.temp so even rule_fast cannot overwrite it!
+	if err := fx.st.UpdateAssetLocks(ctx, fx.ten.ID, fx.ast.ID, []string{"wb.temp"}); err != nil {
+		t.Fatalf("UpdateAssetLocks: %v", err)
+	}
+
+	llmCalled := false
+	mockLLM := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			llmCalled = true
+			return nil, nil
+		},
+	}
+
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockLLM, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+
+	// 1. Unlocked single-axis rule succeeds with 0 LLM calls
+	out1, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "auto", Prompt: "曝光 +0.3",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRunSync tier0a: %v", err)
+	}
+	if llmCalled {
+		t.Fatalf("Tier 0a MUST NOT invoke LLM")
+	}
+	if out1.Run.Status != "committed" || out1.FinalRecipe.Tone.Exposure != 0.3 {
+		t.Fatalf("unexpected tier0a outcome: status=%s rec=%+v", out1.Run.Status, out1.FinalRecipe)
+	}
+
+	// 2. Locked wb.temp is blocked BEFORE render and reported in blocked_locked_fields
+	out2, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "auto", Prompt: "色温 6800K",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRunSync locked tier0a: %v", err)
+	}
+	if out2.FinalRecipe.WB.Temp != 5500 {
+		t.Fatalf("locked wb.temp was mutated to %v", out2.FinalRecipe.WB.Temp)
+	}
+	if !slices.Contains(out2.BlockedLockedFields, "wb.temp") {
+		t.Fatalf("expected wb.temp in blocked_locked_fields, got %v", out2.BlockedLockedFields)
+	}
+}
+
+func TestHarnessServerEnforcedLocksBeforeRenderAndCritic(t *testing.T) {
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	// Lock WB section & grain.amount
+	_ = fx.st.UpdateAssetLocks(ctx, fx.ten.ID, fx.ast.ID, []string{"wb", "grain.amount"})
+
+	var renderedTemp float64
+	var renderedGrain float64
+	fx.eng.RenderSandboxHook = func(ctx context.Context, p engine.RenderSandboxParams) (*engine.RenderSandboxResult, error) {
+		renderedTemp = p.Recipe.WB.Temp
+		renderedGrain = p.Recipe.Grain.Amount
+		return &engine.RenderSandboxResult{
+			Width: 640, Height: 427,
+			Critic: engine.CriticReport{Verdict: "PASS", Score: 96},
+		}, nil
+	}
+
+	// Rogue LLM attempts to overwrite locked wb.temp=8200 and grain.amount=60 while adjusting unlocked shadows=+25
+	mockLLM := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			return &llm.ChatResponse{
+				Model: "gpt-5.4",
+				ToolCalls: []llm.ToolCall{{
+					ID: "call_1", Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "propose_recipe",
+						Arguments: `{"mode":"patch","recipe_ops":{"wb":{"temp":8200},"grain":{"amount":60},"tone":{"shadows":25}},"summary":"try rogue override","finalize":true}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 600, CompletionTokens: 120},
+			}, nil
+		},
+	}
+
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockLLM, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+
+	out, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "standard", Prompt: "拉亮暗部",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRunSync: %v", err)
+	}
+	// Verify Rust engine NEVER saw the illegal locked mutations!
+	if renderedTemp != 5500 || renderedGrain != 0 {
+		t.Fatalf("server lock gate failed before render! engine saw temp=%v grain=%v", renderedTemp, renderedGrain)
+	}
+	if out.FinalRecipe.Tone.Shadows != 25 {
+		t.Fatalf("expected unlocked tone.shadows=25, got %v", out.FinalRecipe.Tone.Shadows)
+	}
+	if !slices.Contains(out.BlockedLockedFields, "wb.temp") || !slices.Contains(out.BlockedLockedFields, "grain.amount") {
+		t.Fatalf("expected wb.temp and grain.amount blocked, got %v", out.BlockedLockedFields)
+	}
+}
+
+func TestHarnessBudgetExhaustedSafeAbortDoesNotPolluteDAG(t *testing.T) {
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	// Force every RenderSandbox call to FAIL Critic
+	fx.eng.ForceFailVerdict = true
+
+	mockLLM := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			return &llm.ChatResponse{
+				Model: "gpt-5.4-mini",
+				ToolCalls: []llm.ToolCall{{
+					ID: "c1", Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "propose_recipe",
+						Arguments: `{"mode":"delta","recipe_ops":{"tone":{"exposure":3.5}},"summary":"extreme overexpose","finalize":true}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 300, CompletionTokens: 80},
+			}, nil
+		},
+	}
+
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockLLM, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+
+	out, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "auto", Prompt: "稍微亮一点",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRunSync: %v", err)
+	}
+	if out.Run.Status != "safe_abort" {
+		t.Fatalf("expected status safe_abort when all candidates FAIL, got %s", out.Run.Status)
+	}
+	// Verify fast_delta budget respected (max_total_llm_calls = 2) and 0 vision calls!
+	if len(mockLLM.Requests) != 2 {
+		t.Fatalf("expected fast_delta max 2 LLM calls, got %d", len(mockLLM.Requests))
+	}
+	if out.Usage.VisionCalls != 0 {
+		t.Fatalf("expected 0 vision calls in Tier 0b fast_delta, got %d", out.Usage.VisionCalls)
+	}
+	// Verify Revision DAG was NOT polluted
+	revs, _ := fx.st.ListRevisions(ctx, fx.ten.ID, fx.ast.ID, 10)
+	if len(revs) != 1 || revs[0].ID != fx.rev0.ID {
+		t.Fatalf("DAG was polluted on safe_abort! revisions=%d", len(revs))
+	}
+	// Verify quota reservation was settled cleanly (reserved back to 0)
+	tenAfter, _ := fx.st.GetTenant(ctx, fx.ten.ID)
+	if tenAfter.ReservedQuotaUnits != 0 {
+		t.Fatalf("expected reserved quota settled to 0, got %d", tenAfter.ReservedQuotaUnits)
+	}
+}
+
+func TestHarnessConcurrentThreeWayMergeAndConflictBranch(t *testing.T) {
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	// Case 1: Clean 3-way merge — user edits wb.temp while agent edits tone.shadows
+	mockClean := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			// Simulate concurrent manual user tweak committed while LLM was thinking!
+			if callIndex == 0 {
+				userRec := recipe.Default()
+				userRec.WB.Temp = 6100
+				b, _ := json.Marshal(userRec)
+				_, _ = fx.st.CommitRevision(ctx, store.Revision{
+					TenantID: fx.ten.ID, AssetID: fx.ast.ID, AuthorType: "user",
+					RecipeJSON: string(b), Summary: "user manual wb",
+				}, fx.rev0.ID)
+			}
+			return &llm.ChatResponse{
+				Model: "gpt-5.4-mini",
+				ToolCalls: []llm.ToolCall{{
+					ID: "c1", Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "propose_recipe",
+						Arguments: `{"mode":"patch","recipe_ops":{"tone":{"shadows":28}},"summary":"lift shadows","finalize":true}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 250, CompletionTokens: 60},
+			}, nil
+		},
+	}
+
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockClean, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+
+	outClean, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, BaseRevisionID: fx.rev0.ID, Mode: "auto", Prompt: "暗部拉起来一点",
+	})
+	if err != nil {
+		t.Fatalf("clean 3-way merge run: %v", err)
+	}
+	if outClean.Run.Status != "committed" {
+		t.Fatalf("expected clean 3-way merge committed, got %s", outClean.Run.Status)
+	}
+	if outClean.FinalRecipe.WB.Temp != 6100 || outClean.FinalRecipe.Tone.Shadows != 28 {
+		t.Fatalf("expected merged recipe temp=6100 shadows=28, got temp=%v shadows=%v",
+			outClean.FinalRecipe.WB.Temp, outClean.FinalRecipe.Tone.Shadows)
+	}
+
+	// Case 2: Overlapping conflict on tone.exposure -> parallel conflict branch, user head preserved!
+	astNow, _ := fx.st.GetAsset(ctx, fx.ten.ID, fx.ast.ID)
+	baseHead := astNow.HeadRevisionID
+	var userHeadID string
+
+	mockConflict := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			if callIndex == 0 {
+				userRec := outClean.FinalRecipe.Clone()
+				userRec.Tone.Exposure = 0.65
+				b, _ := json.Marshal(userRec)
+				rev, _ := fx.st.CommitRevision(ctx, store.Revision{
+					TenantID: fx.ten.ID, AssetID: fx.ast.ID, AuthorType: "user",
+					RecipeJSON: string(b), Summary: "user manual exposure",
+				}, baseHead)
+				userHeadID = rev.ID
+			}
+			return &llm.ChatResponse{
+				Model: "gpt-5.4-mini",
+				ToolCalls: []llm.ToolCall{{
+					ID: "c2", Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "propose_recipe",
+						Arguments: `{"mode":"patch","recipe_ops":{"tone":{"exposure":-0.45}},"summary":"agent lower exposure","finalize":true}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 250, CompletionTokens: 60},
+			}, nil
+		},
+	}
+
+	orch2 := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockConflict, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	outConf, err := orch2.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, BaseRevisionID: baseHead, Mode: "auto", Prompt: "曝光稍微压暗一点",
+	})
+	if err != nil {
+		t.Fatalf("conflict branch run: %v", err)
+	}
+	if outConf.Run.Status != "conflict" {
+		t.Fatalf("expected conflict status, got %s", outConf.Run.Status)
+	}
+	astAfter, _ := fx.st.GetAsset(ctx, fx.ten.ID, fx.ast.ID)
+	if astAfter.HeadRevisionID != userHeadID {
+		t.Fatalf("user head %s should NOT be overwritten by conflicting branch, got %s", userHeadID, astAfter.HeadRevisionID)
+	}
+}
+
+func TestHarnessVariantsAwaitingSelectionDoesNotPolluteDAG(t *testing.T) {
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	mockLLM := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			return &llm.ChatResponse{
+				Model: "gpt-5.4",
+				ToolCalls: []llm.ToolCall{{
+					ID: "cv1", Type: "function",
+					Function: llm.FunctionCall{
+						Name: "generate_variants",
+						Arguments: `{"variants":[
+							{"label":"富士经典负片","style_hint":"film","mode":"patch","recipe_ops":{"look":{"look_id":"fuji_classic_neg","strength":75}}},
+							{"label":"日系空气清透","style_hint":"airy","mode":"patch","recipe_ops":{"look":{"look_id":"japanese_airy","strength":70},"tone":{"exposure":0.3}}}
+						]}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 800, CompletionTokens: 200},
+			}, nil
+		},
+	}
+
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockLLM, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+
+	out, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "variants", Prompt: "给2个风格方案对比",
+	})
+	if err != nil {
+		t.Fatalf("variants run: %v", err)
+	}
+	if out.Run.Status != "awaiting_selection" {
+		t.Fatalf("expected awaiting_selection, got %s", out.Run.Status)
+	}
+	revs, _ := fx.st.ListRevisions(ctx, fx.ten.ID, fx.ast.ID, 10)
+	if len(revs) != 1 {
+		t.Fatalf("variants run MUST NOT pollute Revision DAG, got %d revisions", len(revs))
+	}
+}
+
+func TestHarnessProgressivePreviewAndVisualVerifyRefine(t *testing.T) {
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	mockLLM := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			if callIndex == 0 {
+				// Vision #1: propose a multi-region edit -> triggers VLM_VISUAL_VERIFY (Vision #2)
+				return &llm.ChatResponse{
+					Model: "gpt-5.4",
+					ToolCalls: []llm.ToolCall{{
+						ID: "c1", Type: "function",
+						Function: llm.FunctionCall{
+							Name:      "propose_recipe",
+							Arguments: `{"mode":"patch","recipe_ops":{"look":{"look_id":"fuji_classic_neg","strength":70},"tone":{"contrast":12}},"local_ops":[{"id":"loc_sky","name":"天空压暗","target":{"kind":"region","region":"sky","feather":0.2},"adjust":{"exposure":-0.4}}],"summary":"胶片街拍初版","finalize":true}`,
+						},
+					}},
+					Usage: llm.Usage{PromptTokens: 900, CompletionTokens: 180},
+				}, nil
+			}
+			// Vision #2 (VLM_VISUAL_VERIFY): verify old images were folded and refine once!
+			imgCount := 0
+			for _, m := range req.Messages {
+				if m.HasImage() {
+					imgCount++
+				}
+			}
+			if imgCount != 1 {
+				t.Errorf("expected folded vision history with exactly 1 latest image on Vision #2, got %d", imgCount)
+			}
+			return &llm.ChatResponse{
+				Model: "gpt-5.4",
+				ToolCalls: []llm.ToolCall{{
+					ID: "c2", Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "propose_recipe",
+						Arguments: `{"mode":"delta","recipe_ops":{"tone":{"highlights":-15}},"summary":"终审微调高光","finalize":true}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 700, CompletionTokens: 100},
+			}, nil
+		},
+	}
+
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockLLM, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	out, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "auto", Prompt: "给我调出富士胶片街拍电影感",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRunSync: %v", err)
+	}
+	if out.Run.Status != "committed" {
+		t.Fatalf("expected committed, got %s", out.Run.Status)
+	}
+	if len(mockLLM.Requests) != 2 {
+		t.Fatalf("expected 2 VLM calls (plan + visual verify), got %d", len(mockLLM.Requests))
+	}
+	if out.FinalRecipe.Tone.Highlights != -15 {
+		t.Fatalf("expected refined highlights=-15, got %v", out.FinalRecipe.Tone.Highlights)
+	}
+
+	// Verify SSE event stream persisted preview_candidate, route, critic, committed, done!
+	events, err := fx.st.ListAgentEventsAfter(ctx, fx.ten.ID, out.Run.ID, 0)
+	if err != nil {
+		t.Fatalf("ListAgentEventsAfter: %v", err)
+	}
+	types := make([]string, len(events))
+	for i, e := range events {
+		types[i] = e.EventType
+	}
+	for _, want := range []string{"route", "preview_candidate", "tool_start", "tool_result", "critic", "committed", "done"} {
+		if !slices.Contains(types, want) {
+			t.Fatalf("missing expected SSE event %q in %v", want, types)
+		}
+	}
+}

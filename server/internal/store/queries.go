@@ -1,0 +1,1406 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+)
+
+func ts(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTS(s string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t, _ = time.Parse(time.RFC3339, s)
+	}
+	return t
+}
+
+func newID(prefix string) string {
+	return prefix + "_" + uuid.NewString()[:12]
+}
+
+// --- Tenants, Users, Sessions, API Keys ---
+
+func (s *Store) CreateTenant(ctx context.Context, t Tenant) (Tenant, error) {
+	now := time.Now().UTC()
+	if t.ID == "" {
+		t.ID = newID("ten")
+	}
+	if t.Plan == "" {
+		t.Plan = "free"
+	}
+	if t.MonthlyQuotaUnits <= 0 {
+		t.MonthlyQuotaUnits = 10000
+	}
+	if t.QuotaResetAt.IsZero() {
+		t.QuotaResetAt = now.AddDate(0, 1, 0)
+	}
+	t.CreatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO tenants(id, name, plan, monthly_quota_units, used_quota_units, reserved_quota_units, quota_reset_at, created_at)
+			 VALUES(?,?,?,?,?,?,?,?)`,
+			t.ID, t.Name, t.Plan, t.MonthlyQuotaUnits, t.UsedQuotaUnits, t.ReservedQuotaUnits, ts(t.QuotaResetAt), ts(t.CreatedAt),
+		)
+		return err
+	})
+	return t, err
+}
+
+func (s *Store) GetTenant(ctx context.Context, tenantID string) (Tenant, error) {
+	var t Tenant
+	var resetAt, createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, name, plan, monthly_quota_units, used_quota_units, reserved_quota_units, quota_reset_at, created_at
+		 FROM tenants WHERE id = ?`, tenantID,
+	).Scan(&t.ID, &t.Name, &t.Plan, &t.MonthlyQuotaUnits, &t.UsedQuotaUnits, &t.ReservedQuotaUnits, &resetAt, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	if err != nil {
+		return t, err
+	}
+	t.QuotaResetAt = parseTS(resetAt)
+	t.CreatedAt = parseTS(createdAt)
+	return t, nil
+}
+
+func (s *Store) CreateUser(ctx context.Context, u User) (User, error) {
+	now := time.Now().UTC()
+	if u.ID == "" {
+		u.ID = newID("usr")
+	}
+	if u.Role == "" {
+		u.Role = "owner"
+	}
+	u.CreatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO users(id, tenant_id, email, display_name, role, password_hash, created_at)
+			 VALUES(?,?,?,?,?,?,?)`,
+			u.ID, u.TenantID, u.Email, u.DisplayName, u.Role, u.PasswordHash, ts(u.CreatedAt),
+		)
+		return err
+	})
+	return u, err
+}
+
+func (s *Store) GetUserByEmail(ctx context.Context, tenantID, email string) (User, error) {
+	var u User
+	var createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, email, display_name, role, password_hash, created_at
+		 FROM users WHERE tenant_id = ? AND email = ?`, tenantID, email,
+	).Scan(&u.ID, &u.TenantID, &u.Email, &u.DisplayName, &u.Role, &u.PasswordHash, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return u, ErrNotFound
+	}
+	if err != nil {
+		return u, err
+	}
+	u.CreatedAt = parseTS(createdAt)
+	return u, nil
+}
+
+func (s *Store) GetUser(ctx context.Context, tenantID, userID string) (User, error) {
+	var u User
+	var createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, email, display_name, role, password_hash, created_at
+		 FROM users WHERE tenant_id = ? AND id = ?`, tenantID, userID,
+	).Scan(&u.ID, &u.TenantID, &u.Email, &u.DisplayName, &u.Role, &u.PasswordHash, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return u, ErrNotFound
+	}
+	if err != nil {
+		return u, err
+	}
+	u.CreatedAt = parseTS(createdAt)
+	return u, nil
+}
+
+func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error) {
+	now := time.Now().UTC()
+	if sess.ID == "" {
+		sess.ID = newID("ses")
+	}
+	sess.CreatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO sessions(id, tenant_id, user_id, token_hash, expires_at, created_at)
+			 VALUES(?,?,?,?,?,?)`,
+			sess.ID, sess.TenantID, sess.UserID, sess.TokenHash, ts(sess.ExpiresAt), ts(sess.CreatedAt),
+		)
+		return err
+	})
+	return sess, err
+}
+
+func (s *Store) LookupSessionByHash(ctx context.Context, tokenHash string) (Session, error) {
+	var sess Session
+	var expAt, createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, user_id, token_hash, expires_at, created_at
+		 FROM sessions WHERE token_hash = ?`, tokenHash,
+	).Scan(&sess.ID, &sess.TenantID, &sess.UserID, &sess.TokenHash, &expAt, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sess, ErrNotFound
+	}
+	if err != nil {
+		return sess, err
+	}
+	sess.ExpiresAt = parseTS(expAt)
+	sess.CreatedAt = parseTS(createdAt)
+	if time.Now().UTC().After(sess.ExpiresAt) {
+		return Session{}, ErrNotFound
+	}
+	return sess, nil
+}
+
+func (s *Store) CreateAPIKey(ctx context.Context, k APIKey) (APIKey, error) {
+	now := time.Now().UTC()
+	if k.ID == "" {
+		k.ID = newID("key")
+	}
+	k.CreatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO api_keys(id, tenant_id, user_id, name, key_prefix, key_hash, created_at)
+			 VALUES(?,?,?,?,?,?,?)`,
+			k.ID, k.TenantID, k.UserID, k.Name, k.KeyPrefix, k.KeyHash, ts(k.CreatedAt),
+		)
+		return err
+	})
+	return k, err
+}
+
+func (s *Store) LookupAPIKeyByHash(ctx context.Context, keyHash string) (APIKey, error) {
+	var k APIKey
+	var lastUsed, revoked sql.NullString
+	var createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, user_id, name, key_prefix, key_hash, last_used_at, revoked_at, created_at
+		 FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL`, keyHash,
+	).Scan(&k.ID, &k.TenantID, &k.UserID, &k.Name, &k.KeyPrefix, &k.KeyHash, &lastUsed, &revoked, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return k, ErrNotFound
+	}
+	if err != nil {
+		return k, err
+	}
+	if lastUsed.Valid {
+		t := parseTS(lastUsed.String)
+		k.LastUsedAt = &t
+	}
+	k.CreatedAt = parseTS(createdAt)
+	return k, nil
+}
+
+func (s *Store) ListAPIKeys(ctx context.Context, tenantID string) ([]APIKey, error) {
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, user_id, name, key_prefix, last_used_at, revoked_at, created_at
+		 FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []APIKey
+	for rows.Next() {
+		var k APIKey
+		var lastUsed, revoked sql.NullString
+		var createdAt string
+		if err := rows.Scan(&k.ID, &k.TenantID, &k.UserID, &k.Name, &k.KeyPrefix, &lastUsed, &revoked, &createdAt); err != nil {
+			return nil, err
+		}
+		if lastUsed.Valid {
+			t := parseTS(lastUsed.String)
+			k.LastUsedAt = &t
+		}
+		if revoked.Valid {
+			t := parseTS(revoked.String)
+			k.RevokedAt = &t
+		}
+		k.CreatedAt = parseTS(createdAt)
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, keyID string) error {
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`UPDATE api_keys SET revoked_at = ? WHERE tenant_id = ? AND id = ? AND revoked_at IS NULL`,
+			now, tenantID, keyID)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+// --- Atomic Quota Reservation & Settlement (Zero TOCTOU) ---
+
+// ReserveQuota atomically checks available tenant quota and reserves maxUnits inside a single
+// BEGIN IMMEDIATE transaction before an agent run starts.
+func (s *Store) ReserveQuota(ctx context.Context, tenantID, runID string, maxUnits int64) (QuotaReservation, error) {
+	if maxUnits < 0 {
+		maxUnits = 0
+	}
+	res := QuotaReservation{
+		ID:            newID("qres"),
+		TenantID:      tenantID,
+		RunID:         runID,
+		ReservedUnits: maxUnits,
+		Status:        "reserved",
+		CreatedAt:     time.Now().UTC(),
+	}
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var monthly, used, reserved int64
+		err := conn.QueryRowContext(ctx,
+			`SELECT monthly_quota_units, used_quota_units, reserved_quota_units FROM tenants WHERE id = ?`,
+			tenantID,
+		).Scan(&monthly, &used, &reserved)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if used+reserved+maxUnits > monthly {
+			return ErrQuotaExceeded
+		}
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE tenants SET reserved_quota_units = reserved_quota_units + ? WHERE id = ?`,
+			maxUnits, tenantID,
+		); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx,
+			`INSERT INTO quota_reservations(id, tenant_id, run_id, reserved_units, actual_units, status, created_at)
+			 VALUES(?,?,?,?,0,'reserved',?)`,
+			res.ID, tenantID, runID, maxUnits, ts(res.CreatedAt),
+		)
+		return err
+	})
+	return res, err
+}
+
+// SettleQuota atomically converts a reservation into actual consumed units and refunds any unused
+// portion (or charges overrun if actual > reserved). Idempotent if already settled.
+func (s *Store) SettleQuota(ctx context.Context, tenantID, runID string, actualUnits int64) error {
+	if actualUnits < 0 {
+		actualUnits = 0
+	}
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var resID string
+		var reserved int64
+		var status string
+		err := conn.QueryRowContext(ctx,
+			`SELECT id, reserved_units, status FROM quota_reservations WHERE tenant_id = ? AND run_id = ?`,
+			tenantID, runID,
+		).Scan(&resID, &reserved, &status)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if status != "reserved" {
+			return nil // already settled/released
+		}
+		newStatus := "settled"
+		if actualUnits == 0 {
+			newStatus = "released"
+		}
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE quota_reservations SET actual_units = ?, status = ?, settled_at = ? WHERE tenant_id = ? AND id = ?`,
+			actualUnits, newStatus, now, tenantID, resID,
+		); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx,
+			`UPDATE tenants
+			 SET reserved_quota_units = MAX(0, reserved_quota_units - ?),
+			     used_quota_units = used_quota_units + ?
+			 WHERE id = ?`,
+			reserved, actualUnits, tenantID,
+		)
+		return err
+	})
+}
+
+// --- Projects ---
+
+func (s *Store) CreateProject(ctx context.Context, p Project) (Project, error) {
+	now := time.Now().UTC()
+	if p.ID == "" {
+		p.ID = newID("prj")
+	}
+	p.CreatedAt = now
+	p.UpdatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO projects(id, tenant_id, name, description, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+			p.ID, p.TenantID, p.Name, p.Description, ts(p.CreatedAt), ts(p.UpdatedAt),
+		)
+		return err
+	})
+	return p, err
+}
+
+func (s *Store) GetProject(ctx context.Context, tenantID, projectID string) (Project, error) {
+	var p Project
+	var createdAt, updatedAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, name, description, created_at, updated_at
+		 FROM projects WHERE tenant_id = ? AND id = ?`, tenantID, projectID,
+	).Scan(&p.ID, &p.TenantID, &p.Name, &p.Description, &createdAt, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return p, ErrNotFound
+	}
+	if err != nil {
+		return p, err
+	}
+	p.CreatedAt = parseTS(createdAt)
+	p.UpdatedAt = parseTS(updatedAt)
+	return p, nil
+}
+
+func (s *Store) ListProjects(ctx context.Context, tenantID string) ([]Project, error) {
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, name, description, created_at, updated_at
+		 FROM projects WHERE tenant_id = ? ORDER BY updated_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Project, 0)
+	for rows.Next() {
+		var p Project
+		var createdAt, updatedAt string
+		if err := rows.Scan(&p.ID, &p.TenantID, &p.Name, &p.Description, &createdAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		p.CreatedAt = parseTS(createdAt)
+		p.UpdatedAt = parseTS(updatedAt)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// --- Assets ---
+
+func (s *Store) CreateAssetWithInitialRevision(ctx context.Context, a Asset, initialRev Revision) (Asset, Revision, error) {
+	now := time.Now().UTC()
+	if a.ID == "" {
+		a.ID = newID("ast")
+	}
+	if initialRev.ID == "" {
+		initialRev.ID = newID("rev")
+	}
+	initialRev.TenantID = a.TenantID
+	initialRev.AssetID = a.ID
+	if initialRev.AuthorType == "" {
+		initialRev.AuthorType = "original"
+	}
+	if initialRev.Summary == "" {
+		initialRev.Summary = "原片"
+	}
+	if initialRev.LayerMetaJSON == "" {
+		initialRev.LayerMetaJSON = "{}"
+	}
+	if initialRev.LockedFieldsJSON == "" {
+		initialRev.LockedFieldsJSON = "[]"
+	}
+	if initialRev.CriticJSON == "" {
+		initialRev.CriticJSON = "{}"
+	}
+	if initialRev.IntentTagsJSON == "" {
+		initialRev.IntentTagsJSON = "[]"
+	}
+	if initialRev.DiffChipsJSON == "" {
+		initialRev.DiffChipsJSON = "[]"
+	}
+	initialRev.CreatedAt = now
+
+	a.HeadRevisionID = initialRev.ID
+	if a.ExifJSON == "" {
+		a.ExifJSON = "{}"
+	}
+	if a.AnalysisJSON == "" {
+		a.AnalysisJSON = "{}"
+	}
+	if a.RegionsJSON == "" {
+		a.RegionsJSON = "[]"
+	}
+	if a.LockedFieldsJSON == "" {
+		a.LockedFieldsJSON = "[]"
+	}
+	if a.ColorSpace == "" {
+		a.ColorSpace = "srgb"
+	}
+	if a.Status == "" {
+		a.Status = "work_ready"
+	}
+	a.CreatedAt = now
+	a.UpdatedAt = now
+
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		// Verify project belongs to tenant
+		var pid string
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id FROM projects WHERE tenant_id = ? AND id = ?`, a.TenantID, a.ProjectID,
+		).Scan(&pid); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO assets(
+				id, tenant_id, project_id, filename, mime_type, bytes, width, height,
+				work_width, work_height, color_space, status,
+				src_key, work_key, thumb_key, ai_proxy_key,
+				exif_json, analysis_json, regions_json, head_revision_id, locked_fields_json,
+				created_at, updated_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			a.ID, a.TenantID, a.ProjectID, a.Filename, a.MimeType, a.Bytes, a.Width, a.Height,
+			a.WorkWidth, a.WorkHeight, a.ColorSpace, a.Status,
+			a.SrcKey, a.WorkKey, a.ThumbKey, a.AIProxyKey,
+			a.ExifJSON, a.AnalysisJSON, a.RegionsJSON, a.HeadRevisionID, a.LockedFieldsJSON,
+			ts(a.CreatedAt), ts(a.UpdatedAt),
+		); err != nil {
+			return err
+		}
+
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO revisions(
+				id, tenant_id, asset_id, parent_revision_id, author_type,
+				recipe_json, layer_meta_json, locked_fields_json, critic_json,
+				summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?)`,
+			initialRev.ID, initialRev.TenantID, initialRev.AssetID, initialRev.ParentRevisionID, initialRev.AuthorType,
+			initialRev.RecipeJSON, initialRev.LayerMetaJSON, initialRev.LockedFieldsJSON, initialRev.CriticJSON,
+			initialRev.Summary, initialRev.IntentTagsJSON, initialRev.DiffChipsJSON, ts(initialRev.CreatedAt),
+		)
+		return err
+	})
+	return a, initialRev, err
+}
+
+func (s *Store) GetAsset(ctx context.Context, tenantID, assetID string) (Asset, error) {
+	var a Asset
+	var createdAt, updatedAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, project_id, filename, mime_type, bytes, width, height,
+		        work_width, work_height, color_space, status,
+		        src_key, work_key, thumb_key, ai_proxy_key,
+		        exif_json, analysis_json, regions_json, head_revision_id, locked_fields_json,
+		        created_at, updated_at
+		 FROM assets WHERE tenant_id = ? AND id = ?`, tenantID, assetID,
+	).Scan(
+		&a.ID, &a.TenantID, &a.ProjectID, &a.Filename, &a.MimeType, &a.Bytes, &a.Width, &a.Height,
+		&a.WorkWidth, &a.WorkHeight, &a.ColorSpace, &a.Status,
+		&a.SrcKey, &a.WorkKey, &a.ThumbKey, &a.AIProxyKey,
+		&a.ExifJSON, &a.AnalysisJSON, &a.RegionsJSON, &a.HeadRevisionID, &a.LockedFieldsJSON,
+		&createdAt, &updatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	if err != nil {
+		return a, err
+	}
+	a.CreatedAt = parseTS(createdAt)
+	a.UpdatedAt = parseTS(updatedAt)
+	return a, nil
+}
+
+func (s *Store) ListAssetsByProject(ctx context.Context, tenantID, projectID string) ([]Asset, error) {
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, project_id, filename, mime_type, bytes, width, height,
+		        work_width, work_height, color_space, status,
+		        src_key, work_key, thumb_key, ai_proxy_key,
+		        exif_json, analysis_json, regions_json, head_revision_id, locked_fields_json,
+		        created_at, updated_at
+		 FROM assets WHERE tenant_id = ? AND project_id = ? ORDER BY created_at DESC`,
+		tenantID, projectID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Asset, 0)
+	for rows.Next() {
+		var a Asset
+		var createdAt, updatedAt string
+		if err := rows.Scan(
+			&a.ID, &a.TenantID, &a.ProjectID, &a.Filename, &a.MimeType, &a.Bytes, &a.Width, &a.Height,
+			&a.WorkWidth, &a.WorkHeight, &a.ColorSpace, &a.Status,
+			&a.SrcKey, &a.WorkKey, &a.ThumbKey, &a.AIProxyKey,
+			&a.ExifJSON, &a.AnalysisJSON, &a.RegionsJSON, &a.HeadRevisionID, &a.LockedFieldsJSON,
+			&createdAt, &updatedAt,
+		); err != nil {
+			return nil, err
+		}
+		a.CreatedAt = parseTS(createdAt)
+		a.UpdatedAt = parseTS(updatedAt)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateAssetRegions(ctx context.Context, tenantID, assetID, regionsJSON, status string) error {
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`UPDATE assets SET regions_json = ?, status = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+			regionsJSON, status, now, tenantID, assetID,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+func (s *Store) UpdateAssetAnalysis(ctx context.Context, tenantID, assetID, analysisJSON string) error {
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`UPDATE assets SET analysis_json = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+			analysisJSON, now, tenantID, assetID,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+func (s *Store) UpdateAssetLocks(ctx context.Context, tenantID, assetID string, lockedFields []string) error {
+	if lockedFields == nil {
+		lockedFields = []string{}
+	}
+	b, err := json.Marshal(lockedFields)
+	if err != nil {
+		return err
+	}
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`UPDATE assets SET locked_fields_json = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+			string(b), now, tenantID, assetID,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+// --- Revisions DAG & Optimistic Concurrency ---
+
+// CommitRevision inserts a new revision and atomically advances assets.head_revision_id
+// iff expectedHeadID matches the current head (or expectedHeadID == "").
+func (s *Store) CommitRevision(ctx context.Context, rev Revision, expectedHeadID string) (Revision, error) {
+	now := time.Now().UTC()
+	if rev.ID == "" {
+		rev.ID = newID("rev")
+	}
+	if rev.LayerMetaJSON == "" {
+		rev.LayerMetaJSON = "{}"
+	}
+	if rev.LockedFieldsJSON == "" {
+		rev.LockedFieldsJSON = "[]"
+	}
+	if rev.CriticJSON == "" {
+		rev.CriticJSON = "{}"
+	}
+	if rev.IntentTagsJSON == "" {
+		rev.IntentTagsJSON = "[]"
+	}
+	if rev.DiffChipsJSON == "" {
+		rev.DiffChipsJSON = "[]"
+	}
+	rev.CreatedAt = now
+
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var currentHead string
+		err := conn.QueryRowContext(ctx,
+			`SELECT head_revision_id FROM assets WHERE tenant_id = ? AND id = ?`,
+			rev.TenantID, rev.AssetID,
+		).Scan(&currentHead)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if expectedHeadID != "" && currentHead != expectedHeadID {
+			return ErrHeadConflict{ExpectedHeadID: expectedHeadID, CurrentHeadID: currentHead}
+		}
+		if rev.ParentRevisionID == "" {
+			rev.ParentRevisionID = currentHead
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO revisions(
+				id, tenant_id, asset_id, parent_revision_id, author_type,
+				recipe_json, layer_meta_json, locked_fields_json, critic_json,
+				summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			rev.ID, rev.TenantID, rev.AssetID, rev.ParentRevisionID, rev.AuthorType,
+			rev.RecipeJSON, rev.LayerMetaJSON, rev.LockedFieldsJSON, rev.CriticJSON,
+			rev.Summary, rev.IntentTagsJSON, rev.DiffChipsJSON, boolToInt(rev.IsBranchConflict), ts(rev.CreatedAt),
+		); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx,
+			`UPDATE assets SET head_revision_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+			rev.ID, ts(now), rev.TenantID, rev.AssetID,
+		)
+		return err
+	})
+	return rev, err
+}
+
+// CreateBranchRevision inserts a parallel branch revision without moving assets.head_revision_id.
+func (s *Store) CreateBranchRevision(ctx context.Context, rev Revision) (Revision, error) {
+	now := time.Now().UTC()
+	if rev.ID == "" {
+		rev.ID = newID("rev")
+	}
+	if rev.LayerMetaJSON == "" {
+		rev.LayerMetaJSON = "{}"
+	}
+	if rev.LockedFieldsJSON == "" {
+		rev.LockedFieldsJSON = "[]"
+	}
+	if rev.CriticJSON == "" {
+		rev.CriticJSON = "{}"
+	}
+	if rev.IntentTagsJSON == "" {
+		rev.IntentTagsJSON = "[]"
+	}
+	if rev.DiffChipsJSON == "" {
+		rev.DiffChipsJSON = "[]"
+	}
+	rev.CreatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var exists string
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id FROM assets WHERE tenant_id = ? AND id = ?`, rev.TenantID, rev.AssetID,
+		).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO revisions(
+				id, tenant_id, asset_id, parent_revision_id, author_type,
+				recipe_json, layer_meta_json, locked_fields_json, critic_json,
+				summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			rev.ID, rev.TenantID, rev.AssetID, rev.ParentRevisionID, rev.AuthorType,
+			rev.RecipeJSON, rev.LayerMetaJSON, rev.LockedFieldsJSON, rev.CriticJSON,
+			rev.Summary, rev.IntentTagsJSON, rev.DiffChipsJSON, boolToInt(rev.IsBranchConflict), ts(rev.CreatedAt),
+		)
+		return err
+	})
+	return rev, err
+}
+
+// SetAssetHead switches assets.head_revision_id to an existing revision belonging to the same tenant+asset.
+func (s *Store) SetAssetHead(ctx context.Context, tenantID, assetID, revisionID string) error {
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var rid string
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id FROM revisions WHERE tenant_id = ? AND asset_id = ? AND id = ?`,
+			tenantID, assetID, revisionID,
+		).Scan(&rid); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		_, err := conn.ExecContext(ctx,
+			`UPDATE assets SET head_revision_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+			revisionID, now, tenantID, assetID,
+		)
+		return err
+	})
+}
+
+func (s *Store) GetRevision(ctx context.Context, tenantID, revisionID string) (Revision, error) {
+	var r Revision
+	var conflict int
+	var createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, asset_id, parent_revision_id, author_type,
+		        recipe_json, layer_meta_json, locked_fields_json, critic_json,
+		        summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
+		 FROM revisions WHERE tenant_id = ? AND id = ?`, tenantID, revisionID,
+	).Scan(
+		&r.ID, &r.TenantID, &r.AssetID, &r.ParentRevisionID, &r.AuthorType,
+		&r.RecipeJSON, &r.LayerMetaJSON, &r.LockedFieldsJSON, &r.CriticJSON,
+		&r.Summary, &r.IntentTagsJSON, &r.DiffChipsJSON, &conflict, &createdAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	if err != nil {
+		return r, err
+	}
+	r.IsBranchConflict = conflict != 0
+	r.CreatedAt = parseTS(createdAt)
+	return r, nil
+}
+
+func (s *Store) ListRevisions(ctx context.Context, tenantID, assetID string, limit int) ([]Revision, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, asset_id, parent_revision_id, author_type,
+		        recipe_json, layer_meta_json, locked_fields_json, critic_json,
+		        summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
+		 FROM revisions WHERE tenant_id = ? AND asset_id = ?
+		 ORDER BY created_at DESC LIMIT ?`, tenantID, assetID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Revision, 0)
+	for rows.Next() {
+		var r Revision
+		var conflict int
+		var createdAt string
+		if err := rows.Scan(
+			&r.ID, &r.TenantID, &r.AssetID, &r.ParentRevisionID, &r.AuthorType,
+			&r.RecipeJSON, &r.LayerMetaJSON, &r.LockedFieldsJSON, &r.CriticJSON,
+			&r.Summary, &r.IntentTagsJSON, &r.DiffChipsJSON, &conflict, &createdAt,
+		); err != nil {
+			return nil, err
+		}
+		r.IsBranchConflict = conflict != 0
+		r.CreatedAt = parseTS(createdAt)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// --- Custom Looks ---
+
+func (s *Store) CreateCustomLook(ctx context.Context, l CustomLook) (CustomLook, error) {
+	now := time.Now().UTC()
+	if l.ID == "" {
+		l.ID = newID("clook")
+	}
+	if l.MoodTagsJSON == "" {
+		l.MoodTagsJSON = "[]"
+	}
+	if l.RecipeJSON == "" {
+		l.RecipeJSON = "{}"
+	}
+	l.CreatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO custom_looks(
+				id, tenant_id, name, category, kind, description, mood_tags_json,
+				is_monochrome, lut_size, recipe_json, cube_key, created_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.ID, l.TenantID, l.Name, l.Category, l.Kind, l.Description, l.MoodTagsJSON,
+			boolToInt(l.IsMonochrome), l.LUTSize, l.RecipeJSON, l.CubeKey, ts(l.CreatedAt),
+		)
+		return err
+	})
+	return l, err
+}
+
+func (s *Store) GetCustomLook(ctx context.Context, tenantID, lookID string) (CustomLook, error) {
+	var l CustomLook
+	var mono int
+	var createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, name, category, kind, description, mood_tags_json,
+		        is_monochrome, lut_size, recipe_json, cube_key, created_at
+		 FROM custom_looks WHERE tenant_id = ? AND id = ?`, tenantID, lookID,
+	).Scan(
+		&l.ID, &l.TenantID, &l.Name, &l.Category, &l.Kind, &l.Description, &l.MoodTagsJSON,
+		&mono, &l.LUTSize, &l.RecipeJSON, &l.CubeKey, &createdAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return l, ErrNotFound
+	}
+	if err != nil {
+		return l, err
+	}
+	l.IsMonochrome = mono != 0
+	l.CreatedAt = parseTS(createdAt)
+	return l, nil
+}
+
+func (s *Store) ListCustomLooks(ctx context.Context, tenantID string) ([]CustomLook, error) {
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, name, category, kind, description, mood_tags_json,
+		        is_monochrome, lut_size, recipe_json, cube_key, created_at
+		 FROM custom_looks WHERE tenant_id = ? ORDER BY created_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CustomLook, 0)
+	for rows.Next() {
+		var l CustomLook
+		var mono int
+		var createdAt string
+		if err := rows.Scan(
+			&l.ID, &l.TenantID, &l.Name, &l.Category, &l.Kind, &l.Description, &l.MoodTagsJSON,
+			&mono, &l.LUTSize, &l.RecipeJSON, &l.CubeKey, &createdAt,
+		); err != nil {
+			return nil, err
+		}
+		l.IsMonochrome = mono != 0
+		l.CreatedAt = parseTS(createdAt)
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteCustomLook(ctx context.Context, tenantID, lookID string) (CustomLook, error) {
+	l, err := s.GetCustomLook(ctx, tenantID, lookID)
+	if err != nil {
+		return l, err
+	}
+	err = s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`DELETE FROM custom_looks WHERE tenant_id = ? AND id = ?`, tenantID, lookID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	return l, err
+}
+
+// --- Taste Profiles (<= 600 runes / 2048 bytes) ---
+
+func (s *Store) UpsertTasteProfile(ctx context.Context, tenantID, projectID, content string) (TasteProfile, error) {
+	if utf8.RuneCountInString(content) > 600 || len(content) > 2048 {
+		return TasteProfile{}, ErrTasteProfileTooLong
+	}
+	now := time.Now().UTC()
+	tp := TasteProfile{
+		ID:        newID("tst"),
+		TenantID:  tenantID,
+		ProjectID: projectID,
+		Content:   content,
+		UpdatedAt: now,
+	}
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO taste_profiles(id, tenant_id, project_id, content, updated_at)
+			 VALUES(?,?,?,?,?)
+			 ON CONFLICT(tenant_id, project_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
+			tp.ID, tp.TenantID, tp.ProjectID, tp.Content, ts(tp.UpdatedAt),
+		)
+		return err
+	})
+	return tp, err
+}
+
+func (s *Store) GetTasteProfile(ctx context.Context, tenantID, projectID string) (TasteProfile, error) {
+	var tp TasteProfile
+	var updatedAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, project_id, content, updated_at
+		 FROM taste_profiles WHERE tenant_id = ? AND project_id = ?`, tenantID, projectID,
+	).Scan(&tp.ID, &tp.TenantID, &tp.ProjectID, &tp.Content, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TasteProfile{TenantID: tenantID, ProjectID: projectID}, nil
+	}
+	if err != nil {
+		return tp, err
+	}
+	tp.UpdatedAt = parseTS(updatedAt)
+	return tp, nil
+}
+
+// --- Agent Runs, Events & Sandbox Candidates ---
+
+func (s *Store) CreateAgentRun(ctx context.Context, run AgentRun) (AgentRun, error) {
+	now := time.Now().UTC()
+	if run.ID == "" {
+		run.ID = newID("run")
+	}
+	if run.Status == "" {
+		run.Status = "queued"
+	}
+	if run.UsageJSON == "" {
+		run.UsageJSON = "{}"
+	}
+	run.CreatedAt = now
+	run.UpdatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO agent_runs(
+				id, tenant_id, asset_id, batch_id, base_revision_id, mode, route,
+				prompt, ref_asset_id, status, result_revision_id, usage_json, error_msg,
+				created_at, updated_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			run.ID, run.TenantID, run.AssetID, run.BatchID, run.BaseRevisionID, run.Mode, run.Route,
+			run.Prompt, run.RefAssetID, run.Status, run.ResultRevisionID, run.UsageJSON, run.ErrorMsg,
+			ts(run.CreatedAt), ts(run.UpdatedAt),
+		)
+		return err
+	})
+	return run, err
+}
+
+func (s *Store) UpdateAgentRun(ctx context.Context, tenantID, runID, route, status, resultRevID, usageJSON, errMsg string) error {
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`UPDATE agent_runs
+			 SET route = CASE WHEN ? != '' THEN ? ELSE route END,
+			     status = ?,
+			     result_revision_id = CASE WHEN ? != '' THEN ? ELSE result_revision_id END,
+			     usage_json = CASE WHEN ? != '' THEN ? ELSE usage_json END,
+			     error_msg = ?,
+			     updated_at = ?
+			 WHERE tenant_id = ? AND id = ?`,
+			route, route, status, resultRevID, resultRevID, usageJSON, usageJSON, errMsg, now, tenantID, runID,
+		)
+		return err
+	})
+}
+
+func (s *Store) GetAgentRun(ctx context.Context, tenantID, runID string) (AgentRun, error) {
+	var r AgentRun
+	var createdAt, updatedAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, asset_id, batch_id, base_revision_id, mode, route,
+		        prompt, ref_asset_id, status, result_revision_id, usage_json, error_msg,
+		        created_at, updated_at
+		 FROM agent_runs WHERE tenant_id = ? AND id = ?`, tenantID, runID,
+	).Scan(
+		&r.ID, &r.TenantID, &r.AssetID, &r.BatchID, &r.BaseRevisionID, &r.Mode, &r.Route,
+		&r.Prompt, &r.RefAssetID, &r.Status, &r.ResultRevisionID, &r.UsageJSON, &r.ErrorMsg,
+		&createdAt, &updatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	if err != nil {
+		return r, err
+	}
+	r.CreatedAt = parseTS(createdAt)
+	r.UpdatedAt = parseTS(updatedAt)
+	return r, nil
+}
+
+func (s *Store) AppendAgentEvent(ctx context.Context, tenantID, runID, eventType, payloadJSON string) (AgentEvent, error) {
+	now := time.Now().UTC()
+	ev := AgentEvent{
+		TenantID:    tenantID,
+		RunID:       runID,
+		EventType:   eventType,
+		PayloadJSON: payloadJSON,
+		CreatedAt:   now,
+	}
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`INSERT INTO agent_events(tenant_id, run_id, event_type, payload_json, created_at)
+			 VALUES(?,?,?,?,?)`,
+			tenantID, runID, eventType, payloadJSON, ts(now),
+		)
+		if err != nil {
+			return err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		ev.ID = id
+		return nil
+	})
+	return ev, err
+}
+
+func (s *Store) ListAgentEventsAfter(ctx context.Context, tenantID, runID string, afterID int64) ([]AgentEvent, error) {
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, run_id, event_type, payload_json, created_at
+		 FROM agent_events
+		 WHERE tenant_id = ? AND run_id = ? AND id > ?
+		 ORDER BY id ASC`, tenantID, runID, afterID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AgentEvent, 0)
+	for rows.Next() {
+		var e AgentEvent
+		var createdAt string
+		if err := rows.Scan(&e.ID, &e.TenantID, &e.RunID, &e.EventType, &e.PayloadJSON, &createdAt); err != nil {
+			return nil, err
+		}
+		e.CreatedAt = parseTS(createdAt)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateSandboxCandidate(ctx context.Context, c SandboxCandidate) (SandboxCandidate, error) {
+	now := time.Now().UTC()
+	if c.ID == "" {
+		c.ID = newID("cand")
+	}
+	if c.ExpiresAt.IsZero() {
+		c.ExpiresAt = now.Add(24 * time.Hour)
+	}
+	if c.CriticJSON == "" {
+		c.CriticJSON = "{}"
+	}
+	if c.RegionStatsJSON == "" {
+		c.RegionStatsJSON = "[]"
+	}
+	if c.DiffChipsJSON == "" {
+		c.DiffChipsJSON = "[]"
+	}
+	if c.BlockedLockedFieldsJSON == "" {
+		c.BlockedLockedFieldsJSON = "[]"
+	}
+	if c.ClampedFieldsJSON == "" {
+		c.ClampedFieldsJSON = "[]"
+	}
+	c.CreatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO sandbox_candidates(
+				id, tenant_id, run_id, asset_id, label, style_hint, recipe_json, critic_json,
+				region_stats_json, diff_chips_json, blocked_locked_fields_json, clamped_fields_json,
+				preview_key, compare_key, expires_at, created_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			c.ID, c.TenantID, c.RunID, c.AssetID, c.Label, c.StyleHint, c.RecipeJSON, c.CriticJSON,
+			c.RegionStatsJSON, c.DiffChipsJSON, c.BlockedLockedFieldsJSON, c.ClampedFieldsJSON,
+			c.PreviewKey, c.CompareKey, ts(c.ExpiresAt), ts(c.CreatedAt),
+		)
+		return err
+	})
+	return c, err
+}
+
+func (s *Store) GetSandboxCandidate(ctx context.Context, tenantID, candidateID string) (SandboxCandidate, error) {
+	var c SandboxCandidate
+	var expAt, createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, run_id, asset_id, label, style_hint, recipe_json, critic_json,
+		        region_stats_json, diff_chips_json, blocked_locked_fields_json, clamped_fields_json,
+		        preview_key, compare_key, expires_at, created_at
+		 FROM sandbox_candidates WHERE tenant_id = ? AND id = ?`, tenantID, candidateID,
+	).Scan(
+		&c.ID, &c.TenantID, &c.RunID, &c.AssetID, &c.Label, &c.StyleHint, &c.RecipeJSON, &c.CriticJSON,
+		&c.RegionStatsJSON, &c.DiffChipsJSON, &c.BlockedLockedFieldsJSON, &c.ClampedFieldsJSON,
+		&c.PreviewKey, &c.CompareKey, &expAt, &createdAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, ErrNotFound
+	}
+	if err != nil {
+		return c, err
+	}
+	c.ExpiresAt = parseTS(expAt)
+	c.CreatedAt = parseTS(createdAt)
+	return c, nil
+}
+
+// ExpiredObject represents an expired sandbox file to GC from ObjectStore.
+type ExpiredObject struct {
+	TenantID string
+	Key      string
+}
+
+func (s *Store) DeleteExpiredSandboxCandidates(ctx context.Context, before time.Time) ([]ExpiredObject, error) {
+	cutoff := ts(before)
+	var objs []ExpiredObject
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx,
+			`SELECT tenant_id, preview_key, compare_key FROM sandbox_candidates WHERE expires_at < ?`, cutoff)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var tid, pk, ck string
+			if err := rows.Scan(&tid, &pk, &ck); err != nil {
+				rows.Close()
+				return err
+			}
+			if pk != "" {
+				objs = append(objs, ExpiredObject{TenantID: tid, Key: pk})
+			}
+			if ck != "" {
+				objs = append(objs, ExpiredObject{TenantID: tid, Key: ck})
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, `DELETE FROM sandbox_candidates WHERE expires_at < ?`, cutoff)
+		return err
+	})
+	return objs, err
+}
+
+// --- Batches & Batch Items ---
+
+func (s *Store) CreateBatchWithItems(ctx context.Context, b Batch, items []BatchItem) (Batch, []BatchItem, error) {
+	now := time.Now().UTC()
+	if b.ID == "" {
+		b.ID = newID("bat")
+	}
+	if b.Status == "" {
+		b.Status = "clustered"
+	}
+	if b.ClustersJSON == "" {
+		b.ClustersJSON = "[]"
+	}
+	b.CreatedAt = now
+	b.UpdatedAt = now
+
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO batches(id, tenant_id, project_id, name, status, clusters_json, created_at, updated_at)
+			 VALUES(?,?,?,?,?,?,?,?)`,
+			b.ID, b.TenantID, b.ProjectID, b.Name, b.Status, b.ClustersJSON, ts(b.CreatedAt), ts(b.UpdatedAt),
+		); err != nil {
+			return err
+		}
+		for i := range items {
+			if items[i].ID == "" {
+				items[i].ID = newID("bit")
+			}
+			items[i].TenantID = b.TenantID
+			items[i].BatchID = b.ID
+			if items[i].CriticJSON == "" {
+				items[i].CriticJSON = "{}"
+			}
+			if items[i].Status == "" {
+				items[i].Status = "clustered"
+			}
+			items[i].UpdatedAt = now
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO batch_items(
+					id, tenant_id, batch_id, asset_id, cluster_id, is_anchor,
+					anchor_revision_id, applied_revision_id, delta_ev, delta_cct,
+					deviation_score, is_outlier, preview_key, critic_json, status, updated_at
+				) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				items[i].ID, items[i].TenantID, items[i].BatchID, items[i].AssetID, items[i].ClusterID,
+				boolToInt(items[i].IsAnchor), items[i].AnchorRevisionID, items[i].AppliedRevisionID,
+				items[i].DeltaEV, items[i].DeltaCCT, items[i].DeviationScore, boolToInt(items[i].IsOutlier),
+				items[i].PreviewKey, items[i].CriticJSON, items[i].Status, ts(items[i].UpdatedAt),
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return b, items, err
+}
+
+func (s *Store) GetBatch(ctx context.Context, tenantID, batchID string) (Batch, []BatchItem, error) {
+	var b Batch
+	var createdAt, updatedAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, project_id, name, status, clusters_json, created_at, updated_at
+		 FROM batches WHERE tenant_id = ? AND id = ?`, tenantID, batchID,
+	).Scan(&b.ID, &b.TenantID, &b.ProjectID, &b.Name, &b.Status, &b.ClustersJSON, &createdAt, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return b, nil, ErrNotFound
+	}
+	if err != nil {
+		return b, nil, err
+	}
+	b.CreatedAt = parseTS(createdAt)
+	b.UpdatedAt = parseTS(updatedAt)
+
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, batch_id, asset_id, cluster_id, is_anchor,
+		        anchor_revision_id, applied_revision_id, delta_ev, delta_cct,
+		        deviation_score, is_outlier, preview_key, critic_json, status, updated_at
+		 FROM batch_items WHERE tenant_id = ? AND batch_id = ? ORDER BY cluster_id, is_anchor DESC, deviation_score DESC`,
+		tenantID, batchID,
+	)
+	if err != nil {
+		return b, nil, err
+	}
+	defer rows.Close()
+	items := make([]BatchItem, 0)
+	for rows.Next() {
+		var it BatchItem
+		var anchor, outlier int
+		var uAt string
+		if err := rows.Scan(
+			&it.ID, &it.TenantID, &it.BatchID, &it.AssetID, &it.ClusterID, &anchor,
+			&it.AnchorRevisionID, &it.AppliedRevisionID, &it.DeltaEV, &it.DeltaCCT,
+			&it.DeviationScore, &outlier, &it.PreviewKey, &it.CriticJSON, &it.Status, &uAt,
+		); err != nil {
+			return b, nil, err
+		}
+		it.IsAnchor = anchor != 0
+		it.IsOutlier = outlier != 0
+		it.UpdatedAt = parseTS(uAt)
+		items = append(items, it)
+	}
+	return b, items, rows.Err()
+}
+
+func (s *Store) UpdateBatchClusters(ctx context.Context, tenantID, batchID, clustersJSON string, items []BatchItem) error {
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`UPDATE batches SET clusters_json = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+			clustersJSON, now, tenantID, batchID,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		for _, it := range items {
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE batch_items
+				 SET cluster_id = ?, is_anchor = ?, updated_at = ?
+				 WHERE tenant_id = ? AND batch_id = ? AND asset_id = ?`,
+				it.ClusterID, boolToInt(it.IsAnchor), now, tenantID, batchID, it.AssetID,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) UpdateBatchItemPropagation(ctx context.Context, tenantID, batchID string, it BatchItem) error {
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`UPDATE batch_items
+			 SET anchor_revision_id = ?, applied_revision_id = ?, delta_ev = ?, delta_cct = ?,
+			     deviation_score = ?, is_outlier = ?, preview_key = ?, critic_json = ?, status = ?, updated_at = ?
+			 WHERE tenant_id = ? AND batch_id = ? AND asset_id = ?`,
+			it.AnchorRevisionID, it.AppliedRevisionID, it.DeltaEV, it.DeltaCCT,
+			it.DeviationScore, boolToInt(it.IsOutlier), it.PreviewKey, it.CriticJSON, it.Status, now,
+			tenantID, batchID, it.AssetID,
+		)
+		return err
+	})
+}
+
+// --- Export Jobs ---
+
+func (s *Store) CreateExportJob(ctx context.Context, j ExportJob) (ExportJob, error) {
+	now := time.Now().UTC()
+	if j.ID == "" {
+		j.ID = newID("exp")
+	}
+	if j.Status == "" {
+		j.Status = "pending"
+	}
+	if j.MetaJSON == "" {
+		j.MetaJSON = "{}"
+	}
+	j.CreatedAt = now
+	j.UpdatedAt = now
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO export_jobs(
+				id, tenant_id, project_id, batch_id, asset_id, format, status,
+				total_items, done_items, output_key, output_filename, bytes, meta_json, error_msg,
+				created_at, updated_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			j.ID, j.TenantID, j.ProjectID, j.BatchID, j.AssetID, j.Format, j.Status,
+			j.TotalItems, j.DoneItems, j.OutputKey, j.OutputFilename, j.Bytes, j.MetaJSON, j.ErrorMsg,
+			ts(j.CreatedAt), ts(j.UpdatedAt),
+		)
+		return err
+	})
+	return j, err
+}
+
+func (s *Store) UpdateExportJob(ctx context.Context, j ExportJob) error {
+	now := ts(time.Now().UTC())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`UPDATE export_jobs
+			 SET status = ?, done_items = ?, total_items = ?, output_key = ?, output_filename = ?,
+			     bytes = ?, meta_json = ?, error_msg = ?, updated_at = ?
+			 WHERE tenant_id = ? AND id = ?`,
+			j.Status, j.DoneItems, j.TotalItems, j.OutputKey, j.OutputFilename,
+			j.Bytes, j.MetaJSON, j.ErrorMsg, now, j.TenantID, j.ID,
+		)
+		return err
+	})
+}
+
+func (s *Store) GetExportJob(ctx context.Context, tenantID, jobID string) (ExportJob, error) {
+	var j ExportJob
+	var createdAt, updatedAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, project_id, batch_id, asset_id, format, status,
+		        total_items, done_items, output_key, output_filename, bytes, meta_json, error_msg,
+		        created_at, updated_at
+		 FROM export_jobs WHERE tenant_id = ? AND id = ?`, tenantID, jobID,
+	).Scan(
+		&j.ID, &j.TenantID, &j.ProjectID, &j.BatchID, &j.AssetID, &j.Format, &j.Status,
+		&j.TotalItems, &j.DoneItems, &j.OutputKey, &j.OutputFilename, &j.Bytes, &j.MetaJSON, &j.ErrorMsg,
+		&createdAt, &updatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return j, ErrNotFound
+	}
+	if err != nil {
+		return j, err
+	}
+	j.CreatedAt = parseTS(createdAt)
+	j.UpdatedAt = parseTS(updatedAt)
+	return j, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
