@@ -1,0 +1,21 @@
+{
+  "id": "kroma",
+  "groupId": "apps",
+  "nodeId": "server",
+  "title": "Kroma AI Color Studio",
+  "desc": "Multi-tenant B/S parametric AI color-grading studio & Agent service",
+  "url": "http://100.99.0.5:8090",
+  "internalUrl": "http://127.0.0.1:18092",
+  "mountPath": "",
+  "icon": "aperture",
+  "color": "#d99b43",
+  "tags": ["app", "ai", "imaging"],
+  "order": 35,
+  "probe": {
+    "type": "http",
+    "target": "http://127.0.0.1:18092/healthz",
+    "expectStatus": 200
+  },
+  "metricsTarget": "100.99.0.5:18092",
+  "metricsPath": "/metrics"
+}
