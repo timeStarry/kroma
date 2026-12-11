@@ -96,7 +96,8 @@ type Asset struct {
 	WorkWidth        int       `json:"work_width"`
 	WorkHeight       int       `json:"work_height"`
 	ColorSpace       string    `json:"color_space"`
-	Status           string    `json:"status"` // uploaded | thumb_ready | work_ready | regions_ready
+	AssetRole        string    `json:"asset_role"` // photo | reference
+	Status           string    `json:"status"`     // uploaded | thumb_ready | work_ready | regions_ready
 	SrcKey           string    `json:"src_key"`
 	WorkKey          string    `json:"work_key"`
 	ThumbKey         string    `json:"thumb_key"`

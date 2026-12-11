@@ -109,3 +109,64 @@ func TestOpenAIClientToolCallingAndSecretRedaction(t *testing.T) {
 		t.Fatalf("error leaked API key: %v", err)
 	}
 }
+
+func TestStripAllImagesAndModernModelSerialization(t *testing.T) {
+	msgs := []Message{
+		{Role: "user", Parts: []ContentPart{
+			{Type: "text", Text: "check this"},
+			{Type: "image_url", ImageURL: &ImageURL{URL: "data:image/jpeg;base64,AAAA"}},
+		}},
+	}
+	stripped := StripAllImages(msgs)
+	if stripped[0].HasImage() {
+		t.Fatalf("expected StripAllImages to remove all image_url parts")
+	}
+
+	temp := 0.2
+	gpt5Req := ChatRequest{
+		Model:       "gpt-5.4",
+		Messages:    stripped,
+		MaxTokens:   1024,
+		Temperature: &temp,
+	}
+	raw5, err := json.Marshal(gpt5Req)
+	if err != nil {
+		t.Fatalf("marshal gpt-5.4 request: %v", err)
+	}
+	var m5 map[string]any
+	_ = json.Unmarshal(raw5, &m5)
+	if _, ok := m5["max_completion_tokens"]; !ok {
+		t.Fatalf("expected max_completion_tokens for gpt-5.4, got %s", string(raw5))
+	}
+	if _, ok := m5["max_tokens"]; ok {
+		t.Fatalf("must NOT emit deprecated max_tokens for gpt-5.4, got %s", string(raw5))
+	}
+	if _, ok := m5["temperature"]; ok {
+		t.Fatalf("must omit temperature override for gpt-5.4, got %s", string(raw5))
+	}
+
+	// Legacy model retains max_tokens & temperature
+	gpt4Req := ChatRequest{
+		Model:       "gpt-4o",
+		Messages:    stripped,
+		MaxTokens:   512,
+		Temperature: &temp,
+	}
+	raw4, _ := json.Marshal(gpt4Req)
+	var m4 map[string]any
+	_ = json.Unmarshal(raw4, &m4)
+	if _, ok := m4["max_tokens"]; !ok || m4["temperature"] == nil {
+		t.Fatalf("expected max_tokens and temperature for gpt-4o, got %s", string(raw4))
+	}
+}
+
+func TestCodexToolProtocolParsing(t *testing.T) {
+	raw := "```json\n{\"type\":\"tool_calls\",\"tool_calls\":[{\"name\":\"propose_recipe\",\"arguments\":{\"mode\":\"patch\",\"recipe_ops\":{\"tone\":{\"exposure\":0.25}},\"summary\":\"提亮\"}}]}\n```"
+	calls, _, ok := parseCodexToolProtocol(raw)
+	if !ok || len(calls) != 1 || calls[0].Function.Name != "propose_recipe" {
+		t.Fatalf("failed to parse codex tool call protocol: ok=%v calls=%+v", ok, calls)
+	}
+	if !strings.Contains(calls[0].Function.Arguments, `"exposure":0.25`) {
+		t.Fatalf("unexpected tool arguments: %s", calls[0].Function.Arguments)
+	}
+}

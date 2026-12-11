@@ -25,10 +25,9 @@ use crate::{
     critic::{evaluate_critic_v2, CriticExemptions, CriticInput},
     icc::{self, KnownGamut},
     io_safe::{
-        build_sanitized_exif_tiff, load_oriented_image, resize_long_edge, write_jpeg_444,
-        write_png,
+        build_sanitized_exif_tiff, load_oriented_image, resize_long_edge, write_jpeg_444, write_png,
     },
-    lut::{get_builtin_look, list_builtin_looks, load_cube_file, Lut3D},
+    lut::{get_builtin_look, list_builtin_looks, load_cube_file, ExportLookTextureResult, Lut3D},
     pipeline::{
         bake_recipe_to_lut, render_before_after_sprite, render_pipeline, render_triptych_sprite,
         RenderOptions,
@@ -313,6 +312,8 @@ struct FitReferenceTransferParams {
     strength: f64,
     #[serde(default = "default_true")]
     protect_skin: bool,
+    #[serde(default)]
+    exif: Option<Value>,
 }
 fn default_transfer_strength() -> f64 {
     65.0
@@ -465,8 +466,20 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
             let ai_proxy_img = resize_long_edge(&work_img, 1024);
 
             let srgb_icc = icc::srgb_icc();
-            write_jpeg_444(&work_img, Path::new(&p.work_out_path), 95, Some(&srgb_icc), None)?;
-            write_jpeg_444(&thumb_img, Path::new(&p.thumb_out_path), 82, Some(&srgb_icc), None)?;
+            write_jpeg_444(
+                &work_img,
+                Path::new(&p.work_out_path),
+                95,
+                Some(&srgb_icc),
+                None,
+            )?;
+            write_jpeg_444(
+                &thumb_img,
+                Path::new(&p.thumb_out_path),
+                82,
+                Some(&srgb_icc),
+                None,
+            )?;
             write_jpeg_444(
                 &ai_proxy_img,
                 Path::new(&p.ai_proxy_out_path),
@@ -523,7 +536,7 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
 
         "export_look_texture" => {
             let p: ExportLookTextureParams = parse_params(params)?;
-            let size = if let Some(cube_path) = p
+            let res = if let Some(cube_path) = p
                 .custom_cube_path
                 .as_deref()
                 .map(str::trim)
@@ -531,7 +544,12 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
             {
                 let lut = load_cube_file(Path::new(cube_path))?;
                 lut.export_rgba32f_flat(Path::new(&p.out_bin_path))?;
-                lut.size
+                ExportLookTextureResult {
+                    size: lut.size,
+                    format: "rgba32f_flat".to_owned(),
+                    domain_min: lut.domain_min,
+                    domain_max: lut.domain_max,
+                }
             } else {
                 let id = p
                     .look_id
@@ -540,12 +558,14 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
                 let look = get_builtin_look(id)
                     .with_context(|| format!("E_INVALID: Unknown built-in look_id '{id}'"))?;
                 look.lut.export_rgba32f_flat(Path::new(&p.out_bin_path))?;
-                look.lut.size
+                ExportLookTextureResult {
+                    size: look.lut.size,
+                    format: "rgba32f_flat".to_owned(),
+                    domain_min: look.lut.domain_min,
+                    domain_max: look.lut.domain_max,
+                }
             };
-            Ok(json!({
-                "size": size,
-                "format": "rgba32f_flat"
-            }))
+            Ok(serde_json::to_value(res)?)
         }
 
         "extract_style_ref" => {
@@ -561,7 +581,10 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
                 p.strength.is_finite() && (0.0..=100.0).contains(&p.strength),
                 "E_INVALID: strength must be within 0..=100"
             );
-            let work = load_oriented_image(Path::new(&p.work_path))?;
+            let mut work = load_oriented_image(Path::new(&p.work_path))?;
+            if let Some(ov) = &p.exif {
+                work.exif.merge_from_json(ov);
+            }
             let ref_img = load_oriented_image(Path::new(&p.ref_image_path))?;
             let masks = load_optional_masks(p.masks_dir.as_deref())?;
             let res = fit_reference_transfer(
@@ -570,6 +593,7 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
                 &ref_img.rgb,
                 p.strength,
                 p.protect_skin,
+                Some(&work.exif),
             );
             Ok(serde_json::to_value(res)?)
         }

@@ -111,17 +111,50 @@ pub fn build_xmp_packet(recipe: &EditRecipe) -> Result<(String, XmpExportResult)
     // 5. 3-Way Color Grading
     if !rec.color_grading.is_identity() {
         let pairs = [
-            ("crs:SplitToningShadowHue", format!("{:.0}", rec.color_grading.shadows.hue)),
-            ("crs:SplitToningShadowSaturation", format!("{:.0}", rec.color_grading.shadows.sat)),
-            ("crs:ColorGradeShadowLum", format!("{:+.0}", rec.color_grading.shadows.luma)),
-            ("crs:ColorGradeMidtoneHue", format!("{:.0}", rec.color_grading.midtones.hue)),
-            ("crs:ColorGradeMidtoneSat", format!("{:.0}", rec.color_grading.midtones.sat)),
-            ("crs:ColorGradeMidtoneLum", format!("{:+.0}", rec.color_grading.midtones.luma)),
-            ("crs:SplitToningHighlightHue", format!("{:.0}", rec.color_grading.highlights.hue)),
-            ("crs:SplitToningHighlightSaturation", format!("{:.0}", rec.color_grading.highlights.sat)),
-            ("crs:ColorGradeHighlightLum", format!("{:+.0}", rec.color_grading.highlights.luma)),
-            ("crs:SplitToningBalance", format!("{:+.0}", rec.color_grading.balance)),
-            ("crs:ColorGradeBlending", format!("{:.0}", rec.color_grading.blending)),
+            (
+                "crs:SplitToningShadowHue",
+                format!("{:.0}", rec.color_grading.shadows.hue),
+            ),
+            (
+                "crs:SplitToningShadowSaturation",
+                format!("{:.0}", rec.color_grading.shadows.sat),
+            ),
+            (
+                "crs:ColorGradeShadowLum",
+                format!("{:+.0}", rec.color_grading.shadows.luma),
+            ),
+            (
+                "crs:ColorGradeMidtoneHue",
+                format!("{:.0}", rec.color_grading.midtones.hue),
+            ),
+            (
+                "crs:ColorGradeMidtoneSat",
+                format!("{:.0}", rec.color_grading.midtones.sat),
+            ),
+            (
+                "crs:ColorGradeMidtoneLum",
+                format!("{:+.0}", rec.color_grading.midtones.luma),
+            ),
+            (
+                "crs:SplitToningHighlightHue",
+                format!("{:.0}", rec.color_grading.highlights.hue),
+            ),
+            (
+                "crs:SplitToningHighlightSaturation",
+                format!("{:.0}", rec.color_grading.highlights.sat),
+            ),
+            (
+                "crs:ColorGradeHighlightLum",
+                format!("{:+.0}", rec.color_grading.highlights.luma),
+            ),
+            (
+                "crs:SplitToningBalance",
+                format!("{:+.0}", rec.color_grading.balance),
+            ),
+            (
+                "crs:ColorGradeBlending",
+                format!("{:.0}", rec.color_grading.blending),
+            ),
         ];
         for (k, v) in &pairs {
             desc.push_attribute((*k, v.as_str()));
@@ -223,7 +256,11 @@ pub fn build_xmp_packet(recipe: &EditRecipe) -> Result<(String, XmpExportResult)
             ));
         }
     }
-    let active_locals = rec.local_ops.iter().filter(|l| l.is_render_active()).count();
+    let active_locals = rec
+        .local_ops
+        .iter()
+        .filter(|l| l.is_render_active())
+        .count();
     if active_locals > 0 {
         unmapped_notes.push(format!(
             "包含 {active_locals} 层局部语义/参数调整（local_ops），未转换为 ACR MaskGroupBasedCorrections，建议导出成片以获得完整效果"
@@ -325,7 +362,10 @@ mod tests {
         assert!(res.mapped_sections.contains(&"tone".to_owned()));
         assert!(res.mapped_sections.contains(&"curve".to_owned()));
         assert_eq!(res.unmapped_notes.len(), 2);
-        assert!(res.unmapped_notes.iter().any(|n| n.contains("fuji_classic_neg")));
+        assert!(res
+            .unmapped_notes
+            .iter()
+            .any(|n| n.contains("fuji_classic_neg")));
         assert!(res.unmapped_notes.iter().any(|n| n.contains("local_ops")));
     }
 }

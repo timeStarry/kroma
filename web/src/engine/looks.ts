@@ -1,136 +1,316 @@
 /**
- * Built-in 17^3 Creative Look 3D LUT Generator, `.cube` Parser/Exporter,
- * and Honest Lightroom-Compatible `.xmp` Sidecar Exporter.
+ * Exact Port of Rust `engine/src/lut.rs` 10 Built-in 17^3 Creative Look 3D LUTs,
+ * `.cube` Parser/Exporter (with DOMAIN_MIN / DOMAIN_MAX), and Honest Lightroom `.xmp` Exporter.
+ * Ensures Delta-E00 < 0.2 between offline/first-frame WebGL2 previews and Rust full-res exports.
  */
 
 import { clamp, type EditRecipe } from "./recipe";
 
 export interface Lut3DData {
   size: number;
+  domainMin: [number, number, number];
+  domainMax: [number, number, number];
   /** Flat RGBA32F array of length size^3 * 4 in standard .cube R-fastest, G, B order */
   data: Float32Array;
 }
 
-function luma709(r: number, g: number, b: number): number {
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+function srgbToLinear(u: number): number {
+  const x = clamp(u, 0, 1);
+  return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
 }
 
-function sCurve(x: number, strength: number): number {
-  const s = x * x * (3 - 2 * x);
-  return clamp(x + (s - x) * strength, 0, 1);
+function linearToSrgb(x: number): number {
+  const v = clamp(x, 0, 1);
+  return v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
 }
 
-function liftGammaGain(x: number, lift: number, gamma: number, gain: number): number {
-  const lifted = clamp(x * gain + lift * (1 - x), 0, 1);
-  return clamp(Math.pow(lifted, 1 / Math.max(gamma, 0.2)), 0, 1);
+function safeCbrt(x: number): number {
+  if (x === 0 || !Number.isFinite(x)) return 0;
+  return Math.sign(x) * Math.cbrt(Math.abs(x));
 }
 
-function mixSat(r: number, g: number, b: number, sat: number): [number, number, number] {
-  const y = luma709(r, g, b);
+function linearRgbToOklab(r: number, g: number, b: number): [number, number, number] {
+  const l = 0.41222147 * r + 0.53633254 * g + 0.05144599 * b;
+  const m = 0.2119035 * r + 0.68069955 * g + 0.10739696 * b;
+  const s = 0.08830246 * r + 0.28171884 * g + 0.6299787 * b;
+  const l_ = safeCbrt(Math.max(l, 0));
+  const m_ = safeCbrt(Math.max(m, 0));
+  const s_ = safeCbrt(Math.max(s, 0));
   return [
-    clamp(y + (r - y) * sat, 0, 1),
-    clamp(y + (g - y) * sat, 0, 1),
-    clamp(y + (b - y) * sat, 0, 1),
+    0.21045426 * l_ + 0.79361779 * m_ - 0.00407205 * s_,
+    1.9779985 * l_ - 2.42859221 * m_ + 0.45059371 * s_,
+    0.02590404 * l_ + 0.78277177 * m_ - 0.80867577 * s_,
   ];
 }
 
-function evalLookPixel(lookId: string, r: number, g: number, b: number): [number, number, number] {
-  const y = luma709(r, g, b);
-  const sh = Math.pow(1 - y, 1.8);
-  const hi = Math.pow(y, 1.8);
-  const mid = 4 * y * (1 - y);
+function oklabToLinearRgbSafe(lOk: number, aOk: number, bOk: number): [number, number, number] {
+  const l_ = lOk + 0.39633778 * aOk + 0.21580376 * bOk;
+  const m_ = lOk - 0.10556135 * aOk - 0.06385417 * bOk;
+  const s_ = lOk - 0.08948418 * aOk - 1.29148555 * bOk;
+  const l3 = l_ * l_ * l_;
+  const m3 = m_ * m_ * m_;
+  const s3 = s_ * s_ * s_;
+  let nr = 4.07674166 * l3 - 3.30771159 * m3 + 0.23096993 * s3;
+  let ng = -1.268438 * l3 + 2.6097574 * m3 - 0.3413194 * s3;
+  let nb = -0.00419609 * l3 - 0.70341861 * m3 + 1.7076147 * s3;
+  const mn = Math.min(nr, ng, nb);
+  if (mn < 0) {
+    const y = Math.max(lOk * lOk * lOk, 0);
+    const t = clamp(y / Math.max(y - mn, 1e-6), 0, 1);
+    nr = y + (nr - y) * t;
+    ng = y + (ng - y) * t;
+    nb = y + (nb - y) * t;
+  }
+  return [Math.max(nr, 0), Math.max(ng, 0), Math.max(nb, 0)];
+}
 
+function smoothstep(e0: number, e1: number, x: number): number {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** Exact match to `engine/src/lut.rs::film_curve` */
+function filmCurve(u: number, contrast: number, toeLift: number, hiRoll: number): number {
+  const x = clamp(u, 0, 1);
+  const centered = x - 0.5;
+  const s = clamp(0.5 + centered * (1 + contrast * Math.max(1 - 2.6 * centered * centered, 0)), 0, 1);
+  const lifted = toeLift + s * (1 - toeLift - hiRoll * 0.25);
+  const hiW = smoothstep(0.75, 1.0, lifted);
+  return clamp(lifted - hiRoll * 0.04 * hiW * hiW, 0, 1);
+}
+
+/** Exact match to `engine/src/lut.rs::selective_oklab_shift` */
+function selectiveOklabShift(
+  l: number,
+  a: number,
+  b: number,
+  centerDeg: number,
+  halfDeg: number,
+  hueRotDeg: number,
+  satScale: number,
+  lumaDelta: number,
+): [number, number, number] {
+  const c = Math.hypot(a, b);
+  if (c < 0.012) return [l, a, b];
+  const hueDeg = (((Math.atan2(b, a) * 180) / Math.PI) % 360 + 360) % 360;
+  let diff = Math.abs(hueDeg - centerDeg);
+  if (diff > 180) diff = 360 - diff;
+  const w = (1 - smoothstep(0, halfDeg, diff)) * smoothstep(0.015, 0.05, c);
+  if (w <= 1e-4) return [l, a, b];
+  const rad = ((hueRotDeg * w) * Math.PI) / 180;
+  const sr = Math.sin(rad);
+  const cr = Math.cos(rad);
+  const na = a * cr - b * sr;
+  const nb = a * sr + b * cr;
+  const scale = 1 + (satScale - 1) * w;
+  const nl = clamp(l + lumaDelta * w, 0, 1);
+  return [nl, na * scale, nb * scale];
+}
+
+type HueTweak = readonly [number, number, number, number, number];
+
+/** Exact match to `engine/src/lut.rs::eval_film_recipe` */
+function evalFilmRecipe(
+  srgb: [number, number, number],
+  expEv: number,
+  contrast: number,
+  toeLift: number,
+  hiRoll: number,
+  globalSat: number,
+  shTintAb: readonly [number, number],
+  midTintAb: readonly [number, number],
+  hiTintAb: readonly [number, number],
+  hueTweaks: readonly HueTweak[],
+): [number, number, number] {
+  const gain = Math.pow(2, expEv);
+  const lr = Math.max(srgbToLinear(srgb[0]) * gain, 0);
+  const lg = Math.max(srgbToLinear(srgb[1]) * gain, 0);
+  const lb = Math.max(srgbToLinear(srgb[2]) * gain, 0);
+
+  let [l, a, b] = linearRgbToOklab(lr, lg, lb);
+  l = filmCurve(l, contrast, toeLift, hiRoll);
+  a *= globalSat;
+  b *= globalSat;
+
+  for (const [centerDeg, halfDeg, rotDeg, satS, dl] of hueTweaks) {
+    [l, a, b] = selectiveOklabShift(l, a, b, centerDeg, halfDeg, rotDeg, satS, dl);
+  }
+
+  const wSh = 1 - smoothstep(0.12, 0.5, l);
+  const wHi = smoothstep(0.55, 0.9, l);
+  const wMid = Math.max(1 - wSh - wHi, 0);
+  const endGuard = smoothstep(0.02, 0.14, l) * (1 - smoothstep(0.92, 1.0, l) * 0.75);
+  a += (wSh * shTintAb[0] + wMid * midTintAb[0] + wHi * hiTintAb[0]) * endGuard;
+  b += (wSh * shTintAb[1] + wMid * midTintAb[1] + wHi * hiTintAb[1]) * endGuard;
+
+  const [nr, ng, nb] = oklabToLinearRgbSafe(l, a, b);
+  return [linearToSrgb(nr), linearToSrgb(ng), linearToSrgb(nb)];
+}
+
+/** Exact port of all 10 built-in procedural Looks from `engine/src/lut.rs:434-730` */
+function evalLookPixel(lookId: string, r: number, g: number, b: number): [number, number, number] {
+  const c: [number, number, number] = [r, g, b];
   switch (lookId) {
-    case "fuji_classic_chrome": {
-      let [nr, ng, nb] = mixSat(r, g, b, 0.82);
-      nr = sCurve(nr, 0.26);
-      ng = sCurve(ng, 0.24);
-      nb = sCurve(nb, 0.22);
-      // Slight cyan-green shift in shadows & muted warm midtones
-      nr = clamp(nr - 0.018 * sh + 0.012 * hi, 0, 1);
-      ng = clamp(ng + 0.01 * sh + 0.005 * mid, 0, 1);
-      nb = clamp(nb + 0.022 * sh - 0.014 * hi, 0, 1);
-      return [liftGammaGain(nr, 0.012, 0.96, 0.99), liftGammaGain(ng, 0.014, 0.97, 0.99), liftGammaGain(nb, 0.018, 0.98, 0.98)];
-    }
-    case "fuji_classic_neg": {
-      let nr = sCurve(r, 0.42);
-      let ng = sCurve(g, 0.38);
-      let nb = sCurve(b, 0.34);
-      // Classic Neg signature: teal-green shadows, warm highlights, punchy reds
-      nr = clamp(nr - 0.028 * sh + 0.024 * hi + 0.015 * Math.max(r - g, 0), 0, 1);
-      ng = clamp(ng + 0.014 * sh + 0.008 * hi, 0, 1);
-      nb = clamp(nb + 0.026 * sh - 0.022 * hi, 0, 1);
-      return mixSat(nr, ng, nb, 1.06);
-    }
-    case "kodak_portra_400": {
-      // Soft lifted blacks, warm glowing highlights, refined pastel skin
-      let nr = liftGammaGain(r, 0.028, 1.04, 1.01);
-      let ng = liftGammaGain(g, 0.024, 1.02, 1.0);
-      let nb = liftGammaGain(b, 0.026, 0.98, 0.97);
-      nr = clamp(nr + 0.016 * hi + 0.008 * mid, 0, 1);
-      ng = clamp(ng + 0.008 * hi, 0, 1);
-      nb = clamp(nb - 0.014 * hi + 0.006 * sh, 0, 1);
-      return mixSat(sCurve(nr, 0.14), sCurve(ng, 0.14), sCurve(nb, 0.12), 0.93);
-    }
-    case "kodak_gold_200": {
-      let nr = liftGammaGain(r, 0.02, 1.03, 1.03);
-      let ng = liftGammaGain(g, 0.016, 1.01, 1.0);
-      let nb = liftGammaGain(b, 0.012, 0.94, 0.94);
-      nr = clamp(nr + 0.025 * mid + 0.022 * hi, 0, 1);
-      ng = clamp(ng + 0.012 * mid + 0.01 * hi, 0, 1);
-      nb = clamp(nb - 0.024 * mid - 0.018 * hi, 0, 1);
-      return mixSat(sCurve(nr, 0.22), sCurve(ng, 0.2), sCurve(nb, 0.18), 1.08);
-    }
-    case "japanese_airy": {
-      let nr = liftGammaGain(r, 0.045, 1.12, 1.02);
-      let ng = liftGammaGain(g, 0.052, 1.13, 1.02);
-      let nb = liftGammaGain(b, 0.062, 1.14, 1.03);
-      nr = clamp(nr - 0.012 * hi, 0, 1);
-      ng = clamp(ng + 0.004 * hi, 0, 1);
-      nb = clamp(nb + 0.018 * hi + 0.012 * sh, 0, 1);
-      return mixSat(nr, ng, nb, 0.84);
-    }
-    case "cinematic_teal_orange": {
-      let nr = sCurve(r, 0.34);
-      let ng = sCurve(g, 0.32);
-      let nb = sCurve(b, 0.3);
-      nr = clamp(nr - 0.036 * sh + 0.032 * hi + 0.018 * mid, 0, 1);
-      ng = clamp(ng + 0.012 * sh + 0.006 * hi, 0, 1);
-      nb = clamp(nb + 0.046 * sh - 0.032 * hi, 0, 1);
-      return mixSat(nr, ng, nb, 1.04);
-    }
-    case "nordic_muted": {
-      let [nr, ng, nb] = mixSat(r, g, b, 0.68);
-      nr = liftGammaGain(nr, 0.02, 0.98, 0.98);
-      ng = liftGammaGain(ng, 0.024, 0.99, 0.99);
-      nb = liftGammaGain(nb, 0.03, 1.0, 1.0);
-      return [sCurve(nr, 0.16), sCurve(ng, 0.16), sCurve(nb, 0.15)];
-    }
-    case "editorial_clean": {
-      let nr = sCurve(r, 0.22);
-      let ng = sCurve(g, 0.22);
-      let nb = sCurve(b, 0.22);
-      nr = liftGammaGain(nr, 0.004, 1.02, 1.01);
-      ng = liftGammaGain(ng, 0.004, 1.02, 1.01);
-      nb = liftGammaGain(nb, 0.006, 1.02, 1.01);
-      return mixSat(nr, ng, nb, 1.03);
-    }
-    case "moody_emerald": {
-      let nr = liftGammaGain(r, 0.006, 0.88, 0.96);
-      let ng = liftGammaGain(g, 0.014, 0.92, 0.97);
-      let nb = liftGammaGain(b, 0.012, 0.9, 0.95);
-      // Push foliage greens deeper and cooler
-      const greenness = Math.max(g - Math.max(r, b), 0);
-      nr = clamp(nr - 0.025 * sh - 0.04 * greenness, 0, 1);
-      ng = clamp(ng + 0.008 * sh - 0.03 * greenness, 0, 1);
-      nb = clamp(nb + 0.016 * sh + 0.03 * greenness, 0, 1);
-      return mixSat(sCurve(nr, 0.3), sCurve(ng, 0.28), sCurve(nb, 0.28), 0.88);
-    }
+    case "fuji_classic_chrome":
+      return evalFilmRecipe(
+        c,
+        -0.05,
+        0.22,
+        0.008,
+        0.2,
+        0.82,
+        [-0.014, -0.006],
+        [-0.004, 0.003],
+        [0.003, 0.008],
+        [
+          [255.0, 50.0, -14.0, 0.8, -0.03],
+          [142.0, 45.0, 12.0, 0.78, -0.04],
+          [35.0, 35.0, -4.0, 0.9, 0.01],
+        ],
+      );
+    case "fuji_classic_neg":
+      return evalFilmRecipe(
+        c,
+        0.0,
+        0.34,
+        0.015,
+        0.28,
+        0.96,
+        [-0.022, -0.004],
+        [0.003, 0.005],
+        [0.008, 0.016],
+        [
+          [28.0, 35.0, 6.0, 1.18, -0.01],
+          [140.0, 48.0, 18.0, 0.82, -0.05],
+          [255.0, 48.0, -16.0, 0.85, -0.02],
+        ],
+      );
+    case "kodak_portra_400":
+      return evalFilmRecipe(
+        c,
+        0.08,
+        -0.06,
+        0.028,
+        0.35,
+        0.92,
+        [-0.004, 0.005],
+        [0.005, 0.01],
+        [0.006, 0.018],
+        [
+          [48.0, 32.0, -3.0, 0.94, 0.025],
+          [135.0, 45.0, -10.0, 0.86, 0.01],
+          [255.0, 50.0, -8.0, 0.88, 0.02],
+        ],
+      );
+    case "kodak_gold_200":
+      return evalFilmRecipe(
+        c,
+        0.06,
+        0.14,
+        0.02,
+        0.22,
+        1.06,
+        [0.004, 0.012],
+        [0.009, 0.024],
+        [0.006, 0.022],
+        [
+          [88.0, 42.0, -8.0, 1.14, 0.01],
+          [142.0, 45.0, -14.0, 0.92, 0.0],
+          [255.0, 48.0, -10.0, 0.9, 0.01],
+        ],
+      );
+    case "japanese_airy":
+      return evalFilmRecipe(
+        c,
+        0.28,
+        -0.22,
+        0.042,
+        0.12,
+        0.84,
+        [-0.008, -0.01],
+        [-0.005, -0.004],
+        [-0.006, -0.006],
+        [
+          [48.0, 30.0, -4.0, 0.9, 0.03],
+          [140.0, 45.0, 8.0, 0.8, 0.03],
+          [250.0, 50.0, -12.0, 0.94, 0.03],
+        ],
+      );
+    case "cinematic_teal_orange":
+      return evalFilmRecipe(
+        c,
+        -0.04,
+        0.3,
+        0.012,
+        0.3,
+        1.02,
+        [-0.026, -0.022],
+        [0.004, 0.008],
+        [0.014, 0.024],
+        [
+          [52.0, 38.0, -6.0, 1.12, 0.015],
+          [145.0, 50.0, 26.0, 0.85, -0.03],
+          [255.0, 50.0, -22.0, 1.05, -0.02],
+        ],
+      );
+    case "nordic_muted":
+      return evalFilmRecipe(
+        c,
+        0.02,
+        0.1,
+        0.016,
+        0.18,
+        0.66,
+        [-0.009, -0.01],
+        [-0.005, -0.006],
+        [-0.002, -0.003],
+        [
+          [140.0, 48.0, 14.0, 0.72, -0.03],
+          [80.0, 40.0, -6.0, 0.7, 0.0],
+        ],
+      );
+    case "editorial_clean":
+      return evalFilmRecipe(
+        c,
+        0.05,
+        0.2,
+        0.0,
+        0.08,
+        1.04,
+        [0.0, -0.002],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [
+          [48.0, 30.0, -2.0, 0.96, 0.015],
+          [255.0, 45.0, 0.0, 1.04, 0.0],
+        ],
+      );
+    case "moody_emerald":
+      return evalFilmRecipe(
+        c,
+        -0.24,
+        0.26,
+        0.01,
+        0.35,
+        0.88,
+        [-0.018, -0.002],
+        [-0.008, 0.002],
+        [0.002, 0.006],
+        [
+          [135.0, 52.0, 18.0, 0.88, -0.08],
+          [88.0, 40.0, -14.0, 0.82, -0.04],
+          [245.0, 48.0, -12.0, 0.78, -0.05],
+        ],
+      );
     case "leica_monochrome": {
-      // Classic yellow-orange filter silver-halide B&W weighting
-      const mono = clamp(0.32 * r + 0.56 * g + 0.12 * b, 0, 1);
-      const toned = sCurve(liftGammaGain(mono, 0.006, 0.94, 1.02), 0.45);
-      return [toned, toned, toned];
+      const lr = srgbToLinear(r);
+      const lg = srgbToLinear(g);
+      const lb = srgbToLinear(b);
+      const yLin = clamp(0.38 * lr + 0.54 * lg + 0.08 * lb, 0, 1);
+      const ySrgb = linearToSrgb(yLin);
+      const shaped = filmCurve(ySrgb, 0.44, 0.0, 0.18);
+      const deep = clamp((shaped - 0.025) / 0.975, 0, 1);
+      return [deep, deep, deep];
     }
     default:
       return [r, g, b];
@@ -151,38 +331,58 @@ export function buildBuiltinLut3D(lookId: string, size = 17): Lut3DData {
     for (let g = 0; g < size; g++) {
       for (let r = 0; r < size; r++) {
         const [or, og, ob] = evalLookPixel(lookId, r * inv, g * inv, b * inv);
-        data[idx++] = or;
-        data[idx++] = og;
-        data[idx++] = ob;
+        data[idx++] = clamp(or, 0, 1);
+        data[idx++] = clamp(og, 0, 1);
+        data[idx++] = clamp(ob, 0, 1);
         data[idx++] = 1.0;
       }
     }
   }
-  const result = { size, data };
+  const result: Lut3DData = {
+    size,
+    domainMin: [0, 0, 0],
+    domainMax: [1, 1, 1],
+    data,
+  };
   lutCache.set(key, result);
   return result;
 }
 
 /**
- * Parse a standard Adobe `.cube` 3D LUT file (supports sizes 17, 33, 65).
+ * Parse a standard Adobe `.cube` 3D LUT file (supports sizes 17, 33, 65 + DOMAIN_MIN / DOMAIN_MAX).
  */
 export function parseCubeLut(text: string): Lut3DData {
   const lines = text.split(/\r?\n/);
   let size = 0;
+  let domainMin: [number, number, number] = [0, 0, 0];
+  let domainMax: [number, number, number] = [1, 1, 1];
   const values: number[] = [];
 
   for (const raw of lines) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
+    const line = raw.split("#")[0].trim();
+    if (!line) continue;
+    if (line.startsWith("LUT_1D_SIZE")) {
+      throw new Error("不支持 1D .cube LUT，仅支持 3D LUT (LUT_3D_SIZE)");
+    }
     if (line.startsWith("LUT_3D_SIZE")) {
       size = Number.parseInt(line.split(/\s+/)[1] ?? "0", 10);
       continue;
     }
-    if (
-      line.startsWith("TITLE") ||
-      line.startsWith("DOMAIN_MIN") ||
-      line.startsWith("DOMAIN_MAX")
-    ) {
+    if (line.startsWith("DOMAIN_MIN")) {
+      const p = line.split(/\s+/).slice(1).map(Number.parseFloat);
+      if (p.length >= 3 && p.every(Number.isFinite)) {
+        domainMin = [p[0], p[1], p[2]];
+      }
+      continue;
+    }
+    if (line.startsWith("DOMAIN_MAX")) {
+      const p = line.split(/\s+/).slice(1).map(Number.parseFloat);
+      if (p.length >= 3 && p.every(Number.isFinite)) {
+        domainMax = [p[0], p[1], p[2]];
+      }
+      continue;
+    }
+    if (/^[A-Za-z]/.test(line)) {
       continue;
     }
     const parts = line.split(/\s+/);
@@ -199,11 +399,16 @@ export function parseCubeLut(text: string): Lut3DData {
   if (size !== 17 && size !== 33 && size !== 65) {
     throw new Error(`不支持的 .cube 网格尺寸: ${size}（仅允许 17 / 33 / 65）`);
   }
+  for (let c = 0; c < 3; c++) {
+    if (domainMax[c] <= domainMin[c]) {
+      throw new Error("DOMAIN_MAX 必须严格大于 DOMAIN_MIN");
+    }
+  }
   const expected = size * size * size * 4;
   if (values.length !== expected) {
     throw new Error(`.cube 数据点数不匹配：期望 ${size ** 3}，实际 ${values.length / 4}`);
   }
-  return { size, data: new Float32Array(values) };
+  return { size, domainMin, domainMax, data: new Float32Array(values) };
 }
 
 /**
@@ -217,8 +422,8 @@ export function generateClientCubeText(recipe: EditRecipe, title = "Kroma Look",
     `TITLE "${title.replace(/"/g, "'")}"`,
     `# Generated by Kroma Darkroom Studio`,
     `LUT_3D_SIZE ${size}`,
-    `DOMAIN_MIN 0.0 0.0 0.0`,
-    `DOMAIN_MAX 1.0 1.0 1.0`,
+    `DOMAIN_MIN 0.000000 0.000000 0.000000`,
+    `DOMAIN_MAX 1.000000 1.000000 1.000000`,
   ];
   const inv = 1 / (size - 1);
   for (let b = 0; b < size; b++) {

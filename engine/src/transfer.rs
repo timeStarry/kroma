@@ -8,14 +8,14 @@ use crate::{
     analyze::haar_hh1_mad_sigma,
     critic::{evaluate_critic_v2, CriticExemptions, CriticInput, CriticReport},
     icc::srgb_to_linear,
-    io_safe::resize_long_edge,
+    io_safe::{resize_long_edge, ExifInfo},
     lut::builtin_looks,
     pipeline::{
-        linear_rgb_to_oklab, luma_709, render_pipeline, RenderOptions,
+        linear_rgb_to_oklab, linear_rgb_to_perceptual_hs, luma_709, render_pipeline, RenderOptions,
     },
     recipe::{
-        ColorEdit, ColorGradingEdit, ColorWheel, CurveEdit, EditRecipe, GrainEdit, LookEdit,
-        ToneEdit, WhiteBalanceEdit,
+        ColorEdit, ColorGradingEdit, ColorWheel, CurveEdit, EditRecipe, GrainEdit, HslEdit,
+        LookEdit, ToneEdit, WhiteBalanceEdit,
     },
     regions::MaskSet,
 };
@@ -74,16 +74,44 @@ fn percentile_hist(hist: &[u64], total: u64, frac: f64) -> f64 {
     1.0
 }
 
-/// Extract decoupled photographic style fingerprint from a reference image.
-pub fn extract_style_ref(ref_img: &RgbImage) -> StyleSignature {
-    extract_style_internal(ref_img, None, true)
+#[derive(Debug, Clone, Copy, Default)]
+struct BandColorStat {
+    weight: f64,
+    mean_ok_hue: f64,
+    mean_chroma: f64,
+    mean_l: f64,
 }
 
-fn extract_style_internal(
+const HSL_BAND_CENTERS: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0];
+
+fn nearest_hsl_band(hue_deg: f32) -> usize {
+    let mut best_i = 0usize;
+    let mut best_d = f32::INFINITY;
+    for (i, &c) in HSL_BAND_CENTERS.iter().enumerate() {
+        let diff = (hue_deg - c).abs();
+        let d = diff.min(360.0 - diff);
+        if d < best_d {
+            best_d = d;
+            best_i = i;
+        }
+    }
+    best_i
+}
+
+fn circular_delta_deg(from: f64, to: f64) -> f64 {
+    (to - from + 540.0).rem_euclid(360.0) - 180.0
+}
+
+/// Extract decoupled photographic style fingerprint from a reference image.
+pub fn extract_style_ref(ref_img: &RgbImage) -> StyleSignature {
+    extract_style_with_bands(ref_img, None, true).0
+}
+
+fn extract_style_with_bands(
     img: &RgbImage,
     masks: Option<&MaskSet>,
     exclude_skin_for_cast: bool,
-) -> StyleSignature {
+) -> (StyleSignature, [BandColorStat; 8]) {
     let small = resize_long_edge(img, 512);
     let w = small.width() as usize;
     let h = small.height() as usize;
@@ -112,6 +140,13 @@ fn extract_style_internal(
     let mut hi_w = 0.0_f64;
     let mut chroma_sum = 0.0_f64;
 
+    // Per-band accumulators for 8-band non-skin HSL fitting
+    let mut band_w = [0.0_f64; 8];
+    let mut band_a = [0.0_f64; 8];
+    let mut band_b = [0.0_f64; 8];
+    let mut band_c = [0.0_f64; 8];
+    let mut band_l = [0.0_f64; 8];
+
     let skin_mask = masks.and_then(|m| m.get("skin"));
 
     for y in 0..h {
@@ -130,11 +165,10 @@ fn extract_style_internal(
             luma_plane[idx] = ys;
             srgb_luma_hist[((ys * 255.0 + 0.5) as usize).min(255)] += 1;
 
-            let [ol, oa, ob] = linear_rgb_to_oklab(
-                eotf[r8 as usize],
-                eotf[g8 as usize],
-                eotf[b8 as usize],
-            );
+            let lr = eotf[r8 as usize];
+            let lg = eotf[g8 as usize];
+            let lb = eotf[b8 as usize];
+            let [ol, oa, ob] = linear_rgb_to_oklab(lr, lg, lb);
             let ol_c = ol.clamp(0.0, 1.0);
             oklab_l_hist[((ol_c * 511.0 + 0.5) as usize).min(511)] += 1;
             let c = f64::from(oa.hypot(ob));
@@ -153,9 +187,20 @@ fn extract_style_internal(
                     && (22.0..=66.0).contains(&ok_hue)
             };
 
-            if !is_skin && c > 0.035 {
+            if !is_skin && c > 0.030 {
                 let bin = ((ok_hue / 10.0) as usize).min(35);
                 hue_bins[bin] += c;
+
+                let (p_hue, p_sat, p_cmax) = linear_rgb_to_perceptual_hs(lr, lg, lb);
+                if p_sat > 0.08 && p_cmax > 0.04 {
+                    let b_idx = nearest_hsl_band(p_hue);
+                    let w_px = f64::from(p_sat);
+                    band_w[b_idx] += w_px;
+                    band_a[b_idx] += f64::from(oa) * w_px;
+                    band_b[b_idx] += f64::from(ob) * w_px;
+                    band_c[b_idx] += c * w_px;
+                    band_l[b_idx] += f64::from(ol_c) * w_px;
+                }
             }
 
             let cast_w = if exclude_skin_for_cast && is_skin {
@@ -181,13 +226,14 @@ fn extract_style_internal(
     }
 
     let total = n as u64;
+    let total_f = n as f64;
     let black_lift = percentile_hist(&srgb_luma_hist, total, 0.02);
     let white_point = percentile_hist(&srgb_luma_hist, total, 0.98);
     let p25 = percentile_hist(&oklab_l_hist, total, 0.25);
     let p50 = percentile_hist(&oklab_l_hist, total, 0.50);
     let p75 = percentile_hist(&oklab_l_hist, total, 0.75);
     let contrast_iqr = (p75 - p25).max(0.01);
-    let mean_chroma = chroma_sum / n as f64;
+    let mean_chroma = chroma_sum / total_f;
     let chroma_p90 = percentile_hist(&chroma_hist, total, 0.90) * 0.35;
     let is_monochrome = chroma_p90 < 0.018 && mean_chroma < 0.012;
 
@@ -206,6 +252,20 @@ fn extract_style_internal(
     } else {
         [0.0, 0.0]
     };
+
+    let mut bands = [BandColorStat::default(); 8];
+    for i in 0..8 {
+        if band_w[i] > 1e-6 {
+            let ma = band_a[i] / band_w[i];
+            let mb = band_b[i] / band_w[i];
+            bands[i] = BandColorStat {
+                weight: band_w[i] / total_f,
+                mean_ok_hue: mb.atan2(ma).to_degrees().rem_euclid(360.0),
+                mean_chroma: band_c[i] / band_w[i],
+                mean_l: band_l[i] / band_w[i],
+            };
+        }
+    }
 
     // Dominant non-skin hues (Top 3)
     let hue_total: f64 = hue_bins.iter().sum();
@@ -244,7 +304,7 @@ fn extract_style_internal(
         recommended_look_ids: Vec::new(),
     };
     sig.recommended_look_ids = rank_nearest_builtin_looks(&sig);
-    sig
+    (sig, bands)
 }
 
 fn rank_nearest_builtin_looks(sig: &StyleSignature) -> Vec<String> {
@@ -318,6 +378,86 @@ fn ab_delta_to_wheel(da: f64, db: f64, max_sat: f64) -> ColorWheel {
     }
 }
 
+/// Fit 8-band OKLab HSL from non-skin band distributions & `dominant_non_skin_hues`,
+/// strictly protecting the orange skin channel when `protect_skin == true`.
+fn fit_non_skin_hsl(
+    work_bands: &[BandColorStat; 8],
+    ref_bands: &[BandColorStat; 8],
+    ref_sig: &StyleSignature,
+    s: f64,
+    protect_skin: bool,
+) -> HslEdit {
+    let mut hsl = HslEdit::default();
+    let channels = hsl.channels_mut();
+
+    for i in 0..8 {
+        let wb = work_bands[i];
+        if wb.weight < 0.012 {
+            continue;
+        }
+        // Strictly guard primary skin band (orange, idx 1) when skin protection is enabled
+        if protect_skin && i == 1 {
+            continue;
+        }
+        // Adjacent warm bands (red=0, yellow=2) get conservative hue damping under skin protection
+        let hue_guard = if protect_skin && matches!(i, 0 | 2) {
+            0.35
+        } else {
+            1.0
+        };
+
+        let rb = ref_bands[i];
+        let mut h_shift = 0.0_f64;
+        let mut s_shift = 0.0_f64;
+        let mut l_shift = 0.0_f64;
+
+        if rb.weight >= 0.012 {
+            let d_deg = circular_delta_deg(wb.mean_ok_hue, rb.mean_ok_hue).clamp(-28.0, 28.0);
+            if d_deg.abs() >= 3.0 {
+                h_shift = (d_deg / 30.0 * 100.0 * 0.55 * s * hue_guard).clamp(-45.0, 45.0);
+            }
+            let rel_c = (rb.mean_chroma - wb.mean_chroma) / wb.mean_chroma.max(0.04);
+            s_shift = (rel_c * 55.0 * s).clamp(-40.0, 35.0);
+            let dl = rb.mean_l - wb.mean_l;
+            if dl.abs() >= 0.04 {
+                l_shift = (dl * 95.0 * s).clamp(-32.0, 28.0);
+            }
+        } else if let Some((best_dom, d_deg)) = ref_sig
+            .dominant_non_skin_hues
+            .iter()
+            .map(|dom| (dom, circular_delta_deg(wb.mean_ok_hue, dom.hue_deg)))
+            .filter(|(_, d)| d.abs() <= 75.0)
+            .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        {
+            // Pull non-skin band gently toward the nearest dominant reference hue (e.g. green -> cinema teal)
+            let proximity = (1.0 - (d_deg.abs() / 90.0)).clamp(0.35, 1.0);
+            let clamped_d = d_deg.clamp(-28.0, 28.0);
+            let dom_w = (best_dom.weight * 2.2).clamp(0.45, 1.0) * proximity;
+            if clamped_d.abs() >= 3.5 {
+                h_shift =
+                    (clamped_d / 30.0 * 100.0 * 0.58 * s * dom_w * hue_guard).clamp(-45.0, 45.0);
+            }
+            let rel_c = (ref_sig.mean_chroma - wb.mean_chroma) / wb.mean_chroma.max(0.045);
+            s_shift = (rel_c * 45.0 * s * dom_w).clamp(-38.0, 28.0);
+            let dl = ref_sig.mid_luma - wb.mean_l;
+            if dl.abs() >= 0.05 {
+                l_shift = (dl * 65.0 * s * dom_w).clamp(-26.0, 22.0);
+            }
+        } else if wb.mean_chroma > ref_sig.mean_chroma + 0.04 {
+            // Reference lacks this band and is globally more muted: softly tame loud off-palette saturation
+            let rel_c = (ref_sig.mean_chroma - wb.mean_chroma) / wb.mean_chroma.max(0.05);
+            s_shift = (rel_c * 35.0 * s).clamp(-32.0, 0.0);
+        }
+
+        channels[i].h = h_shift.round();
+        channels[i].s = s_shift.round();
+        channels[i].l = l_shift.round();
+    }
+
+    hsl.canonicalize();
+    hsl
+}
+
 /// Skin-protected semantic-aware reference transfer solver.
 pub fn fit_reference_transfer(
     work_img: &RgbImage,
@@ -325,10 +465,11 @@ pub fn fit_reference_transfer(
     ref_img: &RgbImage,
     strength: f64,
     protect_skin: bool,
+    exif: Option<&ExifInfo>,
 ) -> TransferResult {
     let s = (strength / 100.0).clamp(0.0, 1.0);
-    let ref_sig = extract_style_internal(ref_img, None, true);
-    let work_sig = extract_style_internal(work_img, masks, protect_skin);
+    let (ref_sig, ref_bands) = extract_style_with_bands(ref_img, None, true);
+    let (work_sig, work_bands) = extract_style_with_bands(work_img, masks, protect_skin);
 
     let mut recipe = EditRecipe::default();
 
@@ -340,7 +481,8 @@ pub fn fit_reference_transfer(
         exposure *= hr;
     }
 
-    let contrast = (((ref_sig.contrast_iqr - work_sig.contrast_iqr) * 165.0) * s).clamp(-35.0, 42.0);
+    let contrast =
+        (((ref_sig.contrast_iqr - work_sig.contrast_iqr) * 165.0) * s).clamp(-35.0, 42.0);
     let highlights =
         (((ref_sig.white_point - work_sig.white_point) * 140.0) * s).clamp(-55.0, 35.0);
     let blacks = (((ref_sig.black_lift - work_sig.black_lift) * 260.0) * s).clamp(-35.0, 40.0);
@@ -369,7 +511,10 @@ pub fn fit_reference_transfer(
                     [0.0, (lift * 1000.0).round() / 1000.0],
                     [0.25, (0.25 + lift * 0.35).min(0.32)],
                     [0.75, 0.75],
-                    [1.0, (1.0 - (0.98 - ref_sig.white_point).clamp(0.0, 0.04) * s)],
+                    [
+                        1.0,
+                        (1.0 - (0.98 - ref_sig.white_point).clamp(0.0, 0.04) * s),
+                    ],
                 ],
                 ..CurveEdit::default()
             };
@@ -383,12 +528,12 @@ pub fn fit_reference_transfer(
             strength: (s * 100.0).clamp(0.0, 100.0).round(),
         };
     } else {
-        // WB gentle alignment on midtone cast (damped when protecting skin)
-        let wb_damp = if protect_skin { 0.55 } else { 0.85 };
-        let d_mid_b = (ref_sig.midtone_cast_ab[1] - work_sig.midtone_cast_ab[1]) * s * wb_damp;
-        let d_mid_a = (ref_sig.midtone_cast_ab[0] - work_sig.midtone_cast_ab[0]) * s * wb_damp;
-        let temp_shift = (d_mid_b * 18_000.0).clamp(-1400.0, 1800.0);
-        let tint_shift = (d_mid_a * 420.0).clamp(-26.0, 26.0);
+        // WB gentle alignment (60% of midtone cast) + 3-Way Color Grading (including residual 40% midtone atmosphere)
+        let wb_damp = if protect_skin { 0.38 } else { 0.58 };
+        let raw_mid_a = (ref_sig.midtone_cast_ab[0] - work_sig.midtone_cast_ab[0]) * s;
+        let raw_mid_b = (ref_sig.midtone_cast_ab[1] - work_sig.midtone_cast_ab[1]) * s;
+        let temp_shift = (raw_mid_b * wb_damp * 18_000.0).clamp(-1400.0, 1800.0);
+        let tint_shift = (raw_mid_a * wb_damp * 420.0).clamp(-26.0, 26.0);
         if temp_shift.abs() >= 60.0 || tint_shift.abs() >= 2.0 {
             recipe.wb = WhiteBalanceEdit {
                 mode: "custom".to_owned(),
@@ -399,17 +544,22 @@ pub fn fit_reference_transfer(
 
         // 3-Way Color Grading from decoupled shadow / midtone / highlight casts
         let max_wheel_sat = if protect_skin { 38.0 } else { 52.0 };
+        let mid_max_sat = if protect_skin { 22.0 } else { 34.0 };
+        let mid_resid = 1.0 - wb_damp;
         let sh_da = (ref_sig.shadow_cast_ab[0] - work_sig.shadow_cast_ab[0]) * s;
         let sh_db = (ref_sig.shadow_cast_ab[1] - work_sig.shadow_cast_ab[1]) * s;
         let hi_da = (ref_sig.highlight_cast_ab[0] - work_sig.highlight_cast_ab[0]) * s;
         let hi_db = (ref_sig.highlight_cast_ab[1] - work_sig.highlight_cast_ab[1]) * s;
         recipe.color_grading = ColorGradingEdit {
             shadows: ab_delta_to_wheel(sh_da, sh_db, max_wheel_sat),
-            midtones: ColorWheel::default(),
+            midtones: ab_delta_to_wheel(raw_mid_a * mid_resid, raw_mid_b * mid_resid, mid_max_sat),
             highlights: ab_delta_to_wheel(hi_da, hi_db, max_wheel_sat * 0.85),
             balance: 0.0,
             blending: 60.0,
         };
+
+        // 8-Band OKLab HSL transfer on non-skin hues (orange skin band protected)
+        recipe.hsl = fit_non_skin_hsl(&work_bands, &ref_bands, &ref_sig, s, protect_skin);
 
         // Chroma match
         let d_chroma = ref_sig.mean_chroma - work_sig.mean_chroma;
@@ -468,7 +618,7 @@ pub fn fit_reference_transfer(
             src_h: eval_img.height() as usize,
             recipe: rec,
             masks,
-            exif: None,
+            exif,
             exemptions: CriticExemptions {
                 monochrome: ref_sig.is_monochrome,
                 ..CriticExemptions::default()
@@ -495,8 +645,12 @@ pub fn fit_reference_transfer(
                     recipe.wb.temp = 5500.0 + (recipe.wb.temp - 5500.0) * 0.4;
                     recipe.wb.tint *= 0.3;
                     recipe.color_grading.shadows.sat *= 0.5;
+                    recipe.color_grading.midtones.sat *= 0.4;
                     recipe.color_grading.highlights.sat *= 0.4;
                     recipe.color.saturation = recipe.color.saturation.min(0.0);
+                    recipe.hsl.red.h = 0.0;
+                    recipe.hsl.orange.h = 0.0;
+                    recipe.hsl.yellow.h = 0.0;
                     recipe.hsl.orange.s = (recipe.hsl.orange.s - 12.0).clamp(-100.0, 100.0);
                     if recipe.look.look_id.is_some() {
                         recipe.look.strength *= 0.5;
@@ -553,25 +707,28 @@ mod tests {
     }
 
     #[test]
-    fn fit_reference_transfer_protects_portrait_skin() {
+    fn fit_reference_transfer_fits_non_skin_hsl_midtones_exif_and_protects_skin() {
+        // Portrait with healthy peach skin + bright green foliage background
         let portrait = RgbImage::from_fn(96, 96, |x, y| {
-            if (24..72).contains(&x) && (24..72).contains(&y) {
+            if (26..70).contains(&x) && (26..70).contains(&y) {
                 Rgb([214, 166, 138]) // healthy skin
             } else {
-                Rgb([95, 110, 130])
+                Rgb([68, 178, 72]) // vibrant foliage green
             }
         });
-        // Strongly stylized teal-green moody reference
+        // Stylized moody dark-teal reference (shifted greens toward dark cyan-teal + cool midtone cast)
         let ref_img = RgbImage::from_fn(96, 96, |x, y| {
-            let v = ((x + y) % 100 + 35) as f32 / 255.0;
-            Rgb([
-                (v * 90.0) as u8,
-                (v * 170.0) as u8,
-                (v * 165.0) as u8,
-            ])
+            let v = ((x + y) % 80 + 45) as f32 / 255.0;
+            Rgb([(v * 55.0) as u8, (v * 142.0) as u8, (v * 150.0) as u8])
         });
-        let res = fit_reference_transfer(&portrait, None, &ref_img, 65.0, true);
+        let exif = ExifInfo {
+            iso: Some(6400.0),
+            ..ExifInfo::default()
+        };
+        let res = fit_reference_transfer(&portrait, None, &ref_img, 65.0, true, Some(&exif));
         res.recipe.validate().unwrap();
+        // Skin band (orange) strictly protected from hue shift, and skin_locus must not FAIL
+        assert_eq!(res.recipe.hsl.orange.h, 0.0);
         let skin_chk = res
             .critic
             .checks
@@ -582,5 +739,24 @@ mod tests {
             skin_chk.status, "FAIL",
             "Skin protection failed under reference transfer: {skin_chk:?}"
         );
+        // Non-skin foliage green band & midtones color grading actively transfer reference mood
+        assert!(
+            !res.recipe.hsl.green.is_identity(),
+            "Expected non-skin green HSL fit, got {:?}",
+            res.recipe.hsl
+        );
+        assert!(
+            res.recipe.color_grading.midtones.sat > 0.0,
+            "Expected midtones atmosphere transfer, got {:?}",
+            res.recipe.color_grading.midtones
+        );
+        // EXIF ISO 6400 propagated cleanly into Critic v2 shadow_noise check
+        let noise_chk = res
+            .critic
+            .checks
+            .iter()
+            .find(|c| c.id == "shadow_noise")
+            .unwrap();
+        assert_eq!(noise_chk.before_value, 6400.0);
     }
 }

@@ -109,7 +109,11 @@ pub struct RenderOutput {
 }
 
 /// Parallel row-band executor using `std::thread::scope` (zero external threadpool dependency).
-pub fn par_rows_mut<T: Send>(slice: &mut [T], row_stride: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub fn par_rows_mut<T: Send>(
+    slice: &mut [T],
+    row_stride: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
     if row_stride == 0 || slice.is_empty() {
         return;
     }
@@ -398,6 +402,8 @@ fn sample_rgb_bilinear(src: &[f32], w: usize, h: usize, u: f32, v: f32) -> [f32;
 
 /// Stage 2: Inverse geometry resample using exact center-aligned bilinear sampling
 /// (identical to WebGL2 `GL_LINEAR` hardware sampling).
+/// Out-of-bounds inverse UVs strictly fill `[0.0, 0.0, 0.0]` (matching `PASS1_FS` in `webgl.ts`)
+/// so uncropped rotations never exhibit edge-stretch streaking parity drift.
 pub fn resample_geometry(
     src: &[f32],
     src_w: usize,
@@ -417,7 +423,11 @@ pub fn resample_geometry(
         for ox in 0..out_w {
             let u_out = (ox as f32 + 0.5) * inv_w;
             let (sx, sy) = inv_geometry_uv(u_out, v_out, src_w, src_h, g);
-            let px = sample_rgb_bilinear(src, src_w, src_h, sx, sy);
+            let px = if !(0.0..=1.0).contains(&sx) || !(0.0..=1.0).contains(&sy) {
+                [0.0, 0.0, 0.0]
+            } else {
+                sample_rgb_bilinear(src, src_w, src_h, sx, sy)
+            };
             let o = ox * 3;
             row[o] = px[0];
             row[o + 1] = px[1];
@@ -687,11 +697,7 @@ pub fn run_linear_stages_3_to_12(
     let wh = (recipe.tone.whites / 100.0) as f32;
     let bl = (recipe.tone.blacks / 100.0) as f32;
     let con = (recipe.tone.contrast / 100.0) as f32;
-    if hl.abs() > 1e-4
-        || sh.abs() > 1e-4
-        || wh.abs() > 1e-4
-        || bl.abs() > 1e-4
-        || con.abs() > 1e-4
+    if hl.abs() > 1e-4 || sh.abs() > 1e-4 || wh.abs() > 1e-4 || bl.abs() > 1e-4 || con.abs() > 1e-4
     {
         let con_k = 1.0 + con * 0.55;
         let has_con = con.abs() > 1e-4;
@@ -706,7 +712,8 @@ pub fn run_linear_stages_3_to_12(
                 let sh_w = 1.0 - smoothstep(0.08, 0.55, p);
                 let wh_w = smoothstep(0.72, 1.0, p);
                 let bl_w = 1.0 - smoothstep(0.0, 0.28, p);
-                let ev_adj = hl * 0.85 * hl_w + sh * 0.95 * sh_w + wh * 0.55 * wh_w + bl * 0.45 * bl_w;
+                let ev_adj =
+                    hl * 0.85 * hl_w + sh * 0.95 * sh_w + wh * 0.55 * wh_w + bl * 0.45 * bl_w;
                 if ev_adj.abs() > 1e-5 {
                     let mult = 2.0_f32.powf(ev_adj);
                     r *= mult;
@@ -795,9 +802,18 @@ pub fn run_linear_stages_3_to_12(
         let blue_lut = build_curve_lut(&recipe.curve.blue);
         par_rows_mut(buf, width * 3, |_, row| {
             for px in row.as_chunks_mut::<3>().0 {
-                let ur = sample_curve_ext(&red_lut, sample_curve_ext(&rgb_lut, linear_to_srgb_ext(px[0])));
-                let ug = sample_curve_ext(&green_lut, sample_curve_ext(&rgb_lut, linear_to_srgb_ext(px[1])));
-                let ub = sample_curve_ext(&blue_lut, sample_curve_ext(&rgb_lut, linear_to_srgb_ext(px[2])));
+                let ur = sample_curve_ext(
+                    &red_lut,
+                    sample_curve_ext(&rgb_lut, linear_to_srgb_ext(px[0])),
+                );
+                let ug = sample_curve_ext(
+                    &green_lut,
+                    sample_curve_ext(&rgb_lut, linear_to_srgb_ext(px[1])),
+                );
+                let ub = sample_curve_ext(
+                    &blue_lut,
+                    sample_curve_ext(&rgb_lut, linear_to_srgb_ext(px[2])),
+                );
                 px[0] = srgb_to_linear_ext(ur);
                 px[1] = srgb_to_linear_ext(ug);
                 px[2] = srgb_to_linear_ext(ub);
@@ -894,11 +910,8 @@ pub fn run_linear_stages_3_to_12(
     // Stage 12: Detail (lightweight denoise + edge-masked USM) & Organic Film Grain (PCG32)
     let chroma_nr = (recipe.detail.denoise_chroma / 100.0) as f32;
     let luma_nr = (recipe.detail.denoise_luma / 100.0) as f32;
-    if chroma_nr > 1e-4 && width >= 3 && height >= 3 {
-        apply_chroma_denoise(buf, width, height, chroma_nr);
-    }
-    if luma_nr > 1e-4 && width >= 3 && height >= 3 {
-        apply_luma_denoise(buf, width, height, luma_nr);
+    if (chroma_nr > 1e-4 || luma_nr > 1e-4) && width >= 3 && height >= 3 {
+        apply_fast_denoise(buf, width, height, luma_nr, chroma_nr);
     }
     let sharpness = (recipe.detail.sharpness / 100.0) as f32;
     if sharpness > 1e-4 && width >= 3 && height >= 3 {
@@ -1090,15 +1103,13 @@ pub fn eval_local_op_alpha(
             let (sr, cr) = rad.sin_cos();
             let ux = dx * cr - dy * sr;
             let uy = dx * sr + dy * cr;
-            let rx_m = ((*rx as f32) * out_aspect).max(1e-4);
-            let ry_m = (*ry as f32).max(1e-4);
+            let rx_m = ((*rx as f32) * out_aspect).max(0.01);
+            let ry_m = (*ry as f32).max(0.01);
             let d = (ux / rx_m).hypot(uy / ry_m);
-            let inner = (1.0 - (*feather as f32) / 100.0).clamp(0.0, 1.0);
-            if inner >= 0.999 {
-                if d <= 1.0 { 1.0 } else { 0.0 }
-            } else {
-                1.0 - smoothstep(inner, 1.0, d)
-            }
+            // Match WebGL2 PASS4_LOCAL_LUT_FS: clamp inner <= 0.99 so feather == 0 still has
+            // an ultra-narrow smooth anti-aliased edge over [0.99, 1.0].
+            let inner = (1.0 - (*feather as f32) / 100.0).clamp(0.0, 0.99);
+            1.0 - smoothstep(inner, 1.0, d)
         }
         LocalTarget::LumaRange { min, max, feather } => {
             let p = luma_709(r, g, b).clamp(0.0, 1.0).powf(0.45);
@@ -1258,6 +1269,58 @@ fn apply_local_ops(
     });
 }
 
+// ============================================================================
+// Stage 12a Fast Edge-Preserving Denoise Exact Parity Constants (CPU <-> WebGL2)
+// ============================================================================
+//
+// 1. Chroma Denoise (applied first when `chroma_strength > 1e-4`):
+//    - Opponent channels: `Y = luma709(r,g,b)`, `Cr = r - Y`, `Cb = b - Y`
+//    - Fixed 5-tap separable bilateral (`dx, dy in -2..=2`, clamp-to-edge)
+//    - Range sigma: `sigma_y = DENOISE_CHROMA_SIGMA_BASE + DENOISE_CHROMA_SIGMA_SCALE * strength`
+//    - Bilateral weight: `exp(-((Y_nbr - Y_c)^2) / (2 * sigma_y^2))`
+//    - Blend: `mix(c_orig, c_filtered, strength)` then reconstruct RGB clamped `>= 0.0`
+//
+// 2. Luma Denoise (applied second when `luma_strength > 1e-4`):
+//    - 2-pass à-trous 3x3 bilateral on `Y = max(luma709(r,g,b), 0.0)` with `steps = [1, 2]` (clamp-to-edge)
+//    - Spatial weights: separable 1D `[0.25, 0.5, 0.25]` (`wx * wy` -> `[1,2,1; 2,4,2; 1,2,1] / 16`)
+//    - Range sigma: `sigma_r = DENOISE_LUMA_SIGMA_BASE + DENOISE_LUMA_SIGMA_SCALE * strength`
+//    - Bilateral weight: `wx * wy * exp(-((Y_nbr - Y_c)^2) / (2 * sigma_r^2))`
+//    - Ratio blend (for `orig_y >= 1e-6`): `ratio = clamp(mix(orig_y, y_filtered, strength) / orig_y, 0.25, 4.0)`
+
+/// Fixed half-width of separable chroma bilateral filter (`2` -> exact 5-tap `-2..=2`).
+pub const DENOISE_CHROMA_RADIUS: isize = 2;
+pub const DENOISE_CHROMA_SIGMA_BASE: f32 = 0.04;
+pub const DENOISE_CHROMA_SIGMA_SCALE: f32 = 0.14;
+
+/// 2-pass à-trous dilation steps for luma bilateral denoise.
+pub const DENOISE_LUMA_STEPS: [isize; 2] = [1, 2];
+pub const DENOISE_LUMA_SPATIAL_CENTER: f32 = 0.5;
+pub const DENOISE_LUMA_SPATIAL_EDGE: f32 = 0.25;
+pub const DENOISE_LUMA_SIGMA_BASE: f32 = 0.014;
+pub const DENOISE_LUMA_SIGMA_SCALE: f32 = 0.080;
+pub const DENOISE_LUMA_RATIO_MIN: f32 = 0.25;
+pub const DENOISE_LUMA_RATIO_MAX: f32 = 4.0;
+
+/// Stage 12a deterministic fast denoise: 5-tap separable bilateral chroma denoise
+/// followed by 2-pass à-trous (`step = 1, 2`) bilateral luma denoise.
+pub fn apply_fast_denoise(
+    buf: &mut [f32],
+    w: usize,
+    h: usize,
+    luma_strength: f32,
+    chroma_strength: f32,
+) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    if chroma_strength > 1e-4 {
+        apply_chroma_denoise(buf, w, h, chroma_strength.clamp(0.0, 1.0));
+    }
+    if luma_strength > 1e-4 {
+        apply_luma_denoise(buf, w, h, luma_strength.clamp(0.0, 1.0));
+    }
+}
+
 fn apply_chroma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
     let n = w * h;
     let mut y_ch = vec![0.0_f32; n];
@@ -1271,8 +1334,8 @@ fn apply_chroma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
         cb_ch[i] = buf[o + 2] - y;
     }
 
-    let radius: isize = if strength > 0.5 { 3 } else { 2 };
-    let sigma_y = 0.04 + 0.14 * strength;
+    let radius: isize = DENOISE_CHROMA_RADIUS;
+    let sigma_y = DENOISE_CHROMA_SIGMA_BASE + DENOISE_CHROMA_SIGMA_SCALE * strength;
     let inv_2sigma2 = 1.0 / (2.0 * sigma_y * sigma_y);
 
     let mut cr_tmp = vec![0.0_f32; n];
@@ -1347,12 +1410,12 @@ fn apply_luma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
         *slot = luma_709(buf[o], buf[o + 1], buf[o + 2]).max(0.0);
     }
 
-    let sigma = 0.014 + 0.080 * strength;
+    let sigma = DENOISE_LUMA_SIGMA_BASE + DENOISE_LUMA_SIGMA_SCALE * strength;
     let inv_2sigma2 = 1.0 / (2.0 * sigma * sigma).max(1e-7);
 
     let mut y_cur = y0.clone();
     let mut y_next = vec![0.0_f32; n];
-    for step in [1_isize, 2_isize] {
+    for step in DENOISE_LUMA_STEPS {
         par_rows_mut(&mut y_next, w, |y, out_row| {
             for (x, slot) in out_row.iter_mut().enumerate().take(w) {
                 let yc = y_cur[y * w + x];
@@ -1360,10 +1423,18 @@ fn apply_luma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
                 let mut acc = 0.0_f32;
                 for oy in [-step, 0, step] {
                     let sy = (y as isize + oy).clamp(0, h as isize - 1) as usize;
-                    let wy = if oy == 0 { 0.5_f32 } else { 0.25_f32 };
+                    let wy = if oy == 0 {
+                        DENOISE_LUMA_SPATIAL_CENTER
+                    } else {
+                        DENOISE_LUMA_SPATIAL_EDGE
+                    };
                     for ox in [-step, 0, step] {
                         let sx = (x as isize + ox).clamp(0, w as isize - 1) as usize;
-                        let wx = if ox == 0 { 0.5_f32 } else { 0.25_f32 };
+                        let wx = if ox == 0 {
+                            DENOISE_LUMA_SPATIAL_CENTER
+                        } else {
+                            DENOISE_LUMA_SPATIAL_EDGE
+                        };
                         let v = y_cur[sy * w + sx];
                         let diff = v - yc;
                         let weight = wx * wy * (-diff * diff * inv_2sigma2).exp();
@@ -1385,7 +1456,7 @@ fn apply_luma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
                 continue;
             }
             let target_y = orig_y * (1.0 - strength) + y_cur[idx] * strength;
-            let ratio = (target_y / orig_y).clamp(0.25, 4.0);
+            let ratio = (target_y / orig_y).clamp(DENOISE_LUMA_RATIO_MIN, DENOISE_LUMA_RATIO_MAX);
             let o = x * 3;
             row[o] *= ratio;
             row[o + 1] *= ratio;
@@ -1631,7 +1702,12 @@ pub fn render_before_after_sprite(before: &RgbImage, after: &RgbImage, max_side:
     let out_w = b_img.width() + gap + a_img.width();
     let out_h = b_img.height().max(a_img.height());
     let mut canvas = RgbImage::from_pixel(out_w, out_h, Rgb([20, 20, 20]));
-    imageops::overlay(&mut canvas, &b_img, 0, i64::from((out_h - b_img.height()) / 2));
+    imageops::overlay(
+        &mut canvas,
+        &b_img,
+        0,
+        i64::from((out_h - b_img.height()) / 2),
+    );
     imageops::overlay(
         &mut canvas,
         &a_img,
@@ -1660,9 +1736,24 @@ pub fn render_triptych_sprite(
     let mut canvas = RgbImage::from_pixel(out_w, out_h, Rgb([20, 20, 20]));
     let x1 = r_img.width() + gap;
     let x2 = x1 + b_img.width() + gap;
-    imageops::overlay(&mut canvas, &r_img, 0, i64::from((out_h - r_img.height()) / 2));
-    imageops::overlay(&mut canvas, &b_img, i64::from(x1), i64::from((out_h - b_img.height()) / 2));
-    imageops::overlay(&mut canvas, &a_img, i64::from(x2), i64::from((out_h - a_img.height()) / 2));
+    imageops::overlay(
+        &mut canvas,
+        &r_img,
+        0,
+        i64::from((out_h - r_img.height()) / 2),
+    );
+    imageops::overlay(
+        &mut canvas,
+        &b_img,
+        i64::from(x1),
+        i64::from((out_h - b_img.height()) / 2),
+    );
+    imageops::overlay(
+        &mut canvas,
+        &a_img,
+        i64::from(x2),
+        i64::from((out_h - a_img.height()) / 2),
+    );
     draw_badge(&mut canvas, 8, 8, "REF");
     draw_badge(&mut canvas, x1 + 8, 8, "B");
     draw_badge(&mut canvas, x2 + 8, 8, "A");
@@ -1731,10 +1822,30 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
         'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
         'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
         'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
         '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         _ => [0x00; 7],
     }
 }
@@ -1777,7 +1888,12 @@ mod tests {
 
         // Both pixels must remain strictly > 1.0 AND retain strict brightness ordering (px1 > px0)!
         assert!(buf[0] > 1.15, "px0 red was prematurely clipped: {}", buf[0]);
-        assert!(buf[3] > buf[0] * 1.35, "HDR separation lost: px0={} px1={}", buf[0], buf[3]);
+        assert!(
+            buf[3] > buf[0] * 1.35,
+            "HDR separation lost: px0={} px1={}",
+            buf[0],
+            buf[3]
+        );
     }
 
     #[test]
@@ -1807,8 +1923,14 @@ mod tests {
         };
         let (m_lo, s_lo) = stats(&out_lo.rgb);
         let (m_hi, s_hi) = stats(&out_hi.rgb);
-        assert!((m_lo - m_hi).abs() < 1.0, "grain mean drifted: {m_lo} vs {m_hi}");
-        assert!(s_lo > 2.0 && (s_lo - s_hi).abs() < 1.2, "grain std drifted: {s_lo} vs {s_hi}");
+        assert!(
+            (m_lo - m_hi).abs() < 1.0,
+            "grain mean drifted: {m_lo} vs {m_hi}"
+        );
+        assert!(
+            s_lo > 2.0 && (s_lo - s_hi).abs() < 1.2,
+            "grain std drifted: {s_lo} vs {s_hi}"
+        );
     }
 
     #[test]
@@ -1835,8 +1957,12 @@ mod tests {
             for gx in 1..5 {
                 let u = gx as f32 / 5.0;
                 let v = gy as f32 / 5.0;
-                let p1 = out_512.rgb.get_pixel((u * 512.0) as u32, (v * 384.0) as u32);
-                let p2 = out_1024.rgb.get_pixel((u * 1024.0) as u32, (v * 768.0) as u32);
+                let p1 = out_512
+                    .rgb
+                    .get_pixel((u * 512.0) as u32, (v * 384.0) as u32);
+                let p2 = out_1024
+                    .rgb
+                    .get_pixel((u * 1024.0) as u32, (v * 768.0) as u32);
                 for c in 0..3 {
                     let d = (f32::from(p1[c]) - f32::from(p2[c])).abs() / 255.0;
                     max_diff = max_diff.max(d);
@@ -1945,7 +2071,175 @@ mod tests {
                 }
             }
         }
-        assert!(blue_checked > 100, "Expected substantial blue patch in cropped output");
-        assert!(gray_checked > 500, "Expected untouched gray pixels outside mask");
+        assert!(
+            blue_checked > 100,
+            "Expected substantial blue patch in cropped output"
+        );
+        assert!(
+            gray_checked > 500,
+            "Expected untouched gray pixels outside mask"
+        );
+    }
+
+    #[test]
+    fn stage2_uncropped_rotation_fills_oob_corners_strictly_black() {
+        let img = RgbImage::from_pixel(64, 64, Rgb([210, 180, 140]));
+        let mut recipe = EditRecipe::default();
+        recipe.geometry.angle = 18.0;
+        let out = render_pipeline(&img, &recipe, &RenderOptions::default());
+
+        // All 4 corners lie strictly outside [0, 1]^2 under 18 deg rotation -> [0, 0, 0]
+        for (x, y) in [(0, 0), (63, 0), (0, 63), (63, 63)] {
+            assert_eq!(
+                *out.rgb.get_pixel(x, y),
+                Rgb([0, 0, 0]),
+                "Expected OOB corner ({x},{y}) filled strictly black"
+            );
+        }
+        // Center pixel remains untouched warm beige
+        let center = *out.rgb.get_pixel(32, 32);
+        assert!(center[0] > 200 && center[1] > 170);
+    }
+
+    #[test]
+    fn fast_denoise_preserves_edges_reduces_flat_noise_and_is_smooth_across_strength_50() {
+        // 1. High-contrast vertical step edge + flat chroma/luma noise
+        let w = 48usize;
+        let h = 48usize;
+        let mut noisy = vec![0.0_f32; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let base = if x < 24 { 0.08_f32 } else { 0.72_f32 };
+                let n_l = (pcg_hash_2d(x as u32, y as u32, 11) - 0.5) * 0.04;
+                let n_r = (pcg_hash_2d(x as u32, y as u32, 23) - 0.5) * 0.05;
+                let n_b = (pcg_hash_2d(x as u32, y as u32, 37) - 0.5) * 0.05;
+                let o = (y * w + x) * 3;
+                noisy[o] = (base + n_l + n_r).max(0.0);
+                noisy[o + 1] = (base + n_l).max(0.0);
+                noisy[o + 2] = (base + n_l + n_b).max(0.0);
+            }
+        }
+
+        let flat_var = |buf: &[f32]| -> f32 {
+            let mut vals = Vec::new();
+            for y in 6..42 {
+                for x in 6..18 {
+                    let o = (y * w + x) * 3;
+                    vals.push(buf[o]);
+                }
+            }
+            let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+            vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / vals.len() as f32
+        };
+
+        let mut d49 = noisy.clone();
+        let mut d51 = noisy.clone();
+        apply_fast_denoise(&mut d49, w, h, 0.49, 0.49);
+        apply_fast_denoise(&mut d51, w, h, 0.51, 0.51);
+
+        // Flat noise variance decreases sharply
+        let var_in = flat_var(&noisy);
+        let var_out = flat_var(&d51);
+        assert!(
+            var_out < var_in * 0.45,
+            "Expected strong flat-region noise reduction: in={var_in} out={var_out}"
+        );
+
+        // Sharp step edge remains crisp (bilateral range kernel protects across x=23/24)
+        let left_y = luma_709(
+            d51[(24 * w + 22) * 3],
+            d51[(24 * w + 22) * 3 + 1],
+            d51[(24 * w + 22) * 3 + 2],
+        );
+        let right_y = luma_709(
+            d51[(24 * w + 25) * 3],
+            d51[(24 * w + 25) * 3 + 1],
+            d51[(24 * w + 25) * 3 + 2],
+        );
+        assert!(
+            right_y - left_y > 0.55,
+            "Expected edge preservation across step boundary: left={left_y} right={right_y}"
+        );
+
+        // Smooth continuity across strength = 0.50 (fixed 5-tap chroma radius -> zero jump)
+        let max_delta = d49
+            .iter()
+            .zip(d51.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_delta < 0.01,
+            "Expected smooth continuity across strength=0.50, got max_delta={max_delta}"
+        );
+    }
+
+    #[test]
+    fn radial_zero_feather_uses_smooth_099_inner_and_clamps_min_radius() {
+        let op = LocalOp {
+            id: "r0".into(),
+            name: "Hard radial".into(),
+            enabled: true,
+            opacity: 100.0,
+            invert: false,
+            target: LocalTarget::Radial {
+                cx: 0.5,
+                cy: 0.5,
+                rx: 0.25,
+                ry: 0.25,
+                rotation: 0.0,
+                feather: 0.0,
+            },
+            adjust: LocalAdjust {
+                exposure: 1.0,
+                ..LocalAdjust::default()
+            },
+        };
+        let geom = GeometryEdit::default();
+        // Inside (d = 0.98 <= 0.99) -> 1.0; boundary transition (d = 0.995) -> 0.5; outside (d = 1.01) -> 0.0
+        let a_in = eval_local_op_alpha(
+            &op,
+            0.5 + 0.25 * 0.98,
+            0.5,
+            1.0,
+            100,
+            100,
+            &geom,
+            None,
+            0.5,
+            0.5,
+            0.5,
+        );
+        let a_mid = eval_local_op_alpha(
+            &op,
+            0.5 + 0.25 * 0.995,
+            0.5,
+            1.0,
+            100,
+            100,
+            &geom,
+            None,
+            0.5,
+            0.5,
+            0.5,
+        );
+        let a_out = eval_local_op_alpha(
+            &op,
+            0.5 + 0.25 * 1.01,
+            0.5,
+            1.0,
+            100,
+            100,
+            &geom,
+            None,
+            0.5,
+            0.5,
+            0.5,
+        );
+        assert!((a_in - 1.0).abs() < 1e-5);
+        assert!(
+            (a_mid - 0.5).abs() < 1e-3,
+            "Expected smooth anti-aliased edge at d=0.995, got {a_mid}"
+        );
+        assert!(a_out < 1e-5);
     }
 }

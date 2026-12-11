@@ -74,24 +74,26 @@ type Config struct {
 	Metrics     *metrics.Registry
 	VLMModel    string
 	FastModel   string
-	ScratchRoot string
-	SandboxTTL  time.Duration
-	Logger      *slog.Logger
+	ScratchRoot    string
+	SandboxTTL     time.Duration
+	MinWallTimeout time.Duration
+	Logger         *slog.Logger
 }
 
 // Orchestrator executes the Kroma Bounded Agent Harness v1.1 state machine.
 type Orchestrator struct {
-	store       *store.Store
-	storage     storage.ObjectStore
-	engine      engine.Engine
-	llm         llm.Client
-	metrics     *metrics.Registry
-	vlmModel    string
-	fastModel   string
-	scratchRoot string
-	sandboxTTL  time.Duration
-	logger      *slog.Logger
-	Broker      *EventBroker
+	store          *store.Store
+	storage        storage.ObjectStore
+	engine         engine.Engine
+	llm            llm.Client
+	metrics        *metrics.Registry
+	vlmModel       string
+	fastModel      string
+	scratchRoot    string
+	sandboxTTL     time.Duration
+	minWallTimeout time.Duration
+	logger         *slog.Logger
+	Broker         *EventBroker
 
 	activeCancels sync.Map // runID -> context.CancelFunc
 }
@@ -120,9 +122,10 @@ func NewOrchestrator(cfg Config) *Orchestrator {
 		metrics:     cfg.Metrics,
 		vlmModel:    cfg.VLMModel,
 		fastModel:   cfg.FastModel,
-		scratchRoot: cfg.ScratchRoot,
-		sandboxTTL:  cfg.SandboxTTL,
-		logger:      cfg.Logger,
+		scratchRoot:    cfg.ScratchRoot,
+		sandboxTTL:     cfg.SandboxTTL,
+		minWallTimeout: cfg.MinWallTimeout,
+		logger:         cfg.Logger,
 		Broker:      NewEventBroker(),
 	}
 }
@@ -214,9 +217,21 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in StartRunInput) (store.
 	}
 
 	looks := engine.BuiltinLooks()
+	if customLooks, cerr := o.store.ListCustomLooks(ctx, in.TenantID); cerr == nil {
+		for _, cl := range customLooks {
+			looks = append(looks, engine.LookInfo{
+				ID:           "custom:" + cl.ID,
+				Name:         cl.Name,
+				Category:     cl.Category,
+				Description:  cl.Description,
+				IsMonochrome: cl.IsMonochrome,
+				LUTSize:      cl.LUTSize,
+			})
+		}
+	}
 	decision := ClassifyIntent(in.Prompt, in.Mode, in.RefAssetID, looks)
 
-	runID := fmt.Sprintf("run_%d", time.Now().UTC().UnixNano())
+	runID := "run_" + uuid.NewString()[:16]
 	// Atomic quota pre-reservation inside single writeDB BEGIN IMMEDIATE tx (zero TOCTOU).
 	if decision.Budget.ReserveQuotaUnits > 0 {
 		if _, err := o.store.ReserveQuota(ctx, in.TenantID, runID, decision.Budget.ReserveQuotaUnits); err != nil {
@@ -245,6 +260,7 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in StartRunInput) (store.
 
 type candidateRecord struct {
 	ID                  string
+	StyleHint           string
 	Recipe              recipe.EditRecipe
 	Critic              engine.CriticReport
 	RegionAfterStats    []engine.RegionStat
@@ -257,22 +273,34 @@ type candidateRecord struct {
 	Summary             string
 }
 
+type turnLedgerEntry struct {
+	RunID      string   `json:"run_id"`
+	Prompt     string   `json:"prompt"`
+	Route      string   `json:"route"`
+	RevisionID string   `json:"revision_id,omitempty"`
+	DiffLabels []string `json:"diff_labels,omitempty"`
+}
+
 type prePerceiveData struct {
-	Asset           store.Asset
-	BaseRevision    store.Revision
-	BaseRecipe      recipe.EditRecipe
-	LockedFields    []string
-	Exif            engine.OpticalExif
-	Analysis        engine.Analysis
-	Regions         []engine.RegionStat
-	RecentRevisions []store.Revision
-	TasteProfile    string
-	WorkLocalPath   string
-	MasksLocalDir   string
-	ProxyLocalPath  string
-	RefLocalPath    string
-	CustomLooks     []store.CustomLook
-	BuiltinLooks    []engine.LookInfo
+	Asset                store.Asset
+	BaseRevision         store.Revision
+	BaseRecipe           recipe.EditRecipe
+	LockedFields         []string
+	Exif                 engine.OpticalExif
+	Analysis             engine.Analysis
+	Regions              []engine.RegionStat
+	CurrentRegionStats   []engine.RegionStat
+	RecentRevisions      []store.Revision
+	RecentTurns          []turnLedgerEntry
+	TasteProfile         string
+	WorkLocalPath        string
+	MasksLocalDir        string
+	ProxyLocalPath       string
+	VisualInputLocalPath string
+	RenderedCurrentFrame bool
+	RefLocalPath         string
+	CustomLooks          []store.CustomLook
+	BuiltinLooks         []engine.LookInfo
 }
 
 func (o *Orchestrator) executePreparedRun(parentCtx context.Context, run store.AgentRun, decision RouteDecision) *RunOutcome {
@@ -283,8 +311,12 @@ func (o *Orchestrator) executePreparedRun(parentCtx context.Context, run store.A
 	resultRevID := ""
 	errMsg := ""
 
-	// Enforce per-route wall timeout
-	ctx, cancel := context.WithTimeout(parentCtx, decision.Budget.WallTimeout)
+	// Enforce per-route wall timeout (respecting optional MinWallTimeout for slower CLI bench providers)
+	wallTimeout := decision.Budget.WallTimeout
+	if o.minWallTimeout > wallTimeout {
+		wallTimeout = o.minWallTimeout
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, wallTimeout)
 	defer cancel()
 
 	// Guaranteed atomic quota settlement, metrics recording, run update & terminal SSE done event.
@@ -488,29 +520,93 @@ func (o *Orchestrator) prePerceive(ctx context.Context, run store.AgentRun, scra
 		}
 	}
 
-	recentRevs, _ := o.store.ListRevisions(ctx, run.TenantID, asset.ID, 5)
+	allRevs, _ := o.store.ListRevisions(ctx, run.TenantID, asset.ID, 100)
+	recentRevs := allRevs
+	if len(recentRevs) > 5 {
+		recentRevs = recentRevs[len(recentRevs)-5:]
+	}
+	revByID := make(map[string]store.Revision, len(allRevs))
+	for _, r := range allRevs {
+		revByID[r.ID] = r
+	}
+
+	recentRuns, _ := o.store.ListRecentAgentRuns(ctx, run.TenantID, asset.ID, 5)
+	recentTurns := make([]turnLedgerEntry, 0, len(recentRuns))
+	for _, rr := range recentRuns {
+		if rr.ID == run.ID {
+			continue
+		}
+		entry := turnLedgerEntry{
+			RunID:      rr.ID,
+			Prompt:     rr.Prompt,
+			Route:      rr.Route,
+			RevisionID: rr.ResultRevisionID,
+		}
+		if rr.ResultRevisionID != "" {
+			if rev, ok := revByID[rr.ResultRevisionID]; ok && rev.DiffChipsJSON != "" {
+				var chips []recipe.DiffChip
+				if json.Unmarshal([]byte(rev.DiffChipsJSON), &chips) == nil {
+					for i, ch := range chips {
+						if i >= 6 {
+							break
+						}
+						entry.DiffLabels = append(entry.DiffLabels, ch.Label)
+					}
+				}
+			}
+		}
+		recentTurns = append(recentTurns, entry)
+	}
+
 	tenantTaste, _ := o.store.GetTasteProfile(ctx, run.TenantID, "")
 	projectTaste, _ := o.store.GetTasteProfile(ctx, run.TenantID, asset.ProjectID)
 	combinedTaste := strings.TrimSpace(strings.Join([]string{tenantTaste.Content, projectTaste.Content}, "\n"))
 	customLooks, _ := o.store.ListCustomLooks(ctx, run.TenantID)
 
-	return &prePerceiveData{
-		Asset:           asset,
-		BaseRevision:    baseRev,
-		BaseRecipe:      baseRecipe,
-		LockedFields:    lockedFields,
-		Exif:            exif,
-		Analysis:        analysis,
-		Regions:         regions,
-		RecentRevisions: recentRevs,
-		TasteProfile:    combinedTaste,
-		WorkLocalPath:   workLocal,
-		MasksLocalDir:   masksDir,
-		ProxyLocalPath:  proxyLocal,
-		RefLocalPath:    refLocal,
-		CustomLooks:     customLooks,
-		BuiltinLooks:    engine.BuiltinLooks(),
-	}, nil
+	pp := &prePerceiveData{
+		Asset:                asset,
+		BaseRevision:         baseRev,
+		BaseRecipe:           baseRecipe,
+		LockedFields:         lockedFields,
+		Exif:                 exif,
+		Analysis:             analysis,
+		Regions:              regions,
+		RecentRevisions:      recentRevs,
+		RecentTurns:          recentTurns,
+		TasteProfile:         combinedTaste,
+		WorkLocalPath:        workLocal,
+		MasksLocalDir:        masksDir,
+		ProxyLocalPath:       proxyLocal,
+		VisualInputLocalPath: proxyLocal,
+		RefLocalPath:         refLocal,
+		CustomLooks:          customLooks,
+		BuiltinLooks:         engine.BuiltinLooks(),
+	}
+
+	// P0-1 Product Fix: In multi-turn refinement (non-identity BaseRecipe), render the CURRENT
+	// graded frame so VLM visually inspects the actual current look instead of raw ungraded photo!
+	if !baseRecipe.IsIdentity() {
+		currentOut := filepath.Join(scratchDir, "current_rendered.jpg")
+		customLUT := o.stageCustomLUT(ctx, run.TenantID, pp, baseRecipe.Look.LookID, scratchDir)
+		if rres, rerr := o.engine.RenderSandbox(ctx, engine.RenderSandboxParams{
+			WorkPath:      workLocal,
+			MasksDir:      masksDir,
+			Recipe:        baseRecipe,
+			CustomLUTPath: customLUT,
+			OutPath:       currentOut,
+			CompareMode:   "none",
+			MaxEdge:       1024,
+			Exif:          &exif,
+		}); rerr == nil {
+			if _, serr := os.Stat(currentOut); serr == nil {
+				pp.VisualInputLocalPath = currentOut
+				pp.RenderedCurrentFrame = true
+				pp.CurrentRegionStats = rres.RegionAfterStats
+			}
+		}
+	}
+
+	return pp, nil
 }
 
 func (o *Orchestrator) executeTier0a(
@@ -543,6 +639,31 @@ func (o *Orchestrator) executeTier0a(
 		return "committed", parentRev.ID, &parentRec, nil, nil, diff, nil
 	}
 
+	// Rollback to explicit chronological revision index (v0 = original, v1 = 第一版, ...)
+	if act.Kind == "rollback_version" {
+		allRevs, lerr := o.store.ListRevisions(ctx, run.TenantID, run.AssetID, 200)
+		if lerr != nil || len(allRevs) == 0 {
+			return "safe_abort", "", &pp.BaseRecipe, nil, nil, nil, errors.New("未找到可切回的历史版本")
+		}
+		targetIdx := act.IntVal
+		if targetIdx < 0 || targetIdx >= len(allRevs) {
+			return "safe_abort", "", &pp.BaseRecipe, nil, nil, nil, fmt.Errorf("历史版本 v%d 不存在（当前共 %d 版）", targetIdx, len(allRevs))
+		}
+		targetRev := allRevs[targetIdx]
+		if serr := o.store.SetAssetHead(ctx, run.TenantID, run.AssetID, targetRev.ID); serr != nil {
+			return "failed", "", nil, nil, nil, nil, serr
+		}
+		targetRec, _ := recipe.Parse([]byte(targetRev.RecipeJSON))
+		diff := recipe.ComputeDiffChips(pp.BaseRecipe, targetRec)
+		o.emit(ctx, run.TenantID, run.ID, "committed", map[string]any{
+			"revision_id": targetRev.ID,
+			"summary":     act.Summary,
+			"recipe":      targetRec,
+			"diff_chips":  diff,
+		})
+		return "committed", targetRev.ID, &targetRec, nil, nil, diff, nil
+	}
+
 	var proposed recipe.EditRecipe
 	switch act.Kind {
 	case "reset":
@@ -550,6 +671,10 @@ func (o *Orchestrator) executeTier0a(
 	case "remove_grain":
 		proposed = pp.BaseRecipe.Clone()
 		proposed.Grain.Amount = 0
+	case "remove_look":
+		proposed = pp.BaseRecipe.Clone()
+		proposed.Look.LookID = nil
+		proposed.Look.Strength = 100
 	case "set_look":
 		proposed = pp.BaseRecipe.Clone()
 		id := act.StringVal
@@ -557,6 +682,12 @@ func (o *Orchestrator) executeTier0a(
 		if proposed.Look.Strength <= 0 {
 			proposed.Look.Strength = 100
 		}
+	case "rotate_90":
+		proposed = pp.BaseRecipe.Clone()
+		proposed.Geometry.Rotate90 = (proposed.Geometry.Rotate90 + act.IntVal) % 360
+	case "set_crop":
+		proposed = pp.BaseRecipe.Clone()
+		proposed.Geometry.Crop, proposed.Geometry.AspectPreset = computeCenteredAspectCrop(pp.Asset.Width, pp.Asset.Height, act.StringVal)
 	case "single_axis":
 		var aerr error
 		proposed, _, aerr = recipe.ApplyOps(pp.BaseRecipe, act.OpMode, map[string]any{act.Field: act.FloatVal}, nil)
@@ -683,8 +814,12 @@ func (o *Orchestrator) executeBoundedLoop(
 		messages = append(messages, llm.Message{Role: "user", Content: userText})
 	} else {
 		parts := []llm.ContentPart{{Type: "text", Text: userText}}
-		if pp.ProxyLocalPath != "" {
-			if dataURL, derr := llm.EncodeImageDataURL(pp.ProxyLocalPath, "image/jpeg"); derr == nil {
+		visualPath := pp.VisualInputLocalPath
+		if visualPath == "" {
+			visualPath = pp.ProxyLocalPath
+		}
+		if visualPath != "" {
+			if dataURL, derr := llm.EncodeImageDataURL(visualPath, "image/jpeg"); derr == nil {
 				parts = append(parts, llm.ContentPart{
 					Type:     "image_url",
 					ImageURL: &llm.ImageURL{URL: dataURL, Detail: "auto"},
@@ -707,6 +842,7 @@ func (o *Orchestrator) executeBoundedLoop(
 	awaitingSelection := false
 	toolSteps := 0
 	repairsAttempted := 0
+	suppressImagesNextCall := false
 
 	for llmCalls < budget.MaxTotalLLMCalls && toolSteps < budget.MaxToolSteps {
 		if err := ctx.Err(); err != nil {
@@ -716,8 +852,13 @@ func (o *Orchestrator) executeBoundedLoop(
 			break // wall timeout -> proceed to best non-FAIL or safe_abort
 		}
 
-		// Fold older images before every call
+		// Fold older images before every call; on text-only Critic repair turns, strip ALL images
+		// so we never re-send the 1024px frame or burn VLM_VISUAL_VERIFY vision budget!
 		callMsgs := llm.FoldVisionHistory(messages)
+		if suppressImagesNextCall {
+			callMsgs = llm.StripAllImages(callMsgs)
+			suppressImagesNextCall = false
+		}
 		callHasImg := false
 		for _, m := range callMsgs {
 			if m.HasImage() {
@@ -727,7 +868,7 @@ func (o *Orchestrator) executeBoundedLoop(
 		}
 		// Enforce vision call budget strictly
 		if callHasImg && visionCalls >= budget.MaxVLMVisionCalls {
-			callMsgs = stripAllImages(callMsgs)
+			callMsgs = llm.StripAllImages(callMsgs)
 			callHasImg = false
 		}
 
@@ -887,6 +1028,7 @@ func (o *Orchestrator) executeBoundedLoop(
 					payloadVariants = append(payloadVariants, map[string]any{
 						"candidate_id":          vc.ID,
 						"label":                 vc.Summary,
+						"style_hint":            vc.StyleHint,
 						"recipe":                vc.Recipe,
 						"critic":                vc.Critic,
 						"diff_chips":            vc.DiffChips,
@@ -928,7 +1070,8 @@ func (o *Orchestrator) executeBoundedLoop(
 					continue
 				}
 			}
-			// Text-only numerical feedback (0 vision tokens!)
+			// Text-only numerical feedback (0 vision tokens! Suppress earlier images on next turn!)
+			suppressImagesNextCall = true
 			messages = append(messages, llm.Message{Role: "user", Content: repairText})
 			continue
 		}
@@ -1120,9 +1263,10 @@ func (o *Orchestrator) evaluateCandidate(
 	}, nil
 }
 
-// commitWithThreeWayMerge attempts an optimistic commit at run.BaseRevisionID.
+// commitWithThreeWayMerge re-reads the latest asset locks before commit to prevent race bypass,
+// then attempts an optimistic commit at run.BaseRevisionID.
 // If the user manually edited the asset while the agent was running:
-//   - Non-overlapping field edits -> field-level 3-way merge + 30ms Critic re-check -> commit merge revision.
+//   - Non-overlapping field edits -> field-level 3-way merge + latest locks + 30ms Critic re-check -> commit merge revision.
 //   - Overlapping field conflicts (or failed Critic) -> create parallel conflict branch & emit SSE conflict.
 func (o *Orchestrator) commitWithThreeWayMerge(
 	ctx context.Context,
@@ -1132,10 +1276,41 @@ func (o *Orchestrator) commitWithThreeWayMerge(
 	authorType string,
 	scratchDir string,
 ) (string, string, error) {
+	// P0-3: Re-read latest locked_fields from DB right before commit so locks toggled while
+	// the agent was running can NEVER be bypassed!
+	latestLocks := pp.LockedFields
+	if freshAsset, aerr := o.store.GetAsset(ctx, run.TenantID, run.AssetID); aerr == nil {
+		var freshLocks []string
+		if json.Unmarshal([]byte(freshAsset.LockedFieldsJSON), &freshLocks) == nil {
+			latestLocks = freshLocks
+		}
+	}
+	if len(latestLocks) > 0 {
+		sanitized, newlyBlocked := recipe.EnforceLocks(pp.BaseRecipe, cand.Recipe, latestLocks)
+		if len(newlyBlocked) > 0 {
+			reCand, rerr := o.evaluateCandidate(ctx, run, pp, sanitized, "lock_recheck", cand.Summary, "none", scratchDir, 998)
+			if rerr != nil {
+				return "failed", "", rerr
+			}
+			if reCand.Critic.Verdict == "FAIL" {
+				o.emit(ctx, run.TenantID, run.ID, "safe_abort", map[string]any{
+					"candidate_id": reCand.ID,
+					"reason":       "提交前实时应用新增锁后触发物理门禁 FAIL，已安全中止",
+					"critic":       reCand.Critic,
+				})
+				return "safe_abort", "", nil
+			}
+			cand.Recipe = reCand.Recipe
+			cand.Critic = reCand.Critic
+			cand.DiffChips = reCand.DiffChips
+			cand.BlockedLockedFields = append(cand.BlockedLockedFields, newlyBlocked...)
+		}
+	}
+
 	recJSON, _ := json.Marshal(cand.Recipe)
 	critJSON, _ := json.Marshal(cand.Critic)
 	chipsJSON, _ := json.Marshal(cand.DiffChips)
-	locksJSON, _ := json.Marshal(pp.LockedFields)
+	locksJSON, _ := json.Marshal(latestLocks)
 
 	summary := cand.Summary
 	if summary == "" {
@@ -1182,8 +1357,8 @@ func (o *Orchestrator) commitWithThreeWayMerge(
 	merged, conflicts := recipe.ThreeWayMerge(pp.BaseRecipe, currentHeadRecipe, cand.Recipe)
 
 	if len(conflicts) == 0 {
-		// Re-enforce locks and re-run 30ms Rust Critic on merged recipe!
-		mergedSanitized, mergedBlocked := recipe.EnforceLocks(currentHeadRecipe, merged, pp.LockedFields)
+		// Re-enforce latest locks and re-run 30ms Rust Critic on merged recipe!
+		mergedSanitized, mergedBlocked := recipe.EnforceLocks(currentHeadRecipe, merged, latestLocks)
 		mergedCand, merr := o.evaluateCandidate(ctx, run, pp, mergedSanitized, "three_way_merge", summary+"（三向合并）", "none", scratchDir, 999)
 		if merr == nil && mergedCand.Critic.Verdict != "FAIL" {
 			mRecJSON, _ := json.Marshal(mergedCand.Recipe)
@@ -1575,6 +1750,7 @@ func (o *Orchestrator) execGenerateVariants(
 				errs[idx] = err
 				return
 			}
+			cand.StyleHint = item.StyleHint
 			cand.BlockedLockedFields = blocked
 			cand.ClampedFields = clamped
 			out[idx] = cand
@@ -1594,19 +1770,43 @@ func (o *Orchestrator) execGenerateVariants(
 	return valid, nil
 }
 
-// RunBatchAudit renders a Top 6-9 outlier 3x3 contact sheet and optionally invokes a single
-// bounded VLM audit call (Tier 2 amortized cost).
-func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID string, outlierItems []store.BatchItem) (string, string, error) {
+// BatchAuditRepair records one structured Tier-2 outlier micro-repair applied by VLM batch audit.
+type BatchAuditRepair struct {
+	AssetID    string  `json:"asset_id"`
+	RevisionID string  `json:"revision_id,omitempty"`
+	DeltaEV    float64 `json:"delta_ev"`
+	DeltaTemp  float64 `json:"delta_temp"`
+	DeltaTint  float64 `json:"delta_tint"`
+	Reason     string  `json:"reason"`
+	Applied    bool    `json:"applied"`
+	Verdict    string  `json:"verdict,omitempty"`
+}
+
+// BatchAuditResult summarizes Tier-2 3x3 outlier contact-sheet audit and automated micro-repairs.
+type BatchAuditResult struct {
+	ContactSheetKey string             `json:"contact_sheet_key"`
+	Summary         string             `json:"summary"`
+	Repairs         []BatchAuditRepair `json:"repairs"`
+}
+
+// RunBatchAudit renders a Top 6-9 outlier 3x3 contact sheet, invokes a single bounded VLM audit
+// expecting structured JSON deltas [{asset_id, delta_ev, delta_temp, delta_tint, reason}],
+// and automatically applies & commits Critic-validated micro-repairs onto outlier assets.
+func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID string, outlierItems []store.BatchItem) (*BatchAuditResult, error) {
+	result := &BatchAuditResult{Repairs: []BatchAuditRepair{}}
 	if len(outlierItems) == 0 {
-		return "", "批次内无离群帧，一致性良好", nil
+		result.Summary = "批次内无离群帧，一致性良好"
+		return result, nil
 	}
 	if len(outlierItems) > 9 {
 		outlierItems = outlierItems[:9]
 	}
-	var contactKey string
-	var auditSummary string
 	err := engine.WithScratchDir(o.scratchRoot, func(dir string) error {
 		sheetItems := make([]engine.ContactSheetItem, 0, len(outlierItems))
+		indexToItem := make(map[int]store.BatchItem, len(outlierItems))
+		idToItem := make(map[string]store.BatchItem, len(outlierItems))
+		var mappingLines []string
+
 		for i, it := range outlierItems {
 			key := it.PreviewKey
 			if key == "" {
@@ -1621,14 +1821,18 @@ func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID stri
 			if err := o.storage.CopyToPath(ctx, tenantID, key, localImg); err != nil {
 				continue
 			}
+			idx := len(sheetItems) + 1
 			sheetItems = append(sheetItems, engine.ContactSheetItem{
-				Index:     i + 1,
-				Label:     fmt.Sprintf("#%d ΔEV%+.2f ΔCCT%+.0f", i+1, it.DeltaEV, it.DeltaCCT),
+				Index:     idx,
+				Label:     fmt.Sprintf("#%d ΔEV%+.2f ΔCCT%+.0f", idx, it.DeltaEV, it.DeltaCCT),
 				ImagePath: localImg,
 			})
+			indexToItem[idx] = it
+			idToItem[it.AssetID] = it
+			mappingLines = append(mappingLines, fmt.Sprintf("#%d -> asset_id=%s (ΔEV=%+.2f, ΔCCT=%+.0fK)", idx, it.AssetID, it.DeltaEV, it.DeltaCCT))
 		}
 		if len(sheetItems) == 0 {
-			auditSummary = "无可抽检预览图"
+			result.Summary = "无可抽检预览图"
 			return nil
 		}
 		sheetOut := filepath.Join(dir, "contact_sheet.jpg")
@@ -1639,35 +1843,239 @@ func (o *Orchestrator) RunBatchAudit(ctx context.Context, tenantID, batchID stri
 		}); err != nil {
 			return err
 		}
-		contactKey = storage.TenantKey(tenantID, "batches", batchID, "audit_contact_sheet.jpg")
+		contactKey := storage.TenantKey(tenantID, "batches", batchID, "audit_contact_sheet.jpg")
 		if _, err := o.storage.PutFile(ctx, tenantID, contactKey, sheetOut); err != nil {
 			return err
 		}
+		result.ContactSheetKey = contactKey
 
-		if o.llm != nil {
-			if dataURL, derr := llm.EncodeImageDataURL(sheetOut, "image/jpeg"); derr == nil {
-				auditCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				defer cancel()
-				resp, cerr := o.llm.Chat(auditCtx, llm.ChatRequest{
-					Model: o.vlmModel,
-					Messages: []llm.Message{
-						{Role: "system", Content: "你是 Kroma 批量调色一致性审片官。请简洁指出 3x3 离群联系表中需要微调的编号（如 #1/#3）及具体 EV/色温建议。"},
-						{Role: "user", Parts: []llm.ContentPart{
-							{Type: "text", Text: fmt.Sprintf("共 %d 张离群帧，请评估一致性并给出简洁修补建议：", len(sheetItems))},
-							{Type: "image_url", ImageURL: &llm.ImageURL{URL: dataURL, Detail: "auto"}},
-						}},
-					},
-				})
-				if cerr == nil && resp.Content != "" {
-					auditSummary = resp.Content
-					return nil
-				}
-			}
+		if o.llm == nil {
+			result.Summary = fmt.Sprintf("已生成 %d 张离群帧 3x3 联系表供人工复核", len(sheetItems))
+			return nil
 		}
-		auditSummary = fmt.Sprintf("已生成 %d 张离群帧 3x3 联系表供复核", len(sheetItems))
+
+		dataURL, derr := llm.EncodeImageDataURL(sheetOut, "image/jpeg")
+		if derr != nil {
+			return derr
+		}
+		auditCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		resp, cerr := o.llm.Chat(auditCtx, llm.ChatRequest{
+			Model: o.vlmModel,
+			Messages: []llm.Message{
+				{
+					Role: "system",
+					Content: `你是 Kroma 批量调色一致性审片官。请审查 3x3 离群帧联系表，只输出严格 JSON 数组（不要输出额外说明）：
+[{"asset_id":"<id>","delta_ev":0.15,"delta_temp":-150,"delta_tint":2,"reason":"偏暗且略暖，微提曝光降色温"}]
+若某帧无需调整则省略；delta_ev 限制在 [-1.5, 1.5]，delta_temp 限制在 [-800, 800]，delta_tint 限制在 [-30, 30]。`,
+				},
+				{
+					Role: "user",
+					Parts: []llm.ContentPart{
+						{Type: "text", Text: fmt.Sprintf("离群帧清单（共 %d 张）：\n%s\n请返回需要修补的 JSON 数组：", len(sheetItems), strings.Join(mappingLines, "\n"))},
+						{Type: "image_url", ImageURL: &llm.ImageURL{URL: dataURL, Detail: "auto"}},
+					},
+				},
+			},
+		})
+		if cerr != nil {
+			result.Summary = fmt.Sprintf("联系表已生成，VLM 抽检跳过：%v", cerr)
+			return nil
+		}
+
+		proposals := parseBatchAuditRepairs(resp.Content)
+		appliedCount := 0
+		for _, prop := range proposals {
+			it, ok := idToItem[prop.AssetID]
+			if !ok && prop.Index > 0 {
+				it, ok = indexToItem[prop.Index]
+			}
+			if !ok {
+				continue
+			}
+			dev := clampRange(prop.DeltaEV, -1.5, 1.5)
+			dtemp := clampRange(prop.DeltaTemp, -800, 800)
+			dtint := clampRange(prop.DeltaTint, -30, 30)
+			if dev == 0 && dtemp == 0 && dtint == 0 {
+				continue
+			}
+			rep := BatchAuditRepair{
+				AssetID:   it.AssetID,
+				DeltaEV:   dev,
+				DeltaTemp: dtemp,
+				DeltaTint: dtint,
+				Reason:    prop.Reason,
+			}
+
+			asset, aerr := o.store.GetAsset(ctx, tenantID, it.AssetID)
+			if aerr != nil {
+				result.Repairs = append(result.Repairs, rep)
+				continue
+			}
+			revID := it.AppliedRevisionID
+			if revID == "" {
+				revID = asset.HeadRevisionID
+			}
+			baseRev, rerr := o.store.GetRevision(ctx, tenantID, revID)
+			if rerr != nil {
+				result.Repairs = append(result.Repairs, rep)
+				continue
+			}
+			baseRec, _ := recipe.Parse([]byte(baseRev.RecipeJSON))
+			patched, _, perr := recipe.ApplyOps(baseRec, "delta", map[string]any{
+				"tone.exposure": dev,
+				"wb.temp":       dtemp,
+				"wb.tint":       dtint,
+			}, nil)
+			if perr != nil {
+				result.Repairs = append(result.Repairs, rep)
+				continue
+			}
+			var locks []string
+			_ = json.Unmarshal([]byte(asset.LockedFieldsJSON), &locks)
+			sanitized, _ := recipe.EnforceLocks(baseRec, patched, locks)
+
+			// Verify repaired outlier via Rust Critic v2
+			workLocal := filepath.Join(dir, asset.ID+"_audit_work.jpg")
+			outLocal := filepath.Join(dir, asset.ID+"_audit_out.jpg")
+			if err := o.storage.CopyToPath(ctx, tenantID, asset.WorkKey, workLocal); err != nil {
+				result.Repairs = append(result.Repairs, rep)
+				continue
+			}
+			sbRes, serr := o.engine.RenderSandbox(ctx, engine.RenderSandboxParams{
+				WorkPath:    workLocal,
+				Recipe:      sanitized,
+				OutPath:     outLocal,
+				CompareMode: "none",
+				MaxEdge:     512,
+			})
+			if serr != nil {
+				result.Repairs = append(result.Repairs, rep)
+				continue
+			}
+			rep.Verdict = sbRes.Critic.Verdict
+			if sbRes.Critic.Verdict == "FAIL" {
+				result.Repairs = append(result.Repairs, rep)
+				continue
+			}
+
+			recJSON, _ := json.Marshal(sanitized)
+			critJSON, _ := json.Marshal(sbRes.Critic)
+			chipsJSON, _ := json.Marshal(recipe.ComputeDiffChips(baseRec, sanitized))
+			newRev, cerr := o.store.CommitRevision(ctx, store.Revision{
+				TenantID:         tenantID,
+				AssetID:          asset.ID,
+				ParentRevisionID: baseRev.ID,
+				AuthorType:       "agent",
+				RecipeJSON:       string(recJSON),
+				LockedFieldsJSON: asset.LockedFieldsJSON,
+				CriticJSON:       string(critJSON),
+				Summary:          fmt.Sprintf("批量抽检离群修补 (ΔEV%+.2f, ΔCCT%+.0fK)", dev, dtemp),
+				DiffChipsJSON:    string(chipsJSON),
+			}, "")
+			if cerr == nil {
+				previewKey := storage.TenantKey(tenantID, "batches", batchID, asset.ID+"_audit_preview.jpg")
+				if _, uerr := o.storage.PutFile(ctx, tenantID, previewKey, outLocal); uerr == nil {
+					it.PreviewKey = previewKey
+				}
+				it.AppliedRevisionID = newRev.ID
+				it.DeltaEV += dev
+				it.DeltaCCT += dtemp
+				it.IsOutlier = false
+				it.CriticJSON = string(critJSON)
+				it.Status = "audited"
+				_ = o.store.UpdateBatchItemPropagation(ctx, tenantID, batchID, it)
+				rep.RevisionID = newRev.ID
+				rep.Applied = true
+				appliedCount++
+			}
+			result.Repairs = append(result.Repairs, rep)
+		}
+		if appliedCount > 0 {
+			result.Summary = fmt.Sprintf("3x3 离群抽检完成：自动修补并提交 %d/%d 张离群帧", appliedCount, len(sheetItems))
+		} else {
+			result.Summary = fmt.Sprintf("3x3 离群抽检完成：检查 %d 张离群帧，无需额外修补", len(sheetItems))
+		}
 		return nil
 	})
-	return contactKey, auditSummary, err
+	return result, err
+}
+
+type rawAuditRepair struct {
+	Index     int     `json:"index"`
+	AssetID   string  `json:"asset_id"`
+	DeltaEV   float64 `json:"delta_ev"`
+	DeltaTemp float64 `json:"delta_temp"`
+	DeltaTint float64 `json:"delta_tint"`
+	Reason    string  `json:"reason"`
+}
+
+func parseBatchAuditRepairs(content string) []rawAuditRepair {
+	s := strings.TrimSpace(content)
+	if start := strings.IndexByte(s, '['); start >= 0 {
+		if end := strings.LastIndexByte(s, ']'); end > start {
+			var arr []rawAuditRepair
+			if json.Unmarshal([]byte(s[start:end+1]), &arr) == nil {
+				return arr
+			}
+		}
+	}
+	var wrapped struct {
+		Repairs []rawAuditRepair `json:"repairs"`
+	}
+	if start := strings.IndexByte(s, '{'); start >= 0 {
+		if end := strings.LastIndexByte(s, '}'); end > start {
+			if json.Unmarshal([]byte(s[start:end+1]), &wrapped) == nil {
+				return wrapped.Repairs
+			}
+		}
+	}
+	return nil
+}
+
+func clampRange(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func computeCenteredAspectCrop(w, h int, preset string) (recipe.Crop, *string) {
+	if preset == "original" || preset == "free" || preset == "" {
+		return recipe.Crop{X: 0, Y: 0, Width: 1, Height: 1}, nil
+	}
+	ratios := map[string]float64{
+		"1:1":  1.0,
+		"4:5":  4.0 / 5.0,
+		"3:2":  3.0 / 2.0,
+		"4:3":  4.0 / 3.0,
+		"16:9": 16.0 / 9.0,
+		"9:16": 9.0 / 16.0,
+	}
+	targetRatio, ok := ratios[preset]
+	if !ok {
+		return recipe.Crop{X: 0, Y: 0, Width: 1, Height: 1}, nil
+	}
+	if w <= 0 || h <= 0 {
+		w, h = 3, 2
+	}
+	curRatio := float64(w) / float64(h)
+	cw, ch := 1.0, 1.0
+	if curRatio > targetRatio {
+		cw = targetRatio / curRatio
+	} else {
+		ch = curRatio / targetRatio
+	}
+	p := preset
+	return recipe.Crop{
+		X:      (1.0 - cw) / 2.0,
+		Y:      (1.0 - ch) / 2.0,
+		Width:  cw,
+		Height: ch,
+	}, &p
 }
 
 // --- Helpers ---
@@ -1745,26 +2153,6 @@ func shouldVisualVerify(route string, cand *candidateRecord) bool {
 	return false
 }
 
-func stripAllImages(msgs []llm.Message) []llm.Message {
-	out := make([]llm.Message, len(msgs))
-	for i, m := range msgs {
-		if !m.HasImage() {
-			out[i] = m
-			continue
-		}
-		cp := m
-		var parts []llm.ContentPart
-		for _, p := range m.Parts {
-			if p.Type == "text" {
-				parts = append(parts, p)
-			}
-		}
-		cp.Parts = parts
-		out[i] = cp
-	}
-	return out
-}
-
 func buildSystemPrompt(route string) string {
 	base := `你是 Kroma 专业参数化 AI 调色师（EditRecipe v2）。
 严格遵守以下原则：
@@ -1798,7 +2186,15 @@ func buildPrePerceiveUserPrompt(run store.AgentRun, pp *prePerceiveData, preview
 		})
 	}
 	regJSON, _ := json.Marshal(compactRegions)
-	fmt.Fprintf(&sb, "\n【语义区域统计】\n%s\n", string(regJSON))
+	fmt.Fprintf(&sb, "\n【原片语义区域统计】\n%s\n", string(regJSON))
+
+	if pp.RenderedCurrentFrame {
+		fmt.Fprintf(&sb, "\n【视觉输入说明】附带图像为当前版本（%s）应用完整 EditRecipe v2 后的**实时渲染画面**（非未调原片），请直接基于当前已调画面进行多轮精修。\n", pp.BaseRevision.ID)
+		if len(pp.CurrentRegionStats) > 0 {
+			curRegJSON, _ := json.Marshal(pp.CurrentRegionStats)
+			fmt.Fprintf(&sb, "【当前渲染画面区域统计】\n%s\n", string(curRegJSON))
+		}
+	}
 
 	recJSON, _ := json.Marshal(pp.BaseRecipe)
 	fmt.Fprintf(&sb, "\n【当前配方 base_revision_id=%s】\n%s\n", pp.BaseRevision.ID, string(recJSON))
@@ -1808,8 +2204,19 @@ func buildPrePerceiveUserPrompt(run store.AgentRun, pp *prePerceiveData, preview
 		fmt.Fprintf(&sb, "\n【生效防 AI 覆写锁 locked_fields（严禁修改）】\n%s\n", string(locksJSON))
 	}
 
+	if len(pp.RecentTurns) > 0 {
+		fmt.Fprintf(&sb, "\n【最近多轮对话与 AI 改动账本（最近 %d 轮）】\n", len(pp.RecentTurns))
+		for i, t := range pp.RecentTurns {
+			diffs := strings.Join(t.DiffLabels, "、")
+			if diffs == "" {
+				diffs = "无显著参数变更"
+			}
+			fmt.Fprintf(&sb, "- Turn %d [%s] 用户原话：%q → AI 改动：%s\n", i+1, t.Route, t.Prompt, diffs)
+		}
+	}
+
 	if len(pp.RecentRevisions) > 0 {
-		fmt.Fprintf(&sb, "\n【最近版本历史（最新 5 版）】\n")
+		fmt.Fprintf(&sb, "\n【最近版本历史（最新 %d 版）】\n", len(pp.RecentRevisions))
 		for _, r := range pp.RecentRevisions {
 			fmt.Fprintf(&sb, "- %s (%s): %s\n", r.ID, r.AuthorType, r.Summary)
 		}

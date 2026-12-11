@@ -61,7 +61,10 @@ pub fn cluster_batch(
     items: &[BatchClusterInput],
     max_clusters: Option<usize>,
 ) -> Result<Vec<BatchCluster>> {
-    ensure!(!items.is_empty(), "E_INVALID: cluster_batch items cannot be empty");
+    ensure!(
+        !items.is_empty(),
+        "E_INVALID: cluster_batch items cannot be empty"
+    );
     let max_k = max_clusters.unwrap_or(6).clamp(1, 16).min(items.len());
 
     let mut feats = Vec::with_capacity(items.len());
@@ -106,12 +109,16 @@ pub fn cluster_batch(
                 if idxs.len() < 2 {
                     return 0.0_f64;
                 }
-                let (ev_min, ev_max) = idxs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), &i| {
-                    (mn.min(feats[i].ev_proxy), mx.max(feats[i].ev_proxy))
-                });
-                let (m_min, m_max) = idxs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), &i| {
-                    (mn.min(feats[i].mired), mx.max(feats[i].mired))
-                });
+                let (ev_min, ev_max) = idxs
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), &i| {
+                        (mn.min(feats[i].ev_proxy), mx.max(feats[i].ev_proxy))
+                    });
+                let (m_min, m_max) = idxs
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), &i| {
+                        (mn.min(feats[i].mired), mx.max(feats[i].mired))
+                    });
                 ((ev_max - ev_min) / 1.25).max((m_max - m_min) / 65.0)
             })
             .fold(0.0_f64, f64::max);
@@ -166,11 +173,11 @@ pub fn cluster_batch(
             .sqrt();
         let night_ratio = members.iter().filter(|&&i| feats[i].is_night).count() as f64 / n;
 
-        let label = if night_ratio >= 0.5 {
-            "夜景低照度".to_owned()
-        } else if cct_mean < 4400.0 {
-            "冷调阴影/阴天".to_owned()
-        } else if cct_mean > 6600.0 {
+        let label = if night_ratio >= 0.5 || ev_mean < -1.5 {
+            "夜景/低照度".to_owned()
+        } else if cct_mean > 6400.0 {
+            "冷调蓝天/阴影".to_owned()
+        } else if cct_mean < 4500.0 {
             "暖光室内/黄金时刻".to_owned()
         } else if ev_mean > 0.65 {
             "高调强光".to_owned()
@@ -181,7 +188,10 @@ pub fn cluster_batch(
         clusters.push(BatchCluster {
             cluster_id: format!("cluster_{cluster_idx}"),
             anchor_asset_id: feats[anchor_i].asset_id.clone(),
-            asset_ids: members.into_iter().map(|i| feats[i].asset_id.clone()).collect(),
+            asset_ids: members
+                .into_iter()
+                .map(|i| feats[i].asset_id.clone())
+                .collect(),
             ev_std: round2(ev_std),
             cct_std: cct_std.round(),
             label,
@@ -388,8 +398,8 @@ pub fn propagate_anchor(
             let t_mired = 1_000_000.0 / t_analysis.auto_wb.temp.clamp(2000.0, 15_000.0);
             let d_mired = (t_mired - anchor_mired).clamp(-120.0, 120.0);
             let base_mired = 1_000_000.0 / rec.wb.temp.clamp(2000.0, 20_000.0);
-            let new_mired = (base_mired + d_mired * 0.85)
-                .clamp(1_000_000.0 / 20_000.0, 1_000_000.0 / 2000.0);
+            let new_mired =
+                (base_mired + d_mired * 0.85).clamp(1_000_000.0 / 20_000.0, 1_000_000.0 / 2000.0);
             let new_temp = ((1_000_000.0 / new_mired) / 10.0).round() * 10.0;
             delta_cct = new_temp - rec.wb.temp;
             if delta_cct.abs() >= 30.0 {
@@ -514,8 +524,12 @@ pub fn render_contact_sheet(
     let mut canvas = RgbImage::from_pixel(out_w, out_h, Rgb([20, 20, 20]));
 
     for (pos, item) in items.iter().enumerate() {
-        let loaded = load_oriented_image(Path::new(&item.image_path))
-            .with_context(|| format!("E_DECODE: Failed loading contact sheet tile {}", item.image_path))?;
+        let loaded = load_oriented_image(Path::new(&item.image_path)).with_context(|| {
+            format!(
+                "E_DECODE: Failed loading contact sheet tile {}",
+                item.image_path
+            )
+        })?;
         let fitted = resize_long_edge(&loaded.rgb, tile);
         let col = (pos as u32) % cols;
         let row = (pos as u32) / cols;
@@ -607,8 +621,22 @@ mod tests {
         let target_out_p = dir.path().join("target_out.jpg");
         let sheet_p = dir.path().join("sheet.jpg");
 
-        write_jpeg_444(&RgbImage::from_pixel(80, 60, Rgb([145, 145, 145])), &anchor_p, 95, None, None).unwrap();
-        write_jpeg_444(&RgbImage::from_pixel(80, 60, Rgb([80, 80, 80])), &target_dark_p, 95, None, None).unwrap();
+        write_jpeg_444(
+            &RgbImage::from_pixel(80, 60, Rgb([145, 145, 145])),
+            &anchor_p,
+            95,
+            None,
+            None,
+        )
+        .unwrap();
+        write_jpeg_444(
+            &RgbImage::from_pixel(80, 60, Rgb([80, 80, 80])),
+            &target_dark_p,
+            95,
+            None,
+            None,
+        )
+        .unwrap();
 
         let mut anchor_recipe = EditRecipe::default();
         anchor_recipe.tone.contrast = 12.0;
@@ -651,7 +679,10 @@ mod tests {
         assert!(prop.skipped_geometric_shapes);
         assert_eq!(prop.results.len(), 1);
         assert!(prop.results[0].recipe.local_ops.is_empty());
-        assert!(prop.results[0].delta_ev > 0.3, "Expected positive EV adaptation for dark target");
+        assert!(
+            prop.results[0].delta_ev > 0.3,
+            "Expected positive EV adaptation for dark target"
+        );
         assert!(target_out_p.is_file());
 
         // Render 3x3 contact sheet with 5 items

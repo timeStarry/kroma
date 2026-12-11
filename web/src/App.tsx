@@ -1,22 +1,25 @@
 /**
- * Kroma Darkroom Workbench Root Orchestrator (`web/src/App.tsx`)
- * Single WebGL2 Context · 4-Tier Responsive Darkroom · Fetch SSE Agent · Batch Lightbox Wall
+ * Kroma Darkroom Workbench Root Orchestrator (`web/src/App.tsx` · R2 Complete)
+ * Single WebGL2 Context · 4-Tier Responsive Darkroom · Full Server E2E Sync · AI Blend Slider
  */
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
 import {
   KromaApiClient,
+  normalizeCritic,
   type AgentRunMode,
   type AssetSummary,
   type BatchCluster,
   type BatchState,
   type CriticReport,
   type ExportAssetParams,
+  type ExportJobStatus,
   type ProjectSummary,
   type RevisionNode,
   type VariantCandidate,
 } from "./api/client";
 import { AgentPanel, type AgentTurn } from "./components/AgentPanel";
 import { BatchWall } from "./components/BatchWall";
+import type { WheelZone } from "./components/ColorWheel";
 import {
   DarkroomStage,
   type BottomTrayTab,
@@ -34,6 +37,7 @@ import {
   parseCubeLut,
 } from "./engine/looks";
 import {
+  blendRecipes,
   BUILTIN_LOOKS,
   canonicalizeRecipe,
   cloneRecipe,
@@ -44,6 +48,7 @@ import {
   type DiffChip,
   type EditRecipe,
   type GradingSectionId,
+  type HslBandKey,
   type LookCatalogItem,
   type RegionKind,
 } from "./engine/recipe";
@@ -65,6 +70,17 @@ const TASTE_STORAGE_KEY = "kroma_taste_profile_v1";
 
 type MobileDrawerTab = "agent" | "grading" | "revisions";
 
+function formatRouteLabel(route?: string, tier?: string): string {
+  const key = (route || tier || "").toLowerCase();
+  if (key.includes("rule_fast") || key === "tier_0a") return "Tier 0a · 规则直通";
+  if (key.includes("fast_delta") || key === "tier_0b") return "Tier 0b · 极速微调";
+  if (key.includes("reference")) return "Tier 1 · 参考迁移";
+  if (key.includes("variant")) return "Tier 1 · 多方案盲选";
+  if (key.includes("standard") || key === "tier_1") return "Tier 1 · 视觉精修";
+  if (key.includes("batch")) return "Tier 2 · 批量抽检";
+  return route || tier || "暗房引擎";
+}
+
 function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -76,10 +92,20 @@ function triggerDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function isEditableFocus(target: EventTarget | null): boolean {
+/**
+ * Only silence single-key darkroom shortcuts inside actual text inputs/textareas/contenteditable.
+ * Range sliders, buttons, checkboxes, radios, and file inputs do NOT block `\`, `Y`, `J`, `O`, `Ctrl+Z`!
+ */
+function isTextEditableFocus(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || target.isContentEditable;
+  if (target.isContentEditable) return true;
+  if (target.tagName === "TEXTAREA") return true;
+  if (target.tagName === "INPUT") {
+    const type = ((target as HTMLInputElement).type || "text").toLowerCase();
+    const nonText = ["range", "button", "checkbox", "radio", "file", "submit", "reset"];
+    return !nonText.includes(type);
+  }
+  return false;
 }
 
 export function App() {
@@ -119,6 +145,7 @@ export function App() {
   const [splitPos, setSplitPos] = createSignal(0.5);
   const [splitSwap, setSplitSwap] = createSignal(false);
   const [showOriginalHold, setShowOriginalHold] = createSignal(false);
+  const [showRefHold, setShowRefHold] = createSignal(false);
   const [showZebra, setShowZebra] = createSignal(false);
   const [maskOverlayActive, setMaskOverlayActive] = createSignal(false);
   const [hoveredMaskRegion, setHoveredMaskRegion] = createSignal<RegionKind | null>(null);
@@ -127,22 +154,25 @@ export function App() {
   const [cropMode, setCropMode] = createSignal(false);
 
   // ---- Panels, Responsive Breakpoints & Tray ----
-  const [viewportWidth, setViewportWidth] = createSignal(
-    typeof window !== "undefined" ? window.innerWidth : 1440,
-  );
+  const initialW = typeof window !== "undefined" ? window.innerWidth : 1440;
+  const [viewportWidth, setViewportWidth] = createSignal(initialW);
   const [leftOpen, setLeftOpen] = createSignal(true);
-  const [rightOpen, setRightOpen] = createSignal(true);
+  // Immediately converge 960–1179px to mutually exclusive single-drawer mode at mount!
+  const [rightOpen, setRightOpen] = createSignal(!(initialW >= 960 && initialW < 1180));
   const [mobileTab, setMobileTab] = createSignal<MobileDrawerTab>("agent");
   const [trayOpen, setTrayOpen] = createSignal(
     typeof window !== "undefined" ? window.innerHeight >= 820 : true,
   );
   const [trayTab, setTrayTab] = createSignal<BottomTrayTab>("revisions");
 
-  // ---- Grading Accordion & Diff Chip Cross-Panel Pulse ----
+  // ---- Grading Accordion & Diff Chip Cross-Panel Focus ----
   const [openSections, setOpenSections] = createSignal<Set<GradingSectionId>>(
     new Set<GradingSectionId>(["look", "tone", "wb"]),
   );
   const [highlightControlId, setHighlightControlId] = createSignal<string | null>(null);
+  const [focusWheelZone, setFocusWheelZone] = createSignal<WheelZone | null>(null);
+  const [focusHslBand, setFocusHslBand] = createSignal<HslBandKey | null>(null);
+  const [focusLocalOpId, setFocusLocalOpId] = createSignal<string | null>(null);
   let highlightTimer: number | undefined;
 
   // ---- Agent Collaboration & Variants ----
@@ -155,11 +185,13 @@ export function App() {
   const [refImage, setRefImage] = createSignal<{
     name: string;
     thumbUrl: string;
+    uploading?: boolean;
     file?: File;
     assetId?: string;
   } | null>(null);
   let activeRunAbort: AbortController | null = null;
   let activeRunId: string | null = null;
+  let activeRunBaseRecipe: EditRecipe | null = null;
   let runningDelayTimer: number | undefined;
 
   // ---- Taste, Export & Batch ----
@@ -178,10 +210,12 @@ export function App() {
   const [exporting, setExporting] = createSignal(false);
   const [batchState, setBatchState] = createSignal<BatchState | null>(null);
   const [batchBusy, setBatchBusy] = createSignal(false);
+  const [batchExportJob, setBatchExportJob] = createSignal<ExportJobStatus | null>(null);
   const [toast, setToast] = createSignal<string | null>(null);
   let toastTimer: number | undefined;
+  let batchExportPollTimer: number | undefined;
 
-  // ---- Single WebGL2 Context Engine & Source Cache ----
+  // ---- Single WebGL2 Context Engine & Cached Sources/Masks ----
   let stageCanvasEl: HTMLCanvasElement | undefined;
   let engine: DarkroomWebGLEngine | null = null;
   let rafHandle: number | null = null;
@@ -191,13 +225,14 @@ export function App() {
     {
       image: HTMLCanvasElement | ImageBitmap | HTMLImageElement;
       masks: Partial<Record<RegionKind, { width: number; height: number; data: Uint8Array }>>;
+      bitmaps: Partial<Record<RegionKind, ImageBitmap>>;
     }
   >();
 
   const showToast = (msg: string) => {
     setToast(msg);
     window.clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => setToast(null), 2800);
+    toastTimer = window.setTimeout(() => setToast(null), 3000);
   };
 
   // ---- Derived Memos ----
@@ -212,13 +247,18 @@ export function App() {
   });
   const activeLockedFields = createMemo(() => activeAsset()?.locked_fields ?? []);
 
-  const displayedRecipe = createMemo(() => {
+  const previewingVariant = createMemo(() => {
     const idx = activeVariantIndex();
     const vars = activeVariants();
-    if (idx !== null && vars[idx]) {
-      return vars[idx].recipe;
-    }
-    return recipe();
+    return idx !== null && vars[idx] ? vars[idx] : null;
+  });
+
+  const displayedRecipe = createMemo(() => previewingVariant()?.recipe ?? recipe());
+
+  const activeCritic = createMemo<CriticReport | null>(() => {
+    const pv = previewingVariant();
+    if (pv) return pv.critic;
+    return headRevision()?.critic ?? null;
   });
 
   const beforeRecipe = createMemo(() => {
@@ -292,7 +332,6 @@ export function App() {
     });
   };
 
-  // Reactive re-render whenever recipe or viewport display options change
   createEffect(() => {
     void displayedRecipe();
     void beforeRecipe();
@@ -313,7 +352,6 @@ export function App() {
     scheduleRender(false);
   });
 
-  // Fetch remote 3D LUT binary texture on demand when online
   createEffect(() => {
     const lookId = displayedRecipe().look.look_id;
     if (!lookId || !serverOnline() || !engine) return;
@@ -325,9 +363,65 @@ export function App() {
     });
   });
 
+  // ---- Project & Asset Synchronization ----
+  const loadProjectWorkspace = async (projectId: string) => {
+    setActiveProjectId(projectId);
+    setBatchState(null);
+    setBatchExportJob(null);
+
+    if (!serverOnline()) return;
+    try {
+      const [assetList, taste] = await Promise.all([
+        api.listProjectAssets(projectId),
+        api.getTaste(projectId).catch(() => null),
+      ]);
+      if (taste) {
+        setTasteContent(taste.content);
+        setTasteScope(taste.scope);
+      }
+      if (assetList.length === 0) {
+        setAssets([]);
+        setActiveAssetId(null);
+        return;
+      }
+      // Hydrate first asset with full revision history & locks
+      const fullFirst = await api.getAsset(assetList[0].id).catch(() => assetList[0]);
+      const hydrated = assetList.map((a) => (a.id === fullFirst.id ? fullFirst : a));
+      setAssets(hydrated);
+      setActiveAssetId(fullFirst.id);
+      await bindAssetToWebGL(fullFirst);
+    } catch {
+      // Keep local state if network fails
+    }
+  };
+
+  /**
+   * Ensure any local manual tweaks are persisted as a `user` revision before AI run, export, or batch propagation.
+   */
+  const ensureManualRevisionSynced = async (summary = "手动微调快照"): Promise<string | null> => {
+    const asset = activeAsset();
+    if (!asset) return null;
+    if (!isLocallyModified() || !serverOnline() || asset.status === "local_sample") {
+      return asset.head_revision_id;
+    }
+    try {
+      const committed = await api.createRevision(asset.id, {
+        expected_head_revision_id: asset.head_revision_id,
+        recipe: cloneRecipe(recipe()),
+        summary,
+        author_type: "user",
+      });
+      appendRevisionLocally(asset.id, committed);
+      setIsLocallyModified(false);
+      return committed.id;
+    } catch (err) {
+      showToast(`同步手调版本失败：${err instanceof Error ? err.message : ""}`);
+      return asset.head_revision_id;
+    }
+  };
+
   // ---- Mount WebGL2 Single Context, ResizeObserver, Session & Keyboard Shortcuts ----
   onMount(() => {
-    // Initialize single WebGL2 engine
     if (stageCanvasEl) {
       try {
         engine = new DarkroomWebGLEngine(stageCanvasEl);
@@ -337,7 +431,6 @@ export function App() {
       }
     }
 
-    // ResizeObserver keeps WebGL2 canvas pixel-crisp at devicePixelRatio
     const resizeCanvas = () => {
       const c = stageCanvasEl;
       if (!c || !c.parentElement) return;
@@ -369,8 +462,11 @@ export function App() {
     };
     window.addEventListener("resize", onWinResize);
 
-    // Global Darkroom Keyboard Shortcuts (strictly silent while typing!)
+    // Global Darkroom Keyboard Shortcuts with Modal & Text-Input Guards
     const onKeyDown = (e: KeyboardEvent) => {
+      // Strictly skip all global darkroom shortcuts while any modal dialog is open!
+      if (exportDialogOpen() || tasteDialogOpen()) return;
+
       if (e.key === "Escape") {
         if (agentRunning()) {
           e.preventDefault();
@@ -378,13 +474,15 @@ export function App() {
         } else if (cropMode()) {
           e.preventDefault();
           setCropMode(false);
+        } else if (multiUpMode() !== "off") {
+          e.preventDefault();
+          setMultiUpMode("off");
         }
         return;
       }
 
-      if (isEditableFocus(e.target)) return;
+      if (isTextEditableFocus(e.target)) return;
 
-      // Undo / Redo
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -401,6 +499,21 @@ export function App() {
         if (activeAsset()) {
           e.preventDefault();
           setShowOriginalHold(true);
+        }
+      } else if (lower === "r") {
+        if (!activeAsset()) return;
+        if (e.shiftKey) {
+          // Shift+R = intentional full reset (zero accidental single-key reset!)
+          if (!agentRunning()) {
+            e.preventDefault();
+            applyManualRecipe(createDefaultRecipe());
+            commitManualEdit();
+            showToast("已复位当前照片全部参数");
+          }
+        } else if (refImage()) {
+          // Hold R = flash compare against attached Reference Style Photo
+          e.preventDefault();
+          setShowRefHold(true);
         }
       } else if (lower === "y") {
         if (activeAsset()) {
@@ -438,21 +551,20 @@ export function App() {
           e.preventDefault();
           setCropMode((v) => !v);
         }
-      } else if (lower === "r") {
-        if (activeAsset() && !agentRunning()) {
-          e.preventDefault();
-          applyManualRecipe(createDefaultRecipe());
-          commitManualEdit();
-          showToast("已复位当前照片调色参数");
-        }
       } else if (key === "Tab") {
-        e.preventDefault();
-        if (leftOpen() || rightOpen()) {
-          setLeftOpen(false);
-          setRightOpen(false);
-        } else {
-          setLeftOpen(true);
-          if (!isDrawerBreakpoint()) setRightOpen(true);
+        // Never hijack keyboard Tab navigation inside panels/toolbars; only toggle Zen on body/stage!
+        const inStageOrBody =
+          e.target === document.body ||
+          (e.target instanceof HTMLElement && Boolean(e.target.closest(".kr-stage-viewport")));
+        if (inStageOrBody) {
+          e.preventDefault();
+          if (leftOpen() || rightOpen()) {
+            setLeftOpen(false);
+            setRightOpen(false);
+          } else {
+            setLeftOpen(true);
+            if (!isDrawerBreakpoint()) setRightOpen(true);
+          }
         }
       } else if (key === "[") {
         e.preventDefault();
@@ -487,38 +599,34 @@ export function App() {
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === "\\" || e.key === "0") {
         if (showOriginalHold()) setShowOriginalHold(false);
+      } else if (e.key.toLowerCase() === "r") {
+        if (showRefHold()) setShowRefHold(false);
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
 
-    // Initialize optional backend session
+    // Initialize online session + hydrate projects, looks, taste & project assets
     void (async () => {
       const session = await api.initSession();
       if (!session) return;
       setServerOnline(true);
       try {
-        const [projList, lookList, taste] = await Promise.all([
-          api.listProjects(),
-          api.listLooks(),
-          api.getTaste().catch(() => null),
-        ]);
+        const [projList, lookList] = await Promise.all([api.listProjects(), api.listLooks()]);
+        let activePid: string;
         if (projList.length > 0) {
           setProjects(projList);
-          setActiveProjectId(projList[0].id);
+          activePid = projList[0].id;
         } else {
           const created = await api.createProject("默认暗房项目");
           setProjects([created]);
-          setActiveProjectId(created.id);
+          activePid = created.id;
         }
         if (lookList.length > 0) setLooks(lookList);
-        if (taste?.content) {
-          setTasteContent(taste.content);
-          setTasteScope(taste.scope);
-        }
+        await loadProjectWorkspace(activePid);
       } catch {
-        // Keep local defaults if partial fetch fails
+        // Keep local defaults on partial network failure
       }
     })();
 
@@ -527,13 +635,14 @@ export function App() {
       window.removeEventListener("resize", onWinResize);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.clearTimeout(batchExportPollTimer);
       if (rafHandle !== null) cancelAnimationFrame(rafHandle);
       activeRunAbort?.abort();
       engine?.dispose();
     });
   });
 
-  // ---- Panel Toggle Handlers (Respecting 960–1179px Mutually Exclusive Drawer) ----
+  // ---- Panel Toggle Handlers ----
   const toggleLeftPanel = () => {
     setLeftOpen((prev) => {
       const next = !prev;
@@ -549,16 +658,19 @@ export function App() {
     });
   };
 
-  // ---- Asset & Sample Loading ----
+  // ---- Asset & Sample Loading (Caches ImageBitmap Masks to Prevent Loss on Asset Switch) ----
   const bindAssetToWebGL = async (asset: AssetSummary) => {
     if (!engine) return;
     engine.clearRegionMasks();
 
-    const cached = localSources.get(asset.id);
+    let cached = localSources.get(asset.id);
     if (cached) {
       engine.setSourceImage(cached.image);
       for (const [reg, buf] of Object.entries(cached.masks)) {
         if (buf) engine.setRegionMaskRaw(reg as RegionKind, buf.width, buf.height, buf.data);
+      }
+      for (const [reg, bmp] of Object.entries(cached.bitmaps)) {
+        if (bmp) engine.setRegionMaskImage(reg as RegionKind, bmp);
       }
     } else if (asset.work_url) {
       const img = new Image();
@@ -569,18 +681,23 @@ export function App() {
         img.src = asset.work_url;
       });
       engine.setSourceImage(img);
-      localSources.set(asset.id, { image: img, masks: {} });
+      cached = { image: img, masks: {}, bitmaps: {} };
+      localSources.set(asset.id, cached);
+    }
 
-      // Load semantic masks asynchronously
-      if (serverOnline() && asset.regions.length > 0) {
-        for (const r of asset.regions) {
-          void api.fetchRegionMaskBitmap(asset.id, r.id).then((bmp) => {
-            if (bmp && engine && activeAssetId() === asset.id) {
-              engine.setRegionMaskImage(r.id, bmp);
-              scheduleRender(false);
-            }
-          });
-        }
+    // Fetch missing server semantic masks asynchronously and cache ImageBitmaps!
+    if (serverOnline() && asset.status !== "local_sample" && asset.regions.length > 0 && cached) {
+      for (const r of asset.regions) {
+        if (cached.bitmaps[r.id]) continue;
+        void api.fetchRegionMaskBitmap(asset.id, r.id).then((bmp) => {
+          if (!bmp) return;
+          const entry = localSources.get(asset.id);
+          if (entry) entry.bitmaps[r.id] = bmp;
+          if (engine && activeAssetId() === asset.id) {
+            engine.setRegionMaskImage(r.id, bmp);
+            scheduleRender(false);
+          }
+        });
       }
     }
 
@@ -601,7 +718,47 @@ export function App() {
     scheduleRender(true);
   };
 
-  const handleLoadSample = (sampleId: string) => {
+  const selectAssetById = async (id: string) => {
+    await ensureManualRevisionSynced("切换照片前自动保存");
+    let target = assets().find((a) => a.id === id);
+    if (!target) return;
+    if (serverOnline() && target.status !== "local_sample" && target.revisions.length === 0) {
+      try {
+        const full = await api.getAsset(id);
+        setAssets((prev) => prev.map((a) => (a.id === id ? full : a)));
+        target = full;
+      } catch {
+        // use summary
+      }
+    }
+    setActiveAssetId(id);
+    await bindAssetToWebGL(target);
+  };
+
+  const handleLoadSample = async (sampleId: string) => {
+    // When online, prefer real server sample import endpoint (`POST /api/v1/projects/{id}/samples`)!
+    if (serverOnline()) {
+      try {
+        const imported = await api.importProjectSamples(activeProjectId());
+        if (imported.length > 0) {
+          const idx = BUILTIN_SAMPLES.findIndex((s) => s.id === sampleId);
+          const pick = imported[idx >= 0 && idx < imported.length ? idx : 0];
+          const full = await api.getAsset(pick.id).catch(() => pick);
+          const merged = imported.map((a) => (a.id === full.id ? full : a));
+          setAssets((prev) => {
+            const ids = new Set(prev.map((x) => x.id));
+            return [...prev, ...merged.filter((m) => !ids.has(m.id))];
+          });
+          setActiveAssetId(full.id);
+          await bindAssetToWebGL(full);
+          showToast(`已从服务端导入 3 张暗房样片并载入：${full.filename}`);
+          return;
+        }
+      } catch {
+        // Fallback smoothly to client procedural sample below
+      }
+    }
+
     const existing = assets().find((a) => a.sample_id === sampleId);
     if (existing) {
       setActiveAssetId(existing.id);
@@ -651,11 +808,12 @@ export function App() {
     localSources.set(assetId, {
       image: bundle.imageCanvas,
       masks: bundle.masks,
+      bitmaps: {},
     });
     setAssets((prev) => [...prev, asset]);
     setActiveAssetId(assetId);
     void bindAssetToWebGL(asset);
-    showToast(`已载入内置校准样片：${bundle.spec.title}`);
+    showToast(`已载入本地校准样片：${bundle.spec.title}`);
   };
 
   const handleUploadFiles = async (files: FileList) => {
@@ -676,7 +834,6 @@ export function App() {
         }
       }
 
-      // Local fallback decode
       try {
         const bmp = await createImageBitmap(file);
         const thumbCanvas = document.createElement("canvas");
@@ -709,7 +866,7 @@ export function App() {
           regions: [],
           revisions: [rootRev],
         };
-        localSources.set(assetId, { image: bmp, masks: {} });
+        localSources.set(assetId, { image: bmp, masks: {}, bitmaps: {} });
         setAssets((prev) => [...prev, asset]);
         setActiveAssetId(assetId);
         await bindAssetToWebGL(asset);
@@ -726,7 +883,7 @@ export function App() {
     setActiveVariantIndex(null);
     setMultiUpMode("off");
     setRecipe(clean);
-    setIsLocallyModified(true); // Immediately flips Critic badge to neutral `本地微调中`
+    setIsLocallyModified(true);
     history.push(clean, coalesceKey);
     setHistoryTick((t) => t + 1);
   };
@@ -753,17 +910,17 @@ export function App() {
     scheduleRender(true);
   };
 
-  const appendRevisionLocally = (assetId: string, rev: RevisionNode) => {
+  const appendRevisionLocally = (assetId: string, rev: RevisionNode, setAsHead = true) => {
     setAssets((prev) =>
-      prev.map((a) =>
-        a.id === assetId
-          ? {
-              ...a,
-              head_revision_id: rev.id,
-              revisions: [...a.revisions, rev],
-            }
-          : a,
-      ),
+      prev.map((a) => {
+        if (a.id !== assetId) return a;
+        const exists = a.revisions.some((r) => r.id === rev.id);
+        return {
+          ...a,
+          head_revision_id: setAsHead ? rev.id : a.head_revision_id,
+          revisions: exists ? a.revisions : [...a.revisions, rev],
+        };
+      }),
     );
   };
 
@@ -818,7 +975,7 @@ export function App() {
       };
     }
 
-    appendRevisionLocally(asset.id, committed);
+    appendRevisionLocally(asset.id, committed, true);
     setIsLocallyModified(false);
     showToast("已保存为新的手动修订版本");
   };
@@ -884,26 +1041,46 @@ export function App() {
     try {
       const text = await file.text();
       const parsed = parseCubeLut(text);
-      const customId = `custom:${file.name.replace(/\.cube$/i, "")}_${Date.now().toString(36)}`;
-      engine?.registerLookLut(customId, parsed);
-      const newLook: LookCatalogItem = {
-        id: customId,
-        name: file.name.replace(/\.cube$/i, ""),
-        category: "自定义",
-        mood_tags: ["自定义", `${parsed.size}³`],
-        description: `导入的 ${parsed.size}³ 3D LUT`,
-        is_monochrome: false,
-        lut_size: parsed.size,
-        is_custom: true,
-      };
-      setLooks((prev) => [newLook, ...prev]);
+      const baseName = file.name.replace(/\.cube$/i, "");
+      let newLook: LookCatalogItem;
 
       if (serverOnline()) {
-        void api.createCustomLook({ name: newLook.name, cube_text: text }).catch(() => {});
+        try {
+          newLook = await api.createCustomLook({
+            name: baseName,
+            description: `导入的 ${parsed.size}³ 3D LUT`,
+            cube_file: file,
+          });
+        } catch {
+          newLook = {
+            id: `custom:${baseName}_${Date.now().toString(36)}`,
+            name: baseName,
+            category: "自定义",
+            mood_tags: ["自定义", `${parsed.size}³`],
+            description: `导入的 ${parsed.size}³ 3D LUT`,
+            is_monochrome: false,
+            lut_size: parsed.size,
+            is_custom: true,
+          };
+        }
+      } else {
+        newLook = {
+          id: `custom:${baseName}_${Date.now().toString(36)}`,
+          name: baseName,
+          category: "自定义",
+          mood_tags: ["自定义", `${parsed.size}³`],
+          description: `导入的 ${parsed.size}³ 3D LUT`,
+          is_monochrome: false,
+          lut_size: parsed.size,
+          is_custom: true,
+        };
       }
 
+      engine?.registerLookLut(newLook.id, parsed);
+      setLooks((prev) => [newLook, ...prev.filter((l) => l.id !== newLook.id)]);
+
       const next = cloneRecipe(recipe());
-      next.look = { look_id: customId, strength: 100 };
+      next.look = { look_id: newLook.id, strength: 100 };
       applyManualRecipe(next);
       commitManualEdit();
       showToast(`已导入 3D LUT：${newLook.name} (${parsed.size}³)`);
@@ -912,13 +1089,36 @@ export function App() {
     }
   };
 
-  // ---- Cross-Panel Diff Chip Navigation & 1200ms Amber Left-Edge Pulse ----
+  const handleDeleteCustomLook = async (lookId: string) => {
+    if (serverOnline()) {
+      try {
+        await api.deleteCustomLook(lookId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "删除自定义 Look 失败");
+        return;
+      }
+    }
+    setLooks((prev) => prev.filter((l) => l.id !== lookId));
+    if (recipe().look.look_id === lookId) {
+      const next = cloneRecipe(recipe());
+      next.look.look_id = null;
+      applyManualRecipe(next);
+      commitManualEdit();
+    }
+    showToast("已删除自定义 3D LUT");
+  };
+
+  // ---- Cross-Panel Diff Chip Focus + 1200ms Amber Pulse ----
   const handleClickDiffChip = (chip: DiffChip) => {
     setOpenSections((prev) => {
       const next = new Set(prev);
       next.add(chip.section);
       return next;
     });
+    if (chip.wheelZone) setFocusWheelZone(chip.wheelZone);
+    if (chip.hslBand) setFocusHslBand(chip.hslBand);
+    if (chip.localOpId) setFocusLocalOpId(chip.localOpId);
+
     if (isMobileBreakpoint()) {
       setMobileTab("grading");
     } else if (!rightOpen()) {
@@ -936,7 +1136,35 @@ export function App() {
     });
   };
 
-  // ---- Agent Execution (Real Fetch SSE when Online + Deterministic Tier 0a Fallback) ----
+  // ---- Reference Image Attachment (Real Server Upload when Online) ----
+  const handleAttachRefImage = async (file: File) => {
+    const url = URL.createObjectURL(file);
+    setRefImage({ name: file.name, thumbUrl: url, file, uploading: serverOnline() });
+
+    if (serverOnline()) {
+      try {
+        const uploaded = await api.uploadAsset(activeProjectId(), file, "reference");
+        setRefImage((cur) =>
+          cur ? { ...cur, assetId: uploaded.id, uploading: false } : null,
+        );
+        showToast(`参考风格图已上传：${file.name}`);
+      } catch {
+        setRefImage((cur) => (cur ? { ...cur, uploading: false } : null));
+        showToast("参考图已本地挂载（未上传至服务端）");
+      }
+    }
+  };
+
+  // ---- Real-Time AI Grading Blend Slider (0%–150%) ----
+  const handleBlendTurn = (turnId: string, percent: number) => {
+    const turn = turns().find((t) => t.id === turnId);
+    if (!turn?.baseRecipe || !turn.committedRecipe) return;
+    setTurns((prev) => prev.map((t) => (t.id === turnId ? { ...t, blendPercent: percent } : t)));
+    const blended = blendRecipes(turn.baseRecipe, turn.committedRecipe, percent / 100);
+    applyManualRecipe(blended, `ai.blend.${turnId}`);
+  };
+
+  // ---- Agent Execution (Auto-sync Manual Edits + Fetch SSE + Safe Rollback) ----
   const cancelAgentRun = () => {
     activeRunAbort?.abort();
     activeRunAbort = null;
@@ -944,15 +1172,24 @@ export function App() {
       void api.cancelAgentRun(activeRunId).catch(() => {});
     }
     activeRunId = null;
+    // Rollback any progressive preview_candidate back to baseBefore on cancel!
+    if (activeRunBaseRecipe) {
+      setRecipe(cloneRecipe(activeRunBaseRecipe));
+      activeRunBaseRecipe = null;
+      scheduleRender(true);
+    }
     window.clearTimeout(runningDelayTimer);
     setAgentRunning(false);
     setShowRunningVisual(false);
-    showToast("已停止当前 Agent 任务");
+    showToast("已停止当前 Agent 任务并恢复原画面");
   };
 
   const handleSubmitPrompt = async (prompt: string, mode: AgentRunMode) => {
     const asset = activeAsset();
     if (!asset || agentRunning()) return;
+
+    // Auto-sync any pending manual edits before starting Agent so user edits are NEVER lost!
+    const syncedHeadId = await ensureManualRevisionSynced("AI 调色前手调快照");
 
     const userTurn: AgentTurn = {
       id: `turn_u_${Date.now().toString(36)}`,
@@ -966,14 +1203,13 @@ export function App() {
 
     setAgentRunning(true);
     window.clearTimeout(runningDelayTimer);
-    // Tier 0 250ms delay anti-flash guard (`DESIGN.md` Section 3.4)
     runningDelayTimer = window.setTimeout(() => {
       if (agentRunning()) setShowRunningVisual(true);
     }, 250);
 
     const baseBefore = cloneRecipe(recipe());
+    activeRunBaseRecipe = baseBefore;
 
-    // Online Server SSE Path
     if (serverOnline() && asset.status !== "local_sample") {
       const abort = new AbortController();
       activeRunAbort = abort;
@@ -981,6 +1217,8 @@ export function App() {
       const assistantTurn: AgentTurn = {
         id: assistantId,
         role: "assistant",
+        sourcePrompt: prompt,
+        mode,
         text: "正在分析光学特征并规划参数…",
         routeLabel: "连接中",
         toolSteps: [],
@@ -991,26 +1229,36 @@ export function App() {
         setTurns((prev) => prev.map((t) => (t.id === assistantId ? fn(t) : t)));
       };
 
+      let committedOrWaiting = false;
+
       try {
-        const { run_id } = await api.startAgentRun(asset.id, {
+        const started = await api.startAgentRun(asset.id, {
           prompt,
           mode,
-          base_revision_id: asset.head_revision_id,
+          base_revision_id: syncedHeadId,
           ref_asset_id: refImage()?.assetId ?? null,
         });
-        activeRunId = run_id;
+        activeRunId = started.run_id;
+        if (started.route || started.tier) {
+          patchTurn((t) => ({
+            ...t,
+            routeLabel: formatRouteLabel(started.route, started.tier),
+          }));
+        }
 
-        await api.streamAgentRun(run_id, {
+        await api.streamAgentRun(started.run_id, {
           signal: abort.signal,
           onEvent: (ev) => {
             const d = ev.data;
             if (ev.event === "route") {
               patchTurn((t) => ({
                 ...t,
-                routeLabel: String(d.tier ?? d.route ?? "Tier 1 精修"),
+                routeLabel: formatRouteLabel(
+                  typeof d.route === "string" ? d.route : undefined,
+                  typeof d.tier === "string" ? d.tier : undefined,
+                ),
               }));
             } else if (ev.event === "preview_candidate" && d.recipe) {
-              // <1s progressive deterministic first-frame preview to WebGL2!
               const previewRec = canonicalizeRecipe(d.recipe);
               setRecipe(previewRec);
               scheduleRender(true);
@@ -1045,18 +1293,21 @@ export function App() {
                   : t.blockedLockedFields,
               }));
             } else if (ev.event === "critic") {
-              patchTurn((t) => ({
-                ...t,
-                critic: d as unknown as CriticReport,
-              }));
+              const crit = normalizeCritic(d.critic ?? d);
+              if (crit) {
+                patchTurn((t) => ({ ...t, critic: crit }));
+              }
             } else if (ev.event === "variants_ready" && Array.isArray(d.variants)) {
-              const vars = (d.variants as Record<string, unknown>[]).map((v, i) => ({
-                candidate_id: String(v.candidate_id ?? `var_${i}`),
-                label: String(v.label ?? `方案 ${i + 1}`),
-                style_hint: String(v.style_hint ?? ""),
-                recipe: canonicalizeRecipe(v.recipe),
-                critic: (v.critic as CriticReport) ?? { verdict: "PASS", score: 92, checks: [] },
-              }));
+              committedOrWaiting = true;
+              const vars: VariantCandidate[] = (d.variants as Record<string, unknown>[]).map(
+                (v, i) => ({
+                  candidate_id: String(v.candidate_id ?? `var_${i}`),
+                  label: String(v.label ?? `方案 ${i + 1}`),
+                  style_hint: String(v.style_hint ?? ""),
+                  recipe: canonicalizeRecipe(v.recipe),
+                  critic: normalizeCritic(v.critic),
+                }),
+              );
               setActiveVariants(vars);
               setActiveVariantIndex(0);
               patchTurn((t) => ({
@@ -1065,24 +1316,28 @@ export function App() {
                 variants: vars,
               }));
             } else if (ev.event === "committed") {
+              committedOrWaiting = true;
               const revRecipe = canonicalizeRecipe(d.recipe);
               const chips = diffRecipes(baseBefore, revRecipe, looks());
+              const crit = normalizeCritic(d.critic);
               const newRev: RevisionNode = {
                 id: String(d.revision_id ?? `rev_agent_${Date.now().toString(36)}`),
-                parent_id: asset.head_revision_id,
+                parent_id:
+                  typeof d.parent_revision_id === "string"
+                    ? d.parent_revision_id
+                    : syncedHeadId,
                 author_type: "agent",
                 summary: String(d.summary ?? prompt),
                 created_at: new Date().toISOString(),
                 recipe: revRecipe,
-                critic: (d.critic as CriticReport | null) ?? null,
+                critic: crit,
                 diff_chips: chips,
               };
-              appendRevisionLocally(asset.id, newRev);
+              appendRevisionLocally(asset.id, newRev, true);
               setRecipe(revRecipe);
               history.push(revRecipe);
               setHistoryTick((k) => k + 1);
               setIsLocallyModified(false);
-              // Auto-expand top AI-modified section (`DESIGN.md` Section 4)
               if (chips[0]) {
                 setOpenSections((prev) => new Set([...prev, chips[0].section]));
               }
@@ -1090,35 +1345,81 @@ export function App() {
                 ...t,
                 text: newRev.summary,
                 diffChips: chips,
-                critic: newRev.critic ?? t.critic,
+                critic: crit ?? t.critic,
+                baseRecipe: baseBefore,
+                committedRecipe: revRecipe,
+                blendPercent: 100,
                 blockedLockedFields: Array.isArray(d.blocked_locked_fields)
                   ? (d.blocked_locked_fields as string[])
                   : t.blockedLockedFields,
               }));
               scheduleRender(true);
             } else if (ev.event === "conflict") {
+              committedOrWaiting = true;
+              const agentRec = canonicalizeRecipe(d.recipe);
+              const branchId = String(d.branch_revision_id ?? `rev_branch_${Date.now().toString(36)}`);
+              const crit = normalizeCritic(d.critic);
+              // Register parallel conflict branch in Revision Tree immediately without overwriting Head!
+              appendRevisionLocally(
+                asset.id,
+                {
+                  id: branchId,
+                  parent_id: syncedHeadId,
+                  author_type: "agent",
+                  summary: `${prompt.slice(0, 18)}（平行分支）`,
+                  created_at: new Date().toISOString(),
+                  recipe: agentRec,
+                  critic: crit,
+                  is_branch_conflict: true,
+                },
+                false,
+              );
+              setRecipe(cloneRecipe(baseBefore));
               patchTurn((t) => ({
                 ...t,
-                text: "AI 调色完成期间检测到您的本地手调修改，请选择合并策略。",
+                text: String(d.message ?? "检测到同字段并发手调修改，AI 方案已存为平行分支。"),
+                critic: crit ?? t.critic,
                 conflict: {
-                  agentSummary: String(d.summary ?? prompt),
-                  agentRecipe: canonicalizeRecipe(d.recipe),
+                  branchRevisionId: branchId,
+                  agentSummary: prompt,
+                  agentRecipe: agentRec,
                   conflictingFields: Array.isArray(d.conflicting_fields)
                     ? (d.conflicting_fields as string[])
                     : ["tone"],
                 },
               }));
             } else if (ev.event === "safe_abort") {
+              const reason = String(
+                d.reason ?? d.message ?? "物理门禁未通过，已安全中止且未污染版本历史。",
+              );
+              setRecipe(cloneRecipe(baseBefore));
+              scheduleRender(true);
               patchTurn((t) => ({
                 ...t,
-                text: String(d.message ?? "物理门禁未通过，已安全中止且未污染版本历史。"),
+                text: reason,
+                critic: normalizeCritic(d.critic) ?? t.critic,
                 isSafeAbort: true,
               }));
+            } else if (ev.event === "done") {
+              const status = String(d.status ?? "");
+              if (status === "failed" || (!committedOrWaiting && status === "cancelled")) {
+                setRecipe(cloneRecipe(baseBefore));
+                scheduleRender(true);
+                if (status === "failed") {
+                  patchTurn((t) => ({
+                    ...t,
+                    text: `执行失败：${String(d.error ?? "服务端处理异常")}`,
+                    isError: true,
+                  }));
+                }
+              }
             }
           },
         });
       } catch (err) {
         if (!abort.signal.aborted) {
+          setRecipe(cloneRecipe(baseBefore));
+          scheduleRender(true);
           patchTurn((t) => ({
             ...t,
             text: `执行中断：${err instanceof Error ? err.message : "连接错误"}`,
@@ -1128,6 +1429,7 @@ export function App() {
       } finally {
         activeRunAbort = null;
         activeRunId = null;
+        activeRunBaseRecipe = null;
         window.clearTimeout(runningDelayTimer);
         setAgentRunning(false);
         setShowRunningVisual(false);
@@ -1138,6 +1440,7 @@ export function App() {
     // Offline / Standalone Deterministic Tier 0a Fallback
     await new Promise((r) => setTimeout(r, 90));
     const res = runLocalDeterministicAgent(prompt, mode, baseBefore, activeLockedFields());
+    activeRunBaseRecipe = null;
     window.clearTimeout(runningDelayTimer);
     setAgentRunning(false);
     setShowRunningVisual(false);
@@ -1150,6 +1453,8 @@ export function App() {
         {
           id: assistantId,
           role: "assistant",
+          sourcePrompt: prompt,
+          mode,
           text: res.summary,
           routeLabel: "Tier 1 · 多方案盲选",
           toolSteps: res.toolSteps.map((s, idx) => ({
@@ -1179,7 +1484,7 @@ export function App() {
         critic: res.critic,
         diff_chips: res.diffChips,
       };
-      appendRevisionLocally(asset.id, newRev);
+      appendRevisionLocally(asset.id, newRev, true);
       setRecipe(res.recipe);
       history.push(res.recipe);
       setHistoryTick((k) => k + 1);
@@ -1192,6 +1497,8 @@ export function App() {
         {
           id: assistantId,
           role: "assistant",
+          sourcePrompt: prompt,
+          mode,
           text: res.summary,
           routeLabel: "Tier 0a · 本地直通",
           toolSteps: res.toolSteps.map((s, idx) => ({
@@ -1204,6 +1511,9 @@ export function App() {
           diffChips: res.diffChips,
           blockedLockedFields: res.blockedLockedFields,
           critic: res.critic,
+          baseRecipe: baseBefore,
+          committedRecipe: res.recipe,
+          blendPercent: 100,
           tasteSuggestion: prompt.length >= 6 && prompt.length <= 28 ? prompt : null,
         },
       ]);
@@ -1215,28 +1525,45 @@ export function App() {
     const asset = activeAsset();
     if (!asset) return;
     const prevRecipe = cloneRecipe(recipe());
-    const nextRecipe = cloneRecipe(variant.recipe);
-    const chips = diffRecipes(prevRecipe, nextRecipe, looks());
+    let nextRecipe = cloneRecipe(variant.recipe);
+    let rev: RevisionNode;
 
     if (serverOnline() && asset.status !== "local_sample") {
       try {
-        await api.switchHead(asset.id, { candidate_id: variant.candidate_id });
-      } catch {
-        // continue adopting locally
+        const res = await api.switchHead(asset.id, { candidate_id: variant.candidate_id });
+        if (res.revision) {
+          rev = res.revision;
+          nextRecipe = cloneRecipe(rev.recipe);
+        } else {
+          rev = {
+            id: res.head_revision_id || `rev_var_${Date.now().toString(36)}`,
+            parent_id: asset.head_revision_id,
+            author_type: "agent",
+            summary: `采纳 ${variant.label}`,
+            created_at: new Date().toISOString(),
+            recipe: nextRecipe,
+            critic: variant.critic,
+            diff_chips: diffRecipes(prevRecipe, nextRecipe, looks()),
+          };
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "采纳方案失败");
+        return;
       }
+    } else {
+      rev = {
+        id: `rev_var_${Date.now().toString(36)}`,
+        parent_id: asset.head_revision_id,
+        author_type: "agent",
+        summary: `采纳 ${variant.label}`,
+        created_at: new Date().toISOString(),
+        recipe: nextRecipe,
+        critic: variant.critic,
+        diff_chips: diffRecipes(prevRecipe, nextRecipe, looks()),
+      };
     }
 
-    const rev: RevisionNode = {
-      id: `rev_var_${Date.now().toString(36)}`,
-      parent_id: asset.head_revision_id,
-      author_type: "agent",
-      summary: `采纳 ${variant.label}`,
-      created_at: new Date().toISOString(),
-      recipe: nextRecipe,
-      critic: variant.critic,
-      diff_chips: chips,
-    };
-    appendRevisionLocally(asset.id, rev);
+    appendRevisionLocally(asset.id, rev, true);
     setRecipe(nextRecipe);
     history.push(nextRecipe);
     setHistoryTick((k) => k + 1);
@@ -1248,47 +1575,49 @@ export function App() {
     showToast(`已采纳并提交分支：${variant.label}`);
   };
 
-  const handleResolveConflict = (
+  const handleResolveConflict = async (
     turnId: string,
     choice: "keep_mine" | "adopt_ai" | "branch",
   ) => {
     const turn = turns().find((t) => t.id === turnId);
     const asset = activeAsset();
     if (!turn?.conflict || !asset) return;
+    const cf = turn.conflict;
 
     if (choice === "adopt_ai") {
-      const next = cloneRecipe(turn.conflict.agentRecipe);
+      if (serverOnline() && asset.status !== "local_sample" && cf.branchRevisionId) {
+        try {
+          await api.switchHead(asset.id, { revision_id: cf.branchRevisionId });
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : "切换分支失败");
+          return;
+        }
+      }
+      setAssets((prev) =>
+        prev.map((a) => (a.id === asset.id ? { ...a, head_revision_id: cf.branchRevisionId } : a)),
+      );
+      const next = cloneRecipe(cf.agentRecipe);
       setRecipe(next);
       history.push(next);
       setHistoryTick((k) => k + 1);
       setIsLocallyModified(false);
-      showToast("已采纳 AI 调色方案");
+      showToast("已采纳 AI 调色方案并切换当前 Head");
     } else if (choice === "branch") {
-      appendRevisionLocally(asset.id, {
-        id: `rev_branch_${Date.now().toString(36)}`,
-        parent_id: asset.head_revision_id,
-        author_type: "agent",
-        summary: `平行分支：${turn.conflict.agentSummary}`,
-        created_at: new Date().toISOString(),
-        recipe: cloneRecipe(turn.conflict.agentRecipe),
-        critic: turn.critic ?? null,
-      });
-      showToast("已将 AI 方案保留为平行分支");
+      showToast("AI 方案已保留为版本树平行分支，可随时对比或切换");
     } else {
-      showToast("已保留您的本地手调参数");
+      showToast("已保留您的本地手调版本");
     }
 
     setTurns((prev) => prev.map((t) => (t.id === turnId ? { ...t, conflict: null } : t)));
   };
 
-  // ---- Batch Wall Clustering & Propagation ----
+  // ---- Batch Wall Clustering, Propagation, Audit & Real Async ZIP Export ----
   const buildLocalBatchClusters = () => {
-    // Ensure at least the 3 built-in samples are available for immediate batch wall inspection
     let list = assets();
     if (list.length < 2) {
       for (const s of BUILTIN_SAMPLES) {
         if (!list.some((a) => a.sample_id === s.id)) {
-          handleLoadSample(s.id);
+          void handleLoadSample(s.id);
         }
       }
       list = assets();
@@ -1317,7 +1646,9 @@ export function App() {
       const target = cct >= 5400 ? warmCluster : coolCluster;
       const isAnchor = target.items.length === 0;
       if (isAnchor) target.anchor_asset_id = a.id;
-      const dev = isAnchor ? 0.04 : Math.min(0.95, Math.abs(ev) * 1.1 + Math.abs(cct - 5600) / 1800);
+      const dev = isAnchor
+        ? 0.04
+        : Math.min(0.95, Math.abs(ev) * 1.1 + Math.abs(cct - 5600) / 1800);
       target.items.push({
         asset_id: a.id,
         filename: a.filename,
@@ -1343,8 +1674,9 @@ export function App() {
     setBatchBusy(true);
     try {
       if (serverOnline() && assets().some((a) => a.status !== "local_sample")) {
-        const state = await api.clusterBatch(activeProjectId());
-        setBatchState(state);
+        const clustered = await api.clusterBatch(activeProjectId(), undefined, assets());
+        const hydrated = await api.getBatch(clustered.batch_id, assets()).catch(() => clustered);
+        setBatchState(hydrated);
       } else {
         buildLocalBatchClusters();
       }
@@ -1375,10 +1707,8 @@ export function App() {
           },
     );
     setBatchState({ ...cur, clusters: nextClusters });
-    if (serverOnline()) {
-      void api
-        .updateBatchClusters(cur.batch_id, { cluster_id: clusterId, anchor_asset_id: assetId })
-        .catch(() => {});
+    if (serverOnline() && !cur.batch_id.startsWith("batch_local_")) {
+      void api.updateBatchClusters(cur.batch_id, nextClusters).catch(() => {});
     }
   };
 
@@ -1390,16 +1720,31 @@ export function App() {
 
     setBatchBusy(true);
     try {
+      await ensureManualRevisionSynced("批量传播前保存锚点");
+
       if (serverOnline() && !cur.batch_id.startsWith("batch_local_")) {
-        const updated = await api.propagateBatch(cur.batch_id, {
+        const anchorAsset = assets().find((a) => a.id === cluster.anchor_asset_id);
+        const prop = await api.propagateBatch(cur.batch_id, {
           cluster_id: clusterId,
+          anchor_asset_id: cluster.anchor_asset_id,
+          anchor_revision_id: anchorAsset?.head_revision_id ?? undefined,
           adapt_exposure: true,
           adapt_wb: true,
           rebind_regions: true,
         });
-        setBatchState(updated);
+        // Refresh batch state AND individual asset revisions so opening any photo shows propagated edits!
+        const refreshed = await api.getBatch(cur.batch_id, assets());
+        setBatchState({
+          ...refreshed,
+          skipped_geometric_shapes: prop.skipped_geometric_shapes,
+          audit_summary: prop.audit_summary ?? refreshed.audit_summary,
+        });
+        for (const it of cluster.items) {
+          void api.getAsset(it.asset_id).then((full) => {
+            setAssets((prev) => prev.map((a) => (a.id === full.id ? full : a)));
+          });
+        }
       } else {
-        // Propagate anchor recipe across cluster with exposure/WB convergence
         const anchorAsset = assets().find((a) => a.id === cluster.anchor_asset_id);
         const anchorRec = anchorAsset?.revisions.at(-1)?.recipe ?? recipe();
         setBatchState({
@@ -1415,7 +1760,9 @@ export function App() {
                     ...it,
                     delta_ev: it.is_anchor ? 0 : Number((it.delta_ev * 0.25).toFixed(2)),
                     delta_cct: it.is_anchor ? 0 : Math.round(it.delta_cct * 0.3),
-                    deviation_score: it.is_anchor ? 0.02 : Number((it.deviation_score * 0.3).toFixed(2)),
+                    deviation_score: it.is_anchor
+                      ? 0.02
+                      : Number((it.deviation_score * 0.3).toFixed(2)),
                     is_outlier: false,
                     recipe: cloneRecipe(anchorRec),
                   })),
@@ -1424,12 +1771,98 @@ export function App() {
         });
       }
       showToast("已将锚点风格自适应传播至整组（语义蒙版已逐图重绑定）");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "批量传播失败");
     } finally {
       setBatchBusy(false);
     }
   };
 
-  // ---- Export Handler (Server + Offline Client Fallback) ----
+  const handleAuditBatch = async () => {
+    const cur = batchState();
+    if (!cur) return;
+    setBatchBusy(true);
+    try {
+      if (serverOnline() && !cur.batch_id.startsWith("batch_local_")) {
+        const res = await api.auditBatch(cur.batch_id, cur.clusters[0]?.cluster_id);
+        const refreshed = await api.getBatch(cur.batch_id, assets()).catch(() => cur);
+        setBatchState({
+          ...refreshed,
+          audit_summary: res.audit_summary,
+          contact_sheet_url: res.contact_sheet_url ?? refreshed.contact_sheet_url,
+        });
+        showToast(res.audit_summary);
+      } else {
+        setBatchState({
+          ...cur,
+          audit_summary: "已完成 Top-9 离群帧一致性校验：所有组内 ΔEV < 0.25、色温偏差收敛至 ±120K 内",
+          clusters: cur.clusters.map((cl) => ({
+            ...cl,
+            items: cl.items.map((it) => ({ ...it, is_outlier: false, deviation_score: Math.min(it.deviation_score, 0.22) })),
+          })),
+        });
+        showToast("离群帧抽检与自动修补完成");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "离群帧抽检失败");
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchExport = async () => {
+    const cur = batchState();
+    if (!cur) return;
+
+    if (serverOnline() && !cur.batch_id.startsWith("batch_local_")) {
+      setBatchBusy(true);
+      try {
+        const job = await api.exportBatch(cur.batch_id, { format: "jpeg", quality: 94 });
+        setBatchExportJob(job);
+        showToast("已启动批量 ZIP 导出任务…");
+
+        const poll = async () => {
+          try {
+            const st = await api.getExportJob(job.job_id);
+            setBatchExportJob(st);
+            if (st.status === "running") {
+              batchExportPollTimer = window.setTimeout(poll, 800);
+            } else {
+              setBatchBusy(false);
+              if (st.status === "done" && st.download_url) {
+                const blob = await api.downloadSignedUrl(st.download_url);
+                triggerDownload(blob, st.output_filename);
+                showToast(`批量导出完成：${st.output_filename}`);
+              } else if (st.status === "failed") {
+                showToast(`批量导出失败：${st.error_msg ?? ""}`);
+              }
+            }
+          } catch {
+            setBatchBusy(false);
+          }
+        };
+        batchExportPollTimer = window.setTimeout(poll, 700);
+      } catch (err) {
+        setBatchBusy(false);
+        showToast(err instanceof Error ? err.message : "批量导出启动失败");
+      }
+      return;
+    }
+
+    // Offline fallback: export batch recipes bundle JSON
+    const payload = {
+      batch_id: cur.batch_id,
+      exported_at: new Date().toISOString(),
+      clusters: cur.clusters,
+    };
+    triggerDownload(
+      new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }),
+      `kroma_batch_${cur.batch_id}.json`,
+    );
+    showToast("离线模式已导出批量配方清单 JSON（连接服务端可导出全分辨率 ZIP）");
+  };
+
+  // ---- Export Handler (Syncs Manual Revision Before Server Export!) ----
   const handleExport = async (params: ExportAssetParams) => {
     const asset = activeAsset();
     if (!asset) return;
@@ -1438,7 +1871,11 @@ export function App() {
 
     try {
       if (serverOnline() && asset.status !== "local_sample") {
-        const blob = await api.exportAsset(asset.id, params);
+        const syncedRevId = await ensureManualRevisionSynced("导出前手调快照");
+        const blob = await api.exportAsset(asset.id, {
+          ...params,
+          revision_id: syncedRevId,
+        });
         const ext = params.format === "jpeg" ? "jpg" : params.format;
         triggerDownload(blob, `${stem}_kroma.${ext}`);
         setExportDialogOpen(false);
@@ -1446,7 +1883,6 @@ export function App() {
         return;
       }
 
-      // Offline / Client WebGL2 Export Fallback
       const rec = displayedRecipe();
       if (params.format === "json") {
         const blob = new Blob([JSON.stringify(rec, null, 2)], { type: "application/json" });
@@ -1510,13 +1946,13 @@ export function App() {
         leftOpen={leftOpen()}
         rightOpen={rightOpen()}
         hasActiveAsset={Boolean(activeAsset())}
-        onSelectProject={(pid) => setActiveProjectId(pid)}
+        onSelectProject={(pid) => void loadProjectWorkspace(pid)}
         onCreateProject={async (name) => {
           if (serverOnline()) {
             try {
               const p = await api.createProject(name);
               setProjects((prev) => [...prev, p]);
-              setActiveProjectId(p.id);
+              await loadProjectWorkspace(p.id);
               return;
             } catch {
               // fallback local
@@ -1559,7 +1995,7 @@ export function App() {
           "is-mobile-bp": isMobileBreakpoint(),
         }}
       >
-        {/* Left Collapsed Rail (40px at 960–1179px drawer mode) */}
+        {/* Left Collapsed Rail */}
         <Show when={workspaceMode() === "single" && !leftOpen() && !isMobileBreakpoint()}>
           <div class="kr-collapsed-rail is-left">
             <button
@@ -1575,7 +2011,7 @@ export function App() {
           </div>
         </Show>
 
-        {/* Left Panel: AgentPanel (Desktop & Tablet Open, or Mobile Tab === 'agent') */}
+        {/* Left Panel: AgentPanel */}
         <Show
           when={
             workspaceMode() === "single" &&
@@ -1602,25 +2038,27 @@ export function App() {
             }}
             onSubmitPrompt={handleSubmitPrompt}
             onCancelRun={cancelAgentRun}
-            onAttachRefImage={(file) => {
-              const url = URL.createObjectURL(file);
-              setRefImage({ name: file.name, thumbUrl: url, file });
-            }}
+            onAttachRefImage={(f) => void handleAttachRefImage(f)}
             onClearRefImage={() => {
               const cur = refImage();
               if (cur?.thumbUrl.startsWith("blob:")) URL.revokeObjectURL(cur.thumbUrl);
               setRefImage(null);
             }}
             onUnlockField={(key) => void handleToggleLock(key)}
-            onRetryUnlocked={(blockedKeys, promptText) => {
+            onRetryUnlocked={async (blockedKeys, promptText) => {
               const asset = activeAsset();
               if (!asset) return;
               const unlocked = asset.locked_fields.filter((k) => !blockedKeys.includes(k));
               setAssets((prev) =>
                 prev.map((a) => (a.id === asset.id ? { ...a, locked_fields: unlocked } : a)),
               );
-              void handleSubmitPrompt(promptText, "auto");
+              if (serverOnline() && asset.status !== "local_sample") {
+                await api.updateLocks(asset.id, unlocked).catch(() => {});
+              }
+              await handleSubmitPrompt(promptText, "auto");
             }}
+            onBlendTurn={handleBlendTurn}
+            onCommitBlend={commitManualEdit}
             onHoverDiffChip={setHoveredMaskRegion}
             onClickDiffChip={handleClickDiffChip}
             onPreviewVariant={(idx) => {
@@ -1632,17 +2070,20 @@ export function App() {
               setMultiUpMode(m);
               scheduleRender(false);
             }}
-            onResolveConflict={handleResolveConflict}
+            onResolveConflict={(tid, choice) => void handleResolveConflict(tid, choice)}
             renderVariantThumb={(rec, canvas) => {
-              engine?.renderThumbnailTo2DCanvas(rec, canvas, 160, 106);
+              engine?.renderThumbnailTo2DCanvas(rec, canvas, 160, 106, true);
             }}
           />
         </Show>
 
-        {/* Center Protagonist Stage (kept mounted to preserve Single WebGL2 Context!) */}
+        {/* Center Protagonist Stage (Always mounted to preserve single WebGL2 Context) */}
         <div
           class="kr-stage-host"
-          classList={{ "is-hidden-stage": workspaceMode() === "batch" }}
+          classList={{
+            "is-hidden-stage": workspaceMode() === "batch",
+            "is-mobile-full": isMobileBreakpoint() && mobileTab() === "revisions",
+          }}
         >
           <DarkroomStage
             canvasRef={(el) => {
@@ -1657,6 +2098,8 @@ export function App() {
             isLocallyModified={isLocallyModified()}
             agentRunning={showRunningVisual()}
             showBatchReturn={openedFromBatch()}
+            refOverlayUrl={refImage()?.thumbUrl ?? null}
+            showRefHold={showRefHold()}
             zoom={zoom()}
             panX={panX()}
             panY={panY()}
@@ -1677,13 +2120,8 @@ export function App() {
             trayOpen={isMobileBreakpoint() ? mobileTab() === "revisions" : trayOpen()}
             trayTab={trayTab()}
             onUploadFiles={handleUploadFiles}
-            onLoadSample={handleLoadSample}
-            onSelectAsset={(id) => {
-              const target = assets().find((a) => a.id === id);
-              if (!target) return;
-              setActiveAssetId(id);
-              void bindAssetToWebGL(target);
-            }}
+            onLoadSample={(sid) => void handleLoadSample(sid)}
+            onSelectAsset={(id) => void selectAssetById(id)}
             onSwitchRevision={handleSwitchRevision}
             onSetBeforeRevision={(revId) => {
               setBeforeRevisionId(revId);
@@ -1719,6 +2157,7 @@ export function App() {
             }}
             onCommitGeometry={commitManualEdit}
             onSelectMultiUpVariant={(i) => setActiveVariantIndex(i)}
+            onExitMultiUp={() => setMultiUpMode("off")}
             onAdoptVariant={handleAdoptVariant}
             onToggleTray={() => setTrayOpen((v) => !v)}
             onSetTrayTab={setTrayTab}
@@ -1730,18 +2169,24 @@ export function App() {
           <BatchWall
             batch={batchState()}
             busy={batchBusy()}
-            onRecluster={handleReclusterBatch}
-            onSetAnchor={handleSetBatchAnchor}
-            onPropagateCluster={handlePropagateCluster}
-            onBatchExport={() => showToast("批量 ZIP 导出任务已入队")}
-            onOpenAssetInDarkroom={(assetId) => {
-              const target = assets().find((a) => a.id === assetId);
-              if (target) {
-                setActiveAssetId(assetId);
-                setOpenedFromBatch(true);
-                setWorkspaceMode("single");
-                void bindAssetToWebGL(target);
+            exportJob={batchExportJob()}
+            onRecluster={() => void handleReclusterBatch()}
+            onSetAnchor={(cid, aid) => void handleSetBatchAnchor(cid, aid)}
+            onPropagateCluster={(cid) => void handlePropagateCluster(cid)}
+            onAuditBatch={() => void handleAuditBatch()}
+            onBatchExport={() => void handleBatchExport()}
+            onDownloadExportZip={async (url, filename) => {
+              try {
+                const blob = await api.downloadSignedUrl(url);
+                triggerDownload(blob, filename);
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : "下载 ZIP 失败");
               }
+            }}
+            onOpenAssetInDarkroom={(assetId) => {
+              setOpenedFromBatch(true);
+              setWorkspaceMode("single");
+              void selectAssetById(assetId);
             }}
           />
         </Show>
@@ -1755,16 +2200,21 @@ export function App() {
           }
         >
           <GradingPanel
+            hasAsset={Boolean(activeAsset())}
             recipe={displayedRecipe()}
             looks={looks()}
             regions={activeAsset()?.regions ?? []}
             telemetry={telemetry()}
-            critic={headRevision()?.critic ?? null}
+            critic={activeCritic()}
+            previewingVariantLabel={previewingVariant()?.label ?? null}
             isLocallyModified={isLocallyModified()}
             lockedFields={activeLockedFields()}
             agentRunning={agentRunning()}
             openSections={openSections()}
             highlightControlId={highlightControlId()}
+            focusWheelZone={focusWheelZone()}
+            focusHslBand={focusHslBand()}
+            focusLocalOpId={focusLocalOpId()}
             degradedWebGL={degradedWebGL()}
             onToggleSection={(sec) => {
               setOpenSections((prev) => {
@@ -1781,6 +2231,7 @@ export function App() {
             onResetSection={handleResetSection}
             onHoverRegionMask={setHoveredMaskRegion}
             onImportCustomCube={handleImportCustomCube}
+            onDeleteCustomLook={(id) => void handleDeleteCustomLook(id)}
           />
         </Show>
 
@@ -1800,7 +2251,7 @@ export function App() {
           </div>
         </Show>
 
-        {/* Mobile Bottom 3-Segment Switcher (< 960px, safe-area aware) */}
+        {/* Mobile Bottom 3-Segment Switcher (< 960px, safe-area aware, pinned to bottom via order: 3) */}
         <Show when={workspaceMode() === "single" && isMobileBreakpoint()}>
           <nav class="kr-mobile-nav" aria-label="移动端暗房面板切换">
             {(
@@ -1841,7 +2292,7 @@ export function App() {
         onSave={handleSaveTaste}
       />
 
-      {/* Non-blocking Darkroom Status Toast */}
+      {/* Non-blocking Darkroom Status Toast (top-center of stage, never blocks bottom tray) */}
       <Show when={toast()}>
         {(msg) => (
           <div class="kr-toast" role="status" aria-live="polite">

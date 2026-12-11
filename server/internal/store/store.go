@@ -160,6 +160,20 @@ func (s *Store) migrate(ctx context.Context) error {
 				return fmt.Errorf("exec migration %q: %w", firstLine(stmt), err)
 			}
 		}
+		// Idempotent incremental migrations for pre-existing databases
+		incremental := []string{
+			`ALTER TABLE assets ADD COLUMN asset_role TEXT NOT NULL DEFAULT 'photo'`,
+		}
+		for _, alt := range incremental {
+			if _, err := conn.ExecContext(ctx, alt); err != nil {
+				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+					return fmt.Errorf("exec incremental migration %q: %w", alt, err)
+				}
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_assets_tenant_role ON assets(tenant_id, project_id, asset_role, created_at DESC)`); err != nil {
+			return fmt.Errorf("create idx_assets_tenant_role: %w", err)
+		}
 		return nil
 	})
 }
@@ -252,6 +266,7 @@ var schemaStatements = []string{
 		work_width INTEGER NOT NULL DEFAULT 0,
 		work_height INTEGER NOT NULL DEFAULT 0,
 		color_space TEXT NOT NULL DEFAULT 'srgb',
+		asset_role TEXT NOT NULL DEFAULT 'photo',
 		status TEXT NOT NULL DEFAULT 'uploaded',
 		src_key TEXT NOT NULL DEFAULT '',
 		work_key TEXT NOT NULL DEFAULT '',
@@ -276,7 +291,7 @@ var schemaStatements = []string{
 		recipe_json TEXT NOT NULL,
 		layer_meta_json TEXT NOT NULL DEFAULT '{}',
 		locked_fields_json TEXT NOT NULL DEFAULT '[]',
-		critic_json TEXT NOT NULL DEFAULT '{}',
+		critic_json TEXT NOT NULL DEFAULT '',
 		summary TEXT NOT NULL DEFAULT '',
 		intent_tags_json TEXT NOT NULL DEFAULT '[]',
 		diff_chips_json TEXT NOT NULL DEFAULT '[]',

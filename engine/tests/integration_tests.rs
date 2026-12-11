@@ -18,7 +18,10 @@ use image::{Rgb, RgbImage};
 use kroma_engine::{
     critic::{evaluate_critic_v2, CriticExemptions, CriticInput},
     icc::{self, KnownGamut},
-    io_safe::{build_sanitized_exif_tiff, load_oriented_image, read_exif_whitelist, write_jpeg_444, ExifInfo},
+    io_safe::{
+        build_sanitized_exif_tiff, load_oriented_image, read_exif_whitelist, write_jpeg_444,
+        ExifInfo,
+    },
     lut::load_cube_file,
     pipeline::{render_pipeline, RenderOptions},
     recipe::{Crop, EditRecipe, LocalAdjust, LocalOp, LocalTarget},
@@ -77,7 +80,11 @@ fn cli_self_check_succeeds_with_clean_json() {
         .arg("--self-check")
         .output()
         .expect("spawn kroma-engine --self-check");
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let v: Value = serde_json::from_slice(&out.stdout).expect("valid JSON on stdout");
     assert_eq!(v["ok"], true);
     assert_eq!(v["looks_count"], 10);
@@ -222,7 +229,11 @@ fn critic_v2_relative_baseline_mask_halo_and_no_exif_shadow_noise() {
             Rgb([110, 110, 110])
         }
     });
-    let before = render_pipeline(&pre_clipped, &EditRecipe::default(), &RenderOptions::default());
+    let before = render_pipeline(
+        &pre_clipped,
+        &EditRecipe::default(),
+        &RenderOptions::default(),
+    );
     let mut gentle = EditRecipe::default();
     gentle.tone.contrast = 6.0;
     let after_gentle = render_pipeline(&pre_clipped, &gentle, &RenderOptions::default());
@@ -285,8 +296,15 @@ fn critic_v2_relative_baseline_mask_halo_and_no_exif_shadow_noise() {
         exif: None,
         exemptions: CriticExemptions::default(),
     });
-    let halo_chk = halo_rep.checks.iter().find(|c| c.id == "mask_halo").unwrap();
-    assert_eq!(halo_chk.status, "WARN", "Expected mask_halo WARN: {halo_chk:?}");
+    let halo_chk = halo_rep
+        .checks
+        .iter()
+        .find(|c| c.id == "mask_halo")
+        .unwrap();
+    assert_eq!(
+        halo_chk.status, "WARN",
+        "Expected mask_halo WARN: {halo_chk:?}"
+    );
 
     // 3. No-EXIF shadow_noise fallback (HH1 MAD on noisy dark flat patch pushed heavily)
     let noisy_dark = RgbImage::from_fn(96, 96, |x, y| {
@@ -294,7 +312,11 @@ fn critic_v2_relative_baseline_mask_halo_and_no_exif_shadow_noise() {
         let v = 18u8.saturating_add(h % 9);
         Rgb([v, v, v])
     });
-    let nb = render_pipeline(&noisy_dark, &EditRecipe::default(), &RenderOptions::default());
+    let nb = render_pipeline(
+        &noisy_dark,
+        &EditRecipe::default(),
+        &RenderOptions::default(),
+    );
     let mut push_sh = EditRecipe::default();
     push_sh.tone.exposure = 2.2;
     push_sh.tone.shadows = 95.0;
@@ -346,7 +368,11 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     write_jpeg_444(
         &RgbImage::from_fn(96, 96, |x, y| {
             let v = 60 + ((x + y) % 100) as u8;
-            Rgb([v.saturating_add(45), v.saturating_add(18), v.saturating_sub(20)])
+            Rgb([
+                v.saturating_add(45),
+                v.saturating_add(18),
+                v.saturating_sub(20),
+            ])
         }),
         &ref_path,
         92,
@@ -354,7 +380,14 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
         None,
     )
     .unwrap();
-    write_jpeg_444(&RgbImage::from_pixel(64, 64, Rgb([25, 22, 18])), &batch_thumb_2, 90, None, None).unwrap();
+    write_jpeg_444(
+        &RgbImage::from_pixel(64, 64, Rgb([25, 22, 18])),
+        &batch_thumb_2,
+        90,
+        None,
+        None,
+    )
+    .unwrap();
 
     // Malicious 20000x20000 PNG bomb header with valid IHDR + IDAT + IEND chunks
     let crc32_ieee = |bytes: &[u8]| -> u32 {
@@ -383,7 +416,11 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     ihdr.extend_from_slice(&20_000u32.to_be_bytes());
     ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
     push_chunk(&mut bomb, b"IHDR", &ihdr);
-    push_chunk(&mut bomb, b"IDAT", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    push_chunk(
+        &mut bomb,
+        b"IDAT",
+        &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+    );
     push_chunk(&mut bomb, b"IEND", &[]);
     fs::write(&bomb_png, &bomb).unwrap();
 
@@ -461,7 +498,13 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     assert!(masks_dir.join("skin.png").is_file());
 
     // 5. analyze
-    let r5 = send_rpc(&mut stdin, &mut stdout, 5, "analyze", json!({ "image_path": work_path }));
+    let r5 = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "analyze",
+        json!({ "image_path": work_path }),
+    );
     assert_eq!(r5["ok"], true, "{r5}");
     assert!(r5["result"]["analysis"]["oklab_percentiles"]["p50"].is_f64());
 
@@ -476,7 +519,7 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     assert_eq!(r6["ok"], true, "{r6}");
     assert_eq!(r6["result"]["recipe"]["version"], 2);
 
-    // 7. export_look_texture
+    // 7. export_look_texture (built-in + custom extended-domain .cube)
     let r7 = send_rpc(
         &mut stdin,
         &mut stdout,
@@ -487,10 +530,49 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     assert_eq!(r7["ok"], true, "{r7}");
     assert_eq!(r7["result"]["size"], 17);
     assert_eq!(r7["result"]["format"], "rgba32f_flat");
-    assert_eq!(fs::metadata(&lut_bin_path).unwrap().len(), 17 * 17 * 17 * 16);
+    assert_eq!(r7["result"]["domain_min"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(r7["result"]["domain_max"], json!([1.0, 1.0, 1.0]));
+    assert_eq!(
+        fs::metadata(&lut_bin_path).unwrap().len(),
+        17 * 17 * 17 * 16
+    );
+
+    // Custom extended-domain 17^3 .cube preserves domain_min/domain_max verbatim
+    let custom_cube_path = dir.path().join("extended_domain.cube");
+    let custom_bin_path = dir.path().join("extended_domain.rgba32f");
+    let mut custom_lut = kroma_engine::lut::Lut3D::identity(17).unwrap();
+    custom_lut.domain_min = [-0.1, 0.0, 0.05];
+    custom_lut.domain_max = [1.2, 1.1, 1.0];
+    custom_lut
+        .write_cube_file(Some("Extended Domain"), &custom_cube_path)
+        .unwrap();
+    let r7b = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        702,
+        "export_look_texture",
+        json!({
+            "custom_cube_path": custom_cube_path,
+            "out_bin_path": custom_bin_path
+        }),
+    );
+    assert_eq!(r7b["ok"], true, "{r7b}");
+    assert_eq!(r7b["result"]["size"], 17);
+    let dmin = r7b["result"]["domain_min"].as_array().unwrap();
+    let dmax = r7b["result"]["domain_max"].as_array().unwrap();
+    assert!((dmin[0].as_f64().unwrap() - (-0.1)).abs() < 1e-5);
+    assert!((dmin[2].as_f64().unwrap() - 0.05).abs() < 1e-5);
+    assert!((dmax[0].as_f64().unwrap() - 1.2).abs() < 1e-5);
+    assert!((dmax[1].as_f64().unwrap() - 1.1).abs() < 1e-5);
 
     // 8. extract_style_ref
-    let r8 = send_rpc(&mut stdin, &mut stdout, 8, "extract_style_ref", json!({ "ref_image_path": ref_path }));
+    let r8 = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        8,
+        "extract_style_ref",
+        json!({ "ref_image_path": ref_path }),
+    );
     assert_eq!(r8["ok"], true, "{r8}");
     assert_eq!(
         r8["result"]["signature"]["recommended_look_ids"]
@@ -500,7 +582,7 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
         3
     );
 
-    // 9. fit_reference_transfer
+    // 9. fit_reference_transfer (including optional EXIF pass-through into Critic)
     let r9 = send_rpc(
         &mut stdin,
         &mut stdout,
@@ -511,11 +593,19 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
             "masks_dir": masks_dir,
             "ref_image_path": ref_path,
             "strength": 60.0,
-            "protect_skin": true
+            "protect_skin": true,
+            "exif": { "iso": 3200 }
         }),
     );
     assert_eq!(r9["ok"], true, "{r9}");
     assert!(r9["result"]["critic"]["score"].is_i64());
+    let r9_noise = r9["result"]["critic"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "shadow_noise")
+        .unwrap();
+    assert_eq!(r9_noise["before_value"], 3200.0);
 
     // Build rich EditRecipe v2 exercising all stages (including geometry + semantic local_ops + 3D LUT + grain)
     let mut recipe = EditRecipe::default();
@@ -577,8 +667,17 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     );
     assert_eq!(r10["ok"], true, "{r10}");
     assert!(sandbox_out.is_file());
-    assert_eq!(r10["result"]["region_after_stats"].as_array().unwrap().len(), 7);
-    assert_eq!(r10["result"]["critic"]["checks"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        r10["result"]["region_after_stats"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(
+        r10["result"]["critic"]["checks"].as_array().unwrap().len(),
+        6
+    );
 
     // 11. render_export (from ORIGINAL src_path with Orientation=6, Display P3 + preserve_exif=true)
     let r11 = send_rpc(
@@ -633,8 +732,14 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     );
     assert_eq!(r12["ok"], true, "{r12}");
     assert!(xmp_out.is_file());
-    assert!(!r12["result"]["mapped_sections"].as_array().unwrap().is_empty());
-    assert!(!r12["result"]["unmapped_notes"].as_array().unwrap().is_empty());
+    assert!(!r12["result"]["mapped_sections"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!r12["result"]["unmapped_notes"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     // 13. export_cube (33^3) and verify reloadability + custom_cube_path texture export
     let r13 = send_rpc(
@@ -715,7 +820,13 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
 
     // --- Resilience & Security Gates over persistent worker ---
     // Malicious decompression bomb rejected with E_LIMIT
-    let rbomb = send_rpc(&mut stdin, &mut stdout, 17, "analyze", json!({ "image_path": bomb_png }));
+    let rbomb = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        17,
+        "analyze",
+        json!({ "image_path": bomb_png }),
+    );
     assert_eq!(rbomb["ok"], false);
     assert_eq!(rbomb["error"]["code"], "E_LIMIT");
 
@@ -730,7 +841,11 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
 
     // Oversized > 2 MB single line rejected with E_LIMIT, worker stays alive!
     let huge_pad = "x".repeat(2 * 1024 * 1024 + 64);
-    writeln!(stdin, "{{\"id\":99,\"method\":\"ping\",\"pad\":\"{huge_pad}\"}}").unwrap();
+    writeln!(
+        stdin,
+        "{{\"id\":99,\"method\":\"ping\",\"pad\":\"{huge_pad}\"}}"
+    )
+    .unwrap();
     stdin.flush().unwrap();
     let mut limit_line = String::new();
     stdout.read_line(&mut limit_line).unwrap();

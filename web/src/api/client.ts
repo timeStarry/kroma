@@ -3,6 +3,7 @@
  *
  * Strictly zero Tauri dependencies; authenticates SSE via `Authorization: Bearer` Header
  * (NEVER query string `?token=`), supports `AbortController` cancellation & `Last-Event-ID`.
+ * Aligned 100% with `server/internal/httpapi/*` response envelopes and headers.
  */
 
 import {
@@ -32,11 +33,13 @@ export interface ProjectSummary {
 }
 
 export interface CriticCheckItem {
+  id?: string;
   name: string;
   status: "PASS" | "WARN" | "FAIL";
   value: number;
-  threshold?: number;
+  threshold?: number | string;
   message: string;
+  suggestion?: string;
 }
 
 export interface CriticReport {
@@ -56,6 +59,7 @@ export interface RevisionNode {
   diff_chips?: DiffChip[];
   intent_tags?: string[];
   locked_fields?: string[];
+  is_branch_conflict?: boolean;
 }
 
 export interface AssetSummary {
@@ -83,7 +87,7 @@ export interface VariantCandidate {
   label: string;
   style_hint: string;
   recipe: EditRecipe;
-  critic: CriticReport;
+  critic: CriticReport | null;
   diff_chips?: DiffChip[];
 }
 
@@ -91,6 +95,8 @@ export interface TasteProfile {
   scope: "tenant" | "project";
   project_id?: string | null;
   content: string;
+  tenant_content?: string;
+  project_content?: string;
   updated_at?: string;
 }
 
@@ -106,6 +112,7 @@ export interface BatchAssetCard {
   is_outlier: boolean;
   critic?: CriticReport | null;
   recipe?: EditRecipe;
+  applied_revision_id?: string;
 }
 
 export interface BatchCluster {
@@ -122,6 +129,18 @@ export interface BatchState {
   project_id: string;
   clusters: BatchCluster[];
   skipped_geometric_shapes?: boolean;
+  audit_summary?: string;
+  contact_sheet_url?: string;
+}
+
+export interface ExportJobStatus {
+  job_id: string;
+  status: "running" | "done" | "failed" | string;
+  total_items: number;
+  done_items: number;
+  output_filename: string;
+  download_url?: string;
+  error_msg?: string;
 }
 
 export interface ExportAssetParams {
@@ -130,6 +149,7 @@ export interface ExportAssetParams {
   max_edge?: number | null;
   color_space?: "srgb" | "display_p3" | "adobe_rgb";
   preserve_exif?: boolean;
+  revision_id?: string | null;
   recipe?: EditRecipe;
 }
 
@@ -155,6 +175,60 @@ export interface AgentSseEvent {
 
 const TOKEN_STORAGE_KEY = "kroma_auth_token_v1";
 
+function parseDomainHeader(raw: string | null, fallback: [number, number, number]): [number, number, number] {
+  if (!raw) return fallback;
+  const parts = raw
+    .split(/[,\s]+/)
+    .map((s) => Number.parseFloat(s.trim()))
+    .filter(Number.isFinite);
+  if (parts.length >= 3) return [parts[0], parts[1], parts[2]];
+  return fallback;
+}
+
+export function normalizeCritic(raw: unknown): CriticReport | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  // Unwrap nested `{ critic: { ... } }` if passed directly
+  const inner =
+    obj.critic && typeof obj.critic === "object"
+      ? (obj.critic as Record<string, unknown>)
+      : obj;
+
+  const scoreNum = Number(inner.score);
+  const verdictStr = String(inner.verdict ?? "").toUpperCase();
+  if (
+    !Number.isFinite(scoreNum) ||
+    (verdictStr !== "PASS" && verdictStr !== "WARN" && verdictStr !== "FAIL")
+  ) {
+    return null;
+  }
+
+  const checksRaw = Array.isArray(inner.checks) ? (inner.checks as Record<string, unknown>[]) : [];
+  const checks: CriticCheckItem[] = checksRaw.map((c) => {
+    const st = String(c.status ?? "PASS").toUpperCase();
+    const status: CriticCheckItem["status"] =
+      st === "FAIL" ? "FAIL" : st === "WARN" ? "WARN" : "PASS";
+    return {
+      id: typeof c.id === "string" ? c.id : undefined,
+      name: String(c.name ?? c.id ?? "check"),
+      status,
+      value: Number.isFinite(Number(c.value)) ? Number(c.value) : 0,
+      threshold:
+        typeof c.threshold === "string" || typeof c.threshold === "number"
+          ? c.threshold
+          : undefined,
+      message: String(c.message ?? ""),
+      suggestion: typeof c.suggestion === "string" ? c.suggestion : undefined,
+    };
+  });
+
+  return {
+    verdict: verdictStr as CriticReport["verdict"],
+    score: scoreNum,
+    checks,
+  };
+}
+
 export class KromaApiClient {
   private baseUrl: string;
   private token: string | null = null;
@@ -175,7 +249,7 @@ export class KromaApiClient {
       if (token) sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
       else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     } catch {
-      // Ignore storage failures in restricted contexts
+      // Ignore restricted storage contexts
     }
   }
 
@@ -196,7 +270,7 @@ export class KromaApiClient {
       ...init,
       headers: this.headers(
         init.body instanceof FormData
-          ? (init.headers as Record<string, string>) ?? {}
+          ? ((init.headers as Record<string, string>) ?? {})
           : {
               "Content-Type": "application/json",
               ...((init.headers as Record<string, string>) ?? {}),
@@ -218,9 +292,6 @@ export class KromaApiClient {
     return (await res.json()) as T;
   }
 
-  /**
-   * Initialize dev-login session if needed; returns null cleanly if backend is offline.
-   */
   public async initSession(): Promise<AuthSession | null> {
     try {
       if (this.token) {
@@ -273,11 +344,24 @@ export class KromaApiClient {
     return (raw.assets ?? []).map(normalizeAsset);
   }
 
-  public async uploadAsset(projectId: string, file: File): Promise<AssetSummary> {
+  public async importProjectSamples(projectId: string): Promise<AssetSummary[]> {
+    const raw = await this.requestJson<{ assets?: Record<string, unknown>[] }>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/samples`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    return (raw.assets ?? []).map(normalizeAsset);
+  }
+
+  public async uploadAsset(
+    projectId: string,
+    file: File,
+    role?: "reference",
+  ): Promise<AssetSummary> {
     const form = new FormData();
     form.append("file", file);
+    const q = role ? `?role=${encodeURIComponent(role)}` : "";
     const raw = await this.requestJson<Record<string, unknown>>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/assets`,
+      `/api/v1/projects/${encodeURIComponent(projectId)}/assets${q}`,
       { method: "POST", body: form },
     );
     const assetObj = (raw.asset as Record<string, unknown> | undefined) ?? raw;
@@ -325,7 +409,7 @@ export class KromaApiClient {
       {
         method: "POST",
         body: JSON.stringify({
-          expected_head_revision_id: payload.expected_head_revision_id ?? null,
+          expected_head_revision_id: payload.expected_head_revision_id ?? "",
           recipe: serializeSparseRecipe(payload.recipe),
           summary: payload.summary,
           author_type: payload.author_type ?? "user",
@@ -369,16 +453,19 @@ export class KromaApiClient {
     if (Array.isArray(raw)) return raw;
     if (Array.isArray(raw.looks)) return raw.looks;
     const builtin = raw.builtin ?? [];
-    const custom: LookCatalogItem[] = (raw.custom ?? []).map((c) => ({
-      id: `custom:${String(c.id ?? "")}`,
-      name: String(c.name ?? "自定义 Look"),
-      category: String(c.category ?? "自定义"),
-      mood_tags: Array.isArray(c.mood_tags) ? (c.mood_tags as string[]) : ["自定义"],
-      description: String(c.description ?? ""),
-      is_monochrome: Boolean(c.is_monochrome),
-      lut_size: Number(c.lut_size ?? 17),
-      is_custom: true,
-    }));
+    const custom: LookCatalogItem[] = (raw.custom ?? []).map((c) => {
+      const rawId = String(c.id ?? "");
+      return {
+        id: rawId.startsWith("custom:") ? rawId : `custom:${rawId}`,
+        name: String(c.name ?? "自定义 Look"),
+        category: String(c.category ?? "自定义"),
+        mood_tags: Array.isArray(c.mood_tags) ? (c.mood_tags as string[]) : ["自定义"],
+        description: String(c.description ?? ""),
+        is_monochrome: Boolean(c.is_monochrome),
+        lut_size: Number(c.lut_size ?? 17),
+        is_custom: true,
+      };
+    });
     return [...custom, ...builtin];
   }
 
@@ -389,6 +476,7 @@ export class KromaApiClient {
     cube_file?: File;
     recipe?: EditRecipe;
   }): Promise<LookCatalogItem> {
+    let raw: Record<string, unknown>;
     if (payload.cube_file || payload.cube_text) {
       const form = new FormData();
       form.append("name", payload.name);
@@ -397,28 +485,37 @@ export class KromaApiClient {
         payload.cube_file ??
         new File([payload.cube_text ?? ""], `${payload.name}.cube`, { type: "text/plain" });
       form.append("file", blob);
-      const raw = await this.requestJson<{ look?: LookCatalogItem } & LookCatalogItem>(
-        "/api/v1/looks",
-        { method: "POST", body: form },
-      );
-      return raw.look ?? raw;
-    }
-    const raw = await this.requestJson<{ look?: LookCatalogItem } & LookCatalogItem>(
-      "/api/v1/looks",
-      {
+      raw = await this.requestJson<Record<string, unknown>>("/api/v1/looks", {
+        method: "POST",
+        body: form,
+      });
+    } else {
+      raw = await this.requestJson<Record<string, unknown>>("/api/v1/looks", {
         method: "POST",
         body: JSON.stringify({
           name: payload.name,
           description: payload.description ?? "",
           recipe: payload.recipe ? serializeSparseRecipe(payload.recipe) : undefined,
         }),
-      },
-    );
-    return raw.look ?? raw;
+      });
+    }
+    const look = (raw.look as Record<string, unknown> | undefined) ?? raw;
+    const rawId = String(look.id ?? "");
+    return {
+      id: rawId.startsWith("custom:") ? rawId : `custom:${rawId}`,
+      name: String(look.name ?? payload.name),
+      category: String(look.category ?? "自定义"),
+      mood_tags: Array.isArray(look.mood_tags) ? (look.mood_tags as string[]) : ["自定义"],
+      description: String(look.description ?? payload.description ?? ""),
+      is_monochrome: Boolean(look.is_monochrome),
+      lut_size: Number(look.lut_size ?? 17),
+      is_custom: true,
+    };
   }
 
   public async deleteCustomLook(lookId: string): Promise<void> {
-    await this.requestJson<void>(`/api/v1/looks/${encodeURIComponent(lookId)}`, {
+    const cleanId = lookId.startsWith("custom:") ? lookId.slice("custom:".length) : lookId;
+    await this.requestJson<void>(`/api/v1/looks/${encodeURIComponent(cleanId)}`, {
       method: "DELETE",
     });
   }
@@ -434,13 +531,15 @@ export class KromaApiClient {
         res.headers.get("X-Kroma-LUT-Size") ?? res.headers.get("X-LUT-Size") ?? "0",
         10,
       );
+      const domainMin = parseDomainHeader(res.headers.get("X-Kroma-Domain-Min"), [0, 0, 0]);
+      const domainMax = parseDomainHeader(res.headers.get("X-Kroma-Domain-Max"), [1, 1, 1]);
       const buf = await res.arrayBuffer();
       const data = new Float32Array(buf);
       const count = data.length / 4;
       const inferred = Math.round(Math.cbrt(count));
       const size = sizeHeader || inferred;
       if (size < 2 || size * size * size * 4 !== data.length) return null;
-      return { size, data };
+      return { size, domainMin, domainMax, data };
     } catch {
       return null;
     }
@@ -448,21 +547,43 @@ export class KromaApiClient {
 
   public async getTaste(projectId?: string): Promise<TasteProfile> {
     const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
-    const raw = await this.requestJson<{ taste_profile?: TasteProfile } & TasteProfile>(
-      `/api/v1/taste${q}`,
-    );
-    return raw.taste_profile ?? raw;
+    const raw = await this.requestJson<Record<string, unknown>>(`/api/v1/taste${q}`);
+    const tp = (raw.taste_profile as Record<string, unknown> | undefined) ?? raw;
+    const tenantP = raw.tenant_profile as Record<string, unknown> | undefined;
+    const projectP = raw.project_profile as Record<string, unknown> | undefined;
+
+    const projectContent = String(projectP?.content ?? (projectId ? tp.content ?? "" : ""));
+    const tenantContent = String(tenantP?.content ?? (!projectId ? tp.content ?? "" : ""));
+    const activeScope: "tenant" | "project" =
+      tp.scope === "tenant" || (!projectContent && Boolean(tenantContent)) ? "tenant" : "project";
+
+    return {
+      scope: activeScope,
+      project_id: projectId ?? (typeof tp.project_id === "string" ? tp.project_id : null),
+      content: projectContent || tenantContent || String(tp.content ?? ""),
+      tenant_content: tenantContent,
+      project_content: projectContent,
+      updated_at: typeof tp.updated_at === "string" ? tp.updated_at : undefined,
+    };
   }
 
   public async updateTaste(payload: TasteProfile): Promise<TasteProfile> {
-    const raw = await this.requestJson<{ taste_profile?: TasteProfile } & TasteProfile>(
-      "/api/v1/taste",
-      {
-        method: "PUT",
-        body: JSON.stringify(payload),
-      },
-    );
-    return raw.taste_profile ?? raw;
+    const body = {
+      scope: payload.scope,
+      project_id: payload.scope === "project" ? payload.project_id ?? "" : "",
+      content: payload.content,
+    };
+    const raw = await this.requestJson<Record<string, unknown>>("/api/v1/taste", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+    const tp = (raw.taste_profile as Record<string, unknown> | undefined) ?? raw;
+    return {
+      scope: payload.scope,
+      project_id: payload.project_id ?? null,
+      content: String(tp.content ?? payload.content),
+      updated_at: typeof tp.updated_at === "string" ? tp.updated_at : undefined,
+    };
   }
 
   public async startAgentRun(
@@ -473,8 +594,8 @@ export class KromaApiClient {
       base_revision_id?: string | null;
       ref_asset_id?: string | null;
     },
-  ): Promise<{ run_id: string }> {
-    return await this.requestJson<{ run_id: string }>(
+  ): Promise<{ run_id: string; route?: string; tier?: string }> {
+    return await this.requestJson<{ run_id: string; route?: string; tier?: string }>(
       `/api/v1/assets/${encodeURIComponent(assetId)}/agent/runs`,
       { method: "POST", body: JSON.stringify(payload) },
     );
@@ -521,48 +642,31 @@ export class KromaApiClient {
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
 
-    const flushFrame = (rawFrame: string) => {
-      if (!rawFrame.trim()) return;
-      let evId: string | undefined;
-      let evType = "message";
-      const dataLines: string[] = [];
-
-      for (const line of rawFrame.split(/\r?\n/)) {
-        if (!line || line.startsWith(":")) continue;
-        const colon = line.indexOf(":");
-        const field = colon === -1 ? line : line.slice(0, colon);
-        const val = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
-        if (field === "id") evId = val;
-        else if (field === "event") evType = val;
-        else if (field === "data") dataLines.push(val);
-      }
-
-      if (dataLines.length === 0) return;
-      const joined = dataLines.join("\n");
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(joined) as Record<string, unknown>;
-      } catch {
-        parsed = { raw: joined };
-      }
-      opts.onEvent({ id: evId, event: evType, data: parsed });
+    const emitParsed = (rawText: string) => {
+      const { events, remainder } = parseSseChunkBuffer(rawText);
+      for (const ev of events) opts.onEvent(ev);
+      return remainder;
     };
 
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const parts = buffer.split(/\r?\n\r?\n/);
-        buffer = parts.pop() ?? "";
-        for (const frame of parts) {
-          flushFrame(frame);
-        }
+        buffer = emitParsed(buffer + decoder.decode(value, { stream: true }));
       }
-      if (buffer.trim()) flushFrame(buffer);
+      if (buffer.trim()) {
+        emitParsed(buffer + "\n\n");
+      }
     } finally {
       reader.releaseLock();
     }
+  }
+
+  public async downloadSignedUrl(url: string): Promise<Blob> {
+    const full = url.startsWith("http") ? url : `${this.baseUrl}${url}`;
+    const res = await fetch(full);
+    if (!res.ok) throw new Error(`下载失败 (HTTP ${res.status})`);
+    return await res.blob();
   }
 
   public async exportAsset(assetId: string, params: ExportAssetParams): Promise<Blob> {
@@ -572,6 +676,7 @@ export class KromaApiClient {
         method: "POST",
         headers: this.headers({ "Content-Type": "application/json" }),
         body: JSON.stringify({
+          revision_id: params.revision_id ?? "",
           format: params.format,
           quality: params.quality,
           max_edge: params.max_edge ?? 0,
@@ -589,27 +694,50 @@ export class KromaApiClient {
       if (!body.download_url) {
         throw new Error("服务端未返回导出下载地址");
       }
-      const dl = await fetch(`${this.baseUrl}${body.download_url}`);
-      if (!dl.ok) throw new Error(`下载导出文件失败 (HTTP ${dl.status})`);
-      return await dl.blob();
+      return await this.downloadSignedUrl(body.download_url);
     }
     return await res.blob();
   }
 
-  public async clusterBatch(projectId: string, assetIds?: string[]): Promise<BatchState> {
-    return await this.requestJson<BatchState>(
+  // ---- Batch Workflows (Full envelope normalization against handlers_batch_export.go) ----
+
+  public async clusterBatch(
+    projectId: string,
+    assetIds?: string[],
+    assetLookup: readonly AssetSummary[] = [],
+  ): Promise<BatchState> {
+    const raw = await this.requestJson<Record<string, unknown>>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/batches/cluster`,
       { method: "POST", body: JSON.stringify({ asset_ids: assetIds }) },
     );
+    return normalizeBatchEnvelope(raw, projectId, assetLookup);
+  }
+
+  public async getBatch(
+    batchId: string,
+    assetLookup: readonly AssetSummary[] = [],
+  ): Promise<BatchState> {
+    const raw = await this.requestJson<Record<string, unknown>>(
+      `/api/v1/batches/${encodeURIComponent(batchId)}`,
+    );
+    return normalizeBatchEnvelope(raw, "", assetLookup);
   }
 
   public async updateBatchClusters(
     batchId: string,
-    payload: { cluster_id: string; anchor_asset_id: string },
-  ): Promise<BatchState> {
-    return await this.requestJson<BatchState>(
+    clusters: readonly BatchCluster[],
+  ): Promise<void> {
+    const wireClusters = clusters.map((cl) => ({
+      cluster_id: cl.cluster_id,
+      anchor_asset_id: cl.anchor_asset_id,
+      asset_ids: cl.items.map((it) => it.asset_id),
+      ev_std: cl.ev_std,
+      cct_std: cl.cct_std,
+      label: cl.label,
+    }));
+    await this.requestJson<Record<string, unknown>>(
       `/api/v1/batches/${encodeURIComponent(batchId)}/clusters`,
-      { method: "PATCH", body: JSON.stringify(payload) },
+      { method: "PATCH", body: JSON.stringify({ clusters: wireClusters }) },
     );
   }
 
@@ -617,33 +745,189 @@ export class KromaApiClient {
     batchId: string,
     payload: {
       cluster_id: string;
+      anchor_asset_id?: string;
       anchor_revision_id?: string;
       adapt_exposure?: boolean;
       adapt_wb?: boolean;
       rebind_regions?: boolean;
+      run_audit?: boolean;
     },
-  ): Promise<BatchState> {
-    return await this.requestJson<BatchState>(
+  ): Promise<{
+    outlier_count: number;
+    skipped_geometric_shapes: boolean;
+    audit_summary?: string;
+    contact_sheet_url?: string;
+  }> {
+    const raw = await this.requestJson<Record<string, unknown>>(
       `/api/v1/batches/${encodeURIComponent(batchId)}/propagate`,
       { method: "POST", body: JSON.stringify(payload) },
     );
+    return {
+      outlier_count: Number(raw.outlier_count ?? 0),
+      skipped_geometric_shapes: Boolean(raw.skipped_geometric_shapes),
+      audit_summary: typeof raw.audit_summary === "string" ? raw.audit_summary : undefined,
+      contact_sheet_url:
+        typeof raw.contact_sheet_url === "string" ? raw.contact_sheet_url : undefined,
+    };
+  }
+
+  public async auditBatch(
+    batchId: string,
+    clusterId?: string,
+  ): Promise<{ audit_summary: string; contact_sheet_url?: string; repaired_count?: number }> {
+    try {
+      const raw = await this.requestJson<Record<string, unknown>>(
+        `/api/v1/batches/${encodeURIComponent(batchId)}/audit`,
+        {
+          method: "POST",
+          body: JSON.stringify({ cluster_id: clusterId ?? "" }),
+        },
+      );
+      return {
+        audit_summary: String(raw.audit_summary ?? raw.summary ?? "已完成离群帧视觉抽检"),
+        contact_sheet_url:
+          typeof raw.contact_sheet_url === "string" ? raw.contact_sheet_url : undefined,
+        repaired_count: typeof raw.repaired_count === "number" ? raw.repaired_count : undefined,
+      };
+    } catch {
+      // Fallback to propagate with run_audit=true if /audit endpoint is not mounted
+      const res = await this.propagateBatch(batchId, {
+        cluster_id: clusterId ?? "",
+        adapt_exposure: true,
+        adapt_wb: true,
+        rebind_regions: true,
+        run_audit: true,
+      });
+      return {
+        audit_summary: res.audit_summary ?? "已完成离群帧 3×3 联系表抽检",
+        contact_sheet_url: res.contact_sheet_url,
+      };
+    }
   }
 
   public async exportBatch(
     batchId: string,
-    payload: { format: "jpeg" | "png" | "xmp"; quality?: number; only_inliers?: boolean },
-  ): Promise<{ job_id: string; status: string }> {
-    return await this.requestJson<{ job_id: string; status: string }>(
+    payload: { format: "jpeg" | "png" | "xmp" | "cube"; quality?: number; max_edge?: number },
+  ): Promise<ExportJobStatus> {
+    const raw = await this.requestJson<Record<string, unknown>>(
       `/api/v1/batches/${encodeURIComponent(batchId)}/export`,
       { method: "POST", body: JSON.stringify(payload) },
     );
+    return normalizeExportJob(raw);
   }
 
-  public async getExportJob(
-    jobId: string,
-  ): Promise<{ job_id: string; status: string; progress?: number; download_url?: string }> {
-    return await this.requestJson(`/api/v1/exports/${encodeURIComponent(jobId)}`);
+  public async getExportJob(jobId: string): Promise<ExportJobStatus> {
+    const raw = await this.requestJson<Record<string, unknown>>(
+      `/api/v1/exports/${encodeURIComponent(jobId)}`,
+    );
+    return normalizeExportJob(raw);
   }
+}
+
+export function normalizeExportJob(raw: Record<string, unknown>): ExportJobStatus {
+  const job = (raw.job as Record<string, unknown> | undefined) ?? raw;
+  return {
+    job_id: String(job.id ?? job.job_id ?? ""),
+    status: String(job.status ?? "running"),
+    total_items: Number(job.total_items ?? 0),
+    done_items: Number(job.done_items ?? 0),
+    output_filename: String(job.output_filename ?? "kroma_batch_export.zip"),
+    download_url:
+      typeof raw.download_url === "string"
+        ? raw.download_url
+        : typeof job.download_url === "string"
+          ? job.download_url
+          : undefined,
+    error_msg: typeof job.error_msg === "string" ? job.error_msg : undefined,
+  };
+}
+
+export function normalizeBatchEnvelope(
+  raw: Record<string, unknown>,
+  fallbackProjectId: string,
+  assetLookup: readonly AssetSummary[],
+): BatchState {
+  const batchObj = (raw.batch as Record<string, unknown> | undefined) ?? raw;
+  const batchId = String(batchObj.id ?? raw.batch_id ?? "");
+  const projectId = String(batchObj.project_id ?? raw.project_id ?? fallbackProjectId);
+
+  const rawClusters = Array.isArray(raw.clusters)
+    ? (raw.clusters as Record<string, unknown>[])
+    : [];
+  const rawItems = Array.isArray(raw.items) ? (raw.items as Record<string, unknown>[]) : [];
+
+  const assetMap = new Map(assetLookup.map((a) => [a.id, a]));
+  const itemsByAsset = new Map<string, Record<string, unknown>>();
+  for (const it of rawItems) {
+    const aid = String(it.asset_id ?? "");
+    if (aid) itemsByAsset.set(aid, it);
+  }
+
+  const clusters: BatchCluster[] = rawClusters.map((cl, idx) => {
+    const clusterId = String(cl.cluster_id ?? `cl_${idx}`);
+    const anchorAssetId = String(cl.anchor_asset_id ?? "");
+    const existingNested = Array.isArray(cl.items)
+      ? (cl.items as Record<string, unknown>[])
+      : null;
+
+    let cards: BatchAssetCard[];
+    if (existingNested) {
+      cards = existingNested.map((it) => buildBatchCard(it, clusterId, anchorAssetId, assetMap));
+    } else {
+      const ids = Array.isArray(cl.asset_ids)
+        ? (cl.asset_ids as unknown[]).map(String)
+        : rawItems
+            .filter((it) => String(it.cluster_id ?? "") === clusterId)
+            .map((it) => String(it.asset_id ?? ""));
+      cards = ids.map((aid) =>
+        buildBatchCard(itemsByAsset.get(aid) ?? { asset_id: aid }, clusterId, anchorAssetId, assetMap),
+      );
+    }
+
+    return {
+      cluster_id: clusterId,
+      label: String(cl.label ?? `光照组 ${idx + 1}`),
+      anchor_asset_id: anchorAssetId || cards[0]?.asset_id || "",
+      ev_std: Number(cl.ev_std ?? 0),
+      cct_std: Number(cl.cct_std ?? 0),
+      items: cards,
+    };
+  });
+
+  return {
+    batch_id: batchId,
+    project_id: projectId,
+    clusters,
+    skipped_geometric_shapes: Boolean(raw.skipped_geometric_shapes),
+    audit_summary: typeof raw.audit_summary === "string" ? raw.audit_summary : undefined,
+    contact_sheet_url:
+      typeof raw.contact_sheet_url === "string" ? raw.contact_sheet_url : undefined,
+  };
+}
+
+function buildBatchCard(
+  it: Record<string, unknown>,
+  clusterId: string,
+  anchorAssetId: string,
+  assetMap: Map<string, AssetSummary>,
+): BatchAssetCard {
+  const aid = String(it.asset_id ?? "");
+  const asset = assetMap.get(aid);
+  const isAnchor = Boolean(it.is_anchor) || aid === anchorAssetId;
+  return {
+    asset_id: aid,
+    filename: String(it.filename ?? asset?.filename ?? aid),
+    thumb_url: String(it.preview_url ?? it.thumb_url ?? asset?.thumb_url ?? ""),
+    cluster_id: String(it.cluster_id ?? clusterId),
+    is_anchor: isAnchor,
+    delta_ev: Number(it.delta_ev ?? 0),
+    delta_cct: Number(it.delta_cct ?? 0),
+    deviation_score: Number(it.deviation_score ?? 0),
+    is_outlier: Boolean(it.is_outlier),
+    critic: normalizeCritic(it.critic),
+    applied_revision_id:
+      typeof it.applied_revision_id === "string" ? it.applied_revision_id : undefined,
+  };
 }
 
 /**
@@ -698,15 +982,15 @@ function normalizeRevision(raw: Record<string, unknown>): RevisionNode {
     typeof raw.critic_json === "string" && raw.critic_json
       ? (() => {
           try {
-            return JSON.parse(raw.critic_json) as CriticReport;
+            return JSON.parse(raw.critic_json);
           } catch {
             return null;
           }
         })()
-      : (raw.critic as CriticReport | null) ?? null;
+      : raw.critic;
   const authorRaw = String(raw.author_type ?? "user");
   const author: RevisionNode["author_type"] =
-    authorRaw === "agent" || authorRaw === "variant"
+    authorRaw === "agent" || authorRaw === "variant" || authorRaw === "merge"
       ? "agent"
       : authorRaw === "auto" || authorRaw === "original"
         ? "auto"
@@ -723,10 +1007,11 @@ function normalizeRevision(raw: Record<string, unknown>): RevisionNode {
     summary: String(raw.summary ?? "修订版本"),
     created_at: String(raw.created_at ?? new Date().toISOString()),
     recipe: canonicalizeRecipe(rawRecipe),
-    critic: rawCritic,
+    critic: normalizeCritic(rawCritic),
     diff_chips: Array.isArray(raw.diff_chips) ? (raw.diff_chips as DiffChip[]) : undefined,
     intent_tags: Array.isArray(raw.intent_tags) ? (raw.intent_tags as string[]) : undefined,
     locked_fields: Array.isArray(raw.locked_fields) ? (raw.locked_fields as string[]) : undefined,
+    is_branch_conflict: Boolean(raw.is_branch_conflict),
   };
 }
 

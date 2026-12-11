@@ -1,11 +1,10 @@
 /**
- * Right Grading Inspector Panel (`DESIGN.md` Sections 3 & 4)
- * - Live WebGL2 RGB + Luma Histogram
- * - Honest Dual-State Critic Badge (immediately switches to `本地微调中` + live clip telemetry on manual edit)
- * - Progressive disclosure accordions with Anti-AI-Overwrite Lock & Reset per section
- * - Curated 3D LUT Looks + custom .cube upload
- * - Semantic Local Masks (confidence badge, toggle, hover mask preview, per-layer lock)
- * - 3-Way 168px Color Wheels, Compact 8-Band OKLab HSL (8 dots + 3 sliders), 1:1 Tone Curve, Detail & Grain
+ * Right Grading Inspector Panel (`DESIGN.md` Sections 3 & 4 · R2 Hardened)
+ * - Disables all grading controls cleanly when no photo is loaded or Agent is running
+ * - Splits `grain` (胶片颗粒) into its own independent accordion with Lock, Modified dot & Reset
+ * - Canonical `local_ops:<id>` per-layer lock keys + full local target/adjust controls
+ * - Custom Look deletion button + Diff Chip cross-panel auto-switching (Wheel / HSL / LocalOp)
+ * - Honest Dual-State Critic Badge (reflects active Variant Critic during preview; neutral on manual edit)
  */
 import { createEffect, createSignal, For, onMount, Show } from "solid-js";
 import type { CriticReport } from "../api/client";
@@ -24,12 +23,13 @@ import {
 } from "../engine/recipe";
 import type { RegionMeta } from "../engine/samples";
 import type { HistogramTelemetry } from "../engine/webgl";
-import { ColorWheel } from "./ColorWheel";
+import { ColorWheel, type WheelZone } from "./ColorWheel";
 import { GradingSlider } from "./GradingSlider";
 import {
   AlertHexIcon,
   CheckCircleIcon,
   ChevronDownIcon,
+  CloseIcon,
   EyeIcon,
   LockIcon,
   PlusIcon,
@@ -41,16 +41,21 @@ import {
 import { ToneCurve } from "./ToneCurve";
 
 export interface GradingPanelProps {
+  hasAsset: boolean;
   recipe: EditRecipe;
   looks: readonly LookCatalogItem[];
   regions: readonly RegionMeta[];
   telemetry: HistogramTelemetry | null;
   critic: CriticReport | null;
+  previewingVariantLabel: string | null;
   isLocallyModified: boolean;
   lockedFields: readonly string[];
   agentRunning: boolean;
   openSections: ReadonlySet<GradingSectionId>;
   highlightControlId: string | null;
+  focusWheelZone: WheelZone | null;
+  focusHslBand: HslBandKey | null;
+  focusLocalOpId: string | null;
   degradedWebGL: boolean;
   onToggleSection: (section: GradingSectionId) => void;
   onChangeRecipe: (next: EditRecipe, coalesceKey?: string) => void;
@@ -60,6 +65,7 @@ export interface GradingPanelProps {
   onResetSection: (section: GradingSectionId) => void;
   onHoverRegionMask: (region: RegionKind | null) => void;
   onImportCustomCube: (file: File) => void;
+  onDeleteCustomLook: (lookId: string) => void;
 }
 
 function LiveHistogramCanvas(props: { telemetry: HistogramTelemetry | null }) {
@@ -80,7 +86,8 @@ function LiveHistogramCanvas(props: { telemetry: HistogramTelemetry | null }) {
 
     const styles = getComputedStyle(document.documentElement);
     const bg = styles.getPropertyValue("--kr-bg-inset").trim() || "#101010";
-    const grid = styles.getPropertyValue("--kr-border-subtle").trim() || "rgba(255,255,255,0.07)";
+    const grid =
+      styles.getPropertyValue("--kr-border-subtle").trim() || "rgba(255,255,255,0.07)";
     const cR = styles.getPropertyValue("--kr-hist-r").trim() || "rgba(214,92,92,0.5)";
     const cG = styles.getPropertyValue("--kr-hist-g").trim() || "rgba(98,188,124,0.5)";
     const cB = styles.getPropertyValue("--kr-hist-b").trim() || "rgba(94,146,218,0.5)";
@@ -89,7 +96,6 @@ function LiveHistogramCanvas(props: { telemetry: HistogramTelemetry | null }) {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    // Quarter zone ticks
     ctx.strokeStyle = grid;
     ctx.lineWidth = 1 * dpr;
     for (let i = 1; i < 4; i++) {
@@ -141,23 +147,42 @@ export function GradingPanel(props: GradingPanelProps) {
   const [expandedLocalId, setExpandedLocalId] = createSignal<string | null>(null);
   let cubeInputRef: HTMLInputElement | undefined;
 
-  const isLocked = (key: string) => props.lockedFields.includes(key);
-  const disabled = () => props.agentRunning;
+  // Cross-panel Diff Chip focus synchronization
+  createEffect(() => {
+    if (props.focusHslBand) setSelectedHslBand(props.focusHslBand);
+  });
+  createEffect(() => {
+    if (props.focusLocalOpId) setExpandedLocalId(props.focusLocalOpId);
+  });
+
+  const isLocked = (key: string) =>
+    props.lockedFields.includes(key) ||
+    (key.startsWith("local_ops:") &&
+      props.lockedFields.includes(`local:${key.slice("local_ops:".length)}`));
+
+  const disabled = () => !props.hasAsset || props.agentRunning;
 
   const patchRecipe = (mutator: (draft: EditRecipe) => void, coalesceKey?: string) => {
+    if (disabled()) return;
     const next = structuredClone(props.recipe);
     mutator(next);
     props.onChangeRecipe(next, coalesceKey);
   };
 
-  const addLocalLayer = (kind: "region" | "radial" | "linear" | "luma_range" | "color_range", region?: RegionKind, subtract?: RegionKind) => {
-    if (props.recipe.local_ops.length >= 8) return;
+  const addLocalLayer = (
+    kind: "region" | "radial" | "linear" | "luma_range" | "color_range",
+    region?: RegionKind,
+    subtract?: RegionKind,
+  ) => {
+    if (disabled() || props.recipe.local_ops.length >= 8) return;
     const id = `loc_${Date.now().toString(36)}`;
     let op: LocalOp;
     if (kind === "region" && region) {
       op = {
         id,
-        name: subtract ? `${REGION_LABELS[region]}去${REGION_LABELS[subtract]}` : `${REGION_LABELS[region]}蒙版`,
+        name: subtract
+          ? `${REGION_LABELS[region]}去${REGION_LABELS[subtract]}`
+          : `${REGION_LABELS[region]}蒙版`,
         enabled: true,
         opacity: 100,
         invert: false,
@@ -250,6 +275,7 @@ export function GradingPanel(props: GradingPanelProps) {
             type="button"
             class="kr-icon-btn kr-icon-btn-xs"
             classList={{ "is-locked": locked() }}
+            disabled={!props.hasAsset || props.agentRunning}
             title={locked() ? "已开启防 AI 覆写锁（手调不受限）" : "锁定此模块防 AI 覆写"}
             aria-label={locked() ? `解除${p.title}防 AI 覆写锁` : `锁定${p.title}防 AI 覆写`}
             aria-pressed={locked()}
@@ -279,9 +305,15 @@ export function GradingPanel(props: GradingPanelProps) {
     return found ? found.confidence : null;
   };
 
+  const validCritic = () => {
+    const c = props.critic;
+    if (!c || !Number.isFinite(c.score)) return null;
+    return c;
+  };
+
   return (
     <aside class="kr-panel kr-panel-right" aria-label="专业暗房调色参数">
-      {/* Live Histogram & Dual-State Critic Telemetry */}
+      {/* Live Histogram & Honest Dual-State Critic Telemetry */}
       <div class="kr-telemetry-box">
         <LiveHistogramCanvas telemetry={props.telemetry} />
 
@@ -304,7 +336,7 @@ export function GradingPanel(props: GradingPanelProps) {
 
         {/* Honest Dual-State Critic Badge */}
         <Show
-          when={!props.isLocallyModified && props.critic}
+          when={(props.previewingVariantLabel !== null || !props.isLocallyModified) && validCritic()}
           fallback={
             <div class="kr-critic-bar is-local">
               <div class="kr-critic-main">
@@ -350,6 +382,7 @@ export function GradingPanel(props: GradingPanelProps) {
                     <CheckCircleIcon size={14} />
                   </Show>
                   <span class="kr-num">
+                    {props.previewingVariantLabel ? `${props.previewingVariantLabel} · ` : ""}
                     Critic {Math.round(critic().score)} · {critic().verdict}
                   </span>
                 </span>
@@ -371,7 +404,7 @@ export function GradingPanel(props: GradingPanelProps) {
                         >
                           {chk.status}
                         </span>
-                        <span class="kr-check-msg">{chk.message}</span>
+                        <span class="kr-check-msg">{chk.message || chk.name}</span>
                         <span class="kr-num kr-muted">{chk.value.toFixed(1)}</span>
                       </div>
                     )}
@@ -418,25 +451,42 @@ export function GradingPanel(props: GradingPanelProps) {
                 </button>
                 <For each={props.looks}>
                   {(item) => (
-                    <button
-                      type="button"
-                      class="kr-look-card"
+                    <div
+                      class="kr-look-card-wrap"
                       classList={{ "is-active": props.recipe.look.look_id === item.id }}
-                      disabled={disabled()}
-                      title={item.description}
-                      onClick={() => {
-                        patchRecipe((d) => {
-                          d.look.look_id = item.id;
-                          if (d.look.strength === 0) d.look.strength = 85;
-                        });
-                        props.onCommitManualEdit();
-                      }}
                     >
-                      <span class="kr-look-name">{item.name}</span>
-                      <span class="kr-look-cat">
-                        {item.is_monochrome ? "黑白" : item.category}
-                      </span>
-                    </button>
+                      <button
+                        type="button"
+                        class="kr-look-card"
+                        classList={{ "is-active": props.recipe.look.look_id === item.id }}
+                        disabled={disabled()}
+                        title={item.description}
+                        onClick={() => {
+                          patchRecipe((d) => {
+                            d.look.look_id = item.id;
+                            if (d.look.strength === 0) d.look.strength = 85;
+                          });
+                          props.onCommitManualEdit();
+                        }}
+                      >
+                        <span class="kr-look-name kr-truncate">{item.name}</span>
+                        <span class="kr-look-cat">
+                          {item.is_monochrome ? "黑白" : item.category}
+                        </span>
+                      </button>
+                      <Show when={item.is_custom}>
+                        <button
+                          type="button"
+                          class="kr-look-del-btn"
+                          disabled={disabled()}
+                          title={`删除自定义 Look：${item.name}`}
+                          aria-label={`删除自定义 Look ${item.name}`}
+                          onClick={() => props.onDeleteCustomLook(item.id)}
+                        >
+                          <CloseIcon size={11} />
+                        </button>
+                      </Show>
+                    </div>
                   )}
                 </For>
               </div>
@@ -652,7 +702,7 @@ export function GradingPanel(props: GradingPanelProps) {
           </Show>
         </section>
 
-        {/* 4. Presence (256px Pyramid Clarity & Dehaze) */}
+        {/* 4. Presence */}
         <section class="kr-acc-section">
           <SectionHeader id="presence" title="质感层次" />
           <Show when={props.openSections.has("presence")}>
@@ -709,26 +759,28 @@ export function GradingPanel(props: GradingPanelProps) {
                 </button>
               </div>
 
-              <Show when={addLocalMenuOpen()}>
+              <Show when={addLocalMenuOpen() && !disabled()}>
                 <div class="kr-local-picker">
                   <div class="kr-local-picker-group">语义区域（Guided Filter）</div>
                   <div class="kr-pill-wrap">
-                    {(["sky", "skin", "subject", "foliage", "background", "highlights_zone", "shadows_zone"] as const).map(
-                      (reg) => (
-                        <button
-                          type="button"
-                          class="kr-chip-btn"
-                          onMouseEnter={() => props.onHoverRegionMask(reg)}
-                          onMouseLeave={() => props.onHoverRegionMask(null)}
-                          onClick={() => addLocalLayer("region", reg)}
-                        >
-                          {REGION_LABELS[reg]}
-                        </button>
-                      ),
-                    )}
+                    {(
+                      ["sky", "skin", "subject", "foliage", "background", "highlights_zone", "shadows_zone"] as const
+                    ).map((reg) => (
+                      <button
+                        type="button"
+                        class="kr-chip-btn"
+                        disabled={disabled()}
+                        onMouseEnter={() => props.onHoverRegionMask(reg)}
+                        onMouseLeave={() => props.onHoverRegionMask(null)}
+                        onClick={() => addLocalLayer("region", reg)}
+                      >
+                        {REGION_LABELS[reg]}
+                      </button>
+                    ))}
                     <button
                       type="button"
                       class="kr-chip-btn"
+                      disabled={disabled()}
                       onClick={() => addLocalLayer("region", "subject", "skin")}
                     >
                       主体去肤
@@ -736,16 +788,36 @@ export function GradingPanel(props: GradingPanelProps) {
                   </div>
                   <div class="kr-local-picker-group">参数光效与范围</div>
                   <div class="kr-pill-wrap">
-                    <button type="button" class="kr-chip-btn" onClick={() => addLocalLayer("radial")}>
+                    <button
+                      type="button"
+                      class="kr-chip-btn"
+                      disabled={disabled()}
+                      onClick={() => addLocalLayer("radial")}
+                    >
                       径向光
                     </button>
-                    <button type="button" class="kr-chip-btn" onClick={() => addLocalLayer("linear")}>
+                    <button
+                      type="button"
+                      class="kr-chip-btn"
+                      disabled={disabled()}
+                      onClick={() => addLocalLayer("linear")}
+                    >
                       线性渐变
                     </button>
-                    <button type="button" class="kr-chip-btn" onClick={() => addLocalLayer("luma_range")}>
+                    <button
+                      type="button"
+                      class="kr-chip-btn"
+                      disabled={disabled()}
+                      onClick={() => addLocalLayer("luma_range")}
+                    >
                       亮度范围
                     </button>
-                    <button type="button" class="kr-chip-btn" onClick={() => addLocalLayer("color_range")}>
+                    <button
+                      type="button"
+                      class="kr-chip-btn"
+                      disabled={disabled()}
+                      onClick={() => addLocalLayer("color_range")}
+                    >
                       色彩范围
                     </button>
                   </div>
@@ -754,14 +826,18 @@ export function GradingPanel(props: GradingPanelProps) {
 
               <Show
                 when={props.recipe.local_ops.length > 0}
-                fallback={<div class="kr-empty-hint">暂无局部调整层（运行于 3D LUT 之前，保护线性高光）</div>}
+                fallback={
+                  <div class="kr-empty-hint">
+                    暂无局部调整层（运行于 3D LUT 之前，保护线性高光）
+                  </div>
+                }
               >
                 <div class="kr-local-list">
                   <For each={props.recipe.local_ops}>
                     {(op, idx) => {
                       const reg = () => (op.target.kind === "region" ? op.target.region : null);
                       const conf = () => (reg() ? regionConfidence(reg()!) : null);
-                      const lockK = () => `local:${op.id}`;
+                      const lockK = () => `local_ops:${op.id}`;
                       const isOpen = () => expandedLocalId() === op.id;
 
                       return (
@@ -801,6 +877,7 @@ export function GradingPanel(props: GradingPanelProps) {
                                 type="button"
                                 class="kr-icon-btn kr-icon-btn-xs"
                                 classList={{ "is-active": op.enabled }}
+                                disabled={disabled()}
                                 title={op.enabled ? "禁用此层" : "启用此层"}
                                 aria-label={op.enabled ? `禁用${op.name}` : `启用${op.name}`}
                                 onClick={() => {
@@ -816,6 +893,7 @@ export function GradingPanel(props: GradingPanelProps) {
                                 type="button"
                                 class="kr-icon-btn kr-icon-btn-xs"
                                 classList={{ "is-locked": isLocked(lockK()) }}
+                                disabled={disabled()}
                                 title="防 AI 覆写锁"
                                 aria-label={`锁定${op.name}防 AI 覆写`}
                                 onClick={() => props.onToggleLock(lockK())}
@@ -827,6 +905,7 @@ export function GradingPanel(props: GradingPanelProps) {
                               <button
                                 type="button"
                                 class="kr-icon-btn kr-icon-btn-xs"
+                                disabled={disabled()}
                                 title="删除此局部层"
                                 aria-label={`删除${op.name}`}
                                 onClick={() => {
@@ -848,6 +927,7 @@ export function GradingPanel(props: GradingPanelProps) {
                                   type="button"
                                   class="kr-chip-btn"
                                   classList={{ "is-active": op.invert }}
+                                  disabled={disabled()}
                                   onClick={() => {
                                     patchRecipe((d) => {
                                       d.local_ops[idx()].invert = !d.local_ops[idx()].invert;
@@ -857,12 +937,275 @@ export function GradingPanel(props: GradingPanelProps) {
                                 >
                                   反选蒙版
                                 </button>
-                                <span class="kr-muted kr-num">
+                                <span class="kr-muted">
                                   {op.target.kind === "region"
-                                    ? `区域: ${REGION_LABELS[op.target.region]}`
-                                    : op.target.kind}
+                                    ? `区域：${REGION_LABELS[op.target.region]}`
+                                    : op.target.kind === "radial"
+                                      ? "径向光效"
+                                      : op.target.kind === "linear"
+                                        ? "线性渐变"
+                                        : op.target.kind === "luma_range"
+                                          ? "亮度范围"
+                                          : "色彩范围"}
                                 </span>
                               </div>
+
+                              {/* Target Geometry / Feather Controls */}
+                              <Show when={op.target.kind === "region"}>
+                                <GradingSlider
+                                  label="边缘羽化"
+                                  value={op.target.kind === "region" ? op.target.feather * 100 : 20}
+                                  defaultValue={20}
+                                  min={0}
+                                  max={100}
+                                  step={1}
+                                  unit="%"
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "region") t.feather = v / 100;
+                                    }, `local.${op.id}.feather`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                              </Show>
+
+                              <Show when={op.target.kind === "radial"}>
+                                <GradingSlider
+                                  label="中心 X"
+                                  value={op.target.kind === "radial" ? op.target.cx : 0.5}
+                                  defaultValue={0.5}
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "radial") t.cx = v;
+                                    }, `local.${op.id}.cx`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                                <GradingSlider
+                                  label="中心 Y"
+                                  value={op.target.kind === "radial" ? op.target.cy : 0.45}
+                                  defaultValue={0.45}
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "radial") t.cy = v;
+                                    }, `local.${op.id}.cy`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                                <GradingSlider
+                                  label="水平半径"
+                                  value={op.target.kind === "radial" ? op.target.rx : 0.35}
+                                  defaultValue={0.35}
+                                  min={0.05}
+                                  max={1.2}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "radial") t.rx = v;
+                                    }, `local.${op.id}.rx`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                                <GradingSlider
+                                  label="垂直半径"
+                                  value={op.target.kind === "radial" ? op.target.ry : 0.35}
+                                  defaultValue={0.35}
+                                  min={0.05}
+                                  max={1.2}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "radial") t.ry = v;
+                                    }, `local.${op.id}.ry`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                                <GradingSlider
+                                  label="径向羽化"
+                                  value={op.target.kind === "radial" ? op.target.feather : 55}
+                                  defaultValue={55}
+                                  min={0}
+                                  max={100}
+                                  step={1}
+                                  unit="%"
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "radial") t.feather = v;
+                                    }, `local.${op.id}.rfeather`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                              </Show>
+
+                              <Show when={op.target.kind === "linear"}>
+                                <GradingSlider
+                                  label="起点位置"
+                                  value={op.target.kind === "linear" ? op.target.y0 : 0}
+                                  defaultValue={0}
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "linear") t.y0 = v;
+                                    }, `local.${op.id}.y0`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                                <GradingSlider
+                                  label="衰减终点"
+                                  value={op.target.kind === "linear" ? op.target.y1 : 0.55}
+                                  defaultValue={0.55}
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "linear") t.y1 = v;
+                                    }, `local.${op.id}.y1`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                              </Show>
+
+                              <Show when={op.target.kind === "luma_range"}>
+                                <GradingSlider
+                                  label="亮度下限"
+                                  value={op.target.kind === "luma_range" ? op.target.min : 0.55}
+                                  defaultValue={0.55}
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "luma_range") t.min = Math.min(v, t.max);
+                                    }, `local.${op.id}.lmin`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                                <GradingSlider
+                                  label="亮度上限"
+                                  value={op.target.kind === "luma_range" ? op.target.max : 1.0}
+                                  defaultValue={1.0}
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "luma_range") t.max = Math.max(v, t.min);
+                                    }, `local.${op.id}.lmax`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                                <GradingSlider
+                                  label="过渡羽化"
+                                  value={op.target.kind === "luma_range" ? op.target.feather : 0.15}
+                                  defaultValue={0.15}
+                                  min={0}
+                                  max={0.5}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "luma_range") t.feather = v;
+                                    }, `local.${op.id}.lf`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                              </Show>
+
+                              <Show when={op.target.kind === "color_range"}>
+                                <GradingSlider
+                                  label="目标色相"
+                                  value={op.target.kind === "color_range" ? op.target.hue : 215}
+                                  defaultValue={215}
+                                  min={0}
+                                  max={359}
+                                  step={1}
+                                  unit="°"
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "color_range") t.hue = v;
+                                    }, `local.${op.id}.chue`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                                <GradingSlider
+                                  label="色相容差"
+                                  value={op.target.kind === "color_range" ? op.target.hue_width : 45}
+                                  defaultValue={45}
+                                  min={5}
+                                  max={180}
+                                  step={1}
+                                  unit="°"
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "color_range") t.hue_width = v;
+                                    }, `local.${op.id}.cw`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                                <GradingSlider
+                                  label="最低饱和"
+                                  value={op.target.kind === "color_range" ? op.target.min_sat : 0.04}
+                                  defaultValue={0.04}
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  precision={2}
+                                  disabled={disabled()}
+                                  onChange={(v) =>
+                                    patchRecipe((d) => {
+                                      const t = d.local_ops[idx()].target;
+                                      if (t.kind === "color_range") t.min_sat = v;
+                                    }, `local.${op.id}.csat`)
+                                  }
+                                  onCommit={props.onCommitManualEdit}
+                                />
+                              </Show>
+
+                              <div class="kr-sub-divider" />
+
                               <GradingSlider
                                 label="不透明度"
                                 value={op.opacity}
@@ -893,6 +1236,21 @@ export function GradingPanel(props: GradingPanelProps) {
                                   patchRecipe((d) => {
                                     d.local_ops[idx()].adjust.exposure = v;
                                   }, `local.${op.id}.exp`)
+                                }
+                                onCommit={props.onCommitManualEdit}
+                              />
+                              <GradingSlider
+                                label="局部对比"
+                                value={op.adjust.contrast}
+                                defaultValue={0}
+                                min={-100}
+                                max={100}
+                                step={1}
+                                disabled={disabled()}
+                                onChange={(v) =>
+                                  patchRecipe((d) => {
+                                    d.local_ops[idx()].adjust.contrast = v;
+                                  }, `local.${op.id}.con`)
                                 }
                                 onCommit={props.onCommitManualEdit}
                               />
@@ -939,6 +1297,22 @@ export function GradingPanel(props: GradingPanelProps) {
                                   patchRecipe((d) => {
                                     d.local_ops[idx()].adjust.temp = v;
                                   }, `local.${op.id}.temp`)
+                                }
+                                onCommit={props.onCommitManualEdit}
+                              />
+                              <GradingSlider
+                                label="局部色调"
+                                value={op.adjust.tint}
+                                defaultValue={0}
+                                min={-100}
+                                max={100}
+                                step={1}
+                                variant="tint"
+                                disabled={disabled()}
+                                onChange={(v) =>
+                                  patchRecipe((d) => {
+                                    d.local_ops[idx()].adjust.tint = v;
+                                  }, `local.${op.id}.tint`)
                                 }
                                 onCommit={props.onCommitManualEdit}
                               />
@@ -993,6 +1367,7 @@ export function GradingPanel(props: GradingPanelProps) {
                 value={props.recipe.color_grading}
                 disabled={disabled()}
                 highlightControlId={props.highlightControlId}
+                focusZone={props.focusWheelZone}
                 onChange={(cg) =>
                   patchRecipe((d) => {
                     d.color_grading = cg;
@@ -1004,7 +1379,7 @@ export function GradingPanel(props: GradingPanelProps) {
           </Show>
         </section>
 
-        {/* 7. Compact 8-Band OKLab HSL (8 dots + 3 shared sliders) */}
+        {/* 7. Compact 8-Band OKLab HSL */}
         <section class="kr-acc-section">
           <SectionHeader id="hsl" title="分色 HSL" />
           <Show when={props.openSections.has("hsl")}>
@@ -1147,9 +1522,9 @@ export function GradingPanel(props: GradingPanelProps) {
           </Show>
         </section>
 
-        {/* 10. Detail & Film Grain */}
+        {/* 10. Detail (Sharpness & Denoise) */}
         <section class="kr-acc-section">
-          <SectionHeader id="detail" title="细节与颗粒" />
+          <SectionHeader id="detail" title="细节与降噪" />
           <Show when={props.openSections.has("detail")}>
             <div class="kr-acc-body kr-slider-stack">
               <GradingSlider
@@ -1198,10 +1573,18 @@ export function GradingPanel(props: GradingPanelProps) {
                 onChange={(v) => patchRecipe((d) => { d.detail.denoise_chroma = v; }, "detail.dnc")}
                 onCommit={props.onCommitManualEdit}
               />
-              <div class="kr-sub-divider" />
+            </div>
+          </Show>
+        </section>
+
+        {/* 11. Independent Film Grain Section (`grain`) */}
+        <section class="kr-acc-section">
+          <SectionHeader id="grain" title="胶片颗粒" />
+          <Show when={props.openSections.has("grain")}>
+            <div class="kr-acc-body kr-slider-stack">
               <GradingSlider
                 id="ctrl-grain-amount"
-                label="胶片颗粒"
+                label="颗粒强度"
                 value={props.recipe.grain.amount}
                 defaultValue={0}
                 min={0}
@@ -1238,7 +1621,7 @@ export function GradingPanel(props: GradingPanelProps) {
           </Show>
         </section>
 
-        {/* Bottom Reset All button */}
+        {/* Bottom Reset All button (Shift+R) */}
         <div class="kr-panel-footer-reset">
           <button
             type="button"
@@ -1250,7 +1633,7 @@ export function GradingPanel(props: GradingPanelProps) {
             }}
           >
             <ResetIcon size={13} />
-            <span>全部参数复位 (R)</span>
+            <span>全部参数复位 (Shift+R)</span>
           </button>
         </div>
       </div>

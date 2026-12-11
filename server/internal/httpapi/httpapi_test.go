@@ -387,3 +387,166 @@ func TestBatchClusterPropagateAsyncZIPExportAndOptimisticConflict(t *testing.T) 
 		t.Fatalf("failed to fetch exported ZIP via signed HMAC URL: %d len=%d", rrZip.Code, rrZip.Body.Len())
 	}
 }
+
+func TestRound2SecurityAndContractFixes(t *testing.T) {
+	env := newAPITestEnv(t)
+	tok := env.devLogin(t, "ten_r2", "r2@studio.local")
+
+	// 1. /api/v1/me returns top-level user_id/tenant_id/email AND CORS headers on non-OPTIONS
+	reqMe := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+	reqMe.Header.Set("Authorization", "Bearer "+tok)
+	rrMe := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrMe, reqMe)
+	if rrMe.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("expected CORS header on GET response")
+	}
+	var meBody map[string]any
+	_ = json.Unmarshal(rrMe.Body.Bytes(), &meBody)
+	if meBody["tenant_id"] != "ten_r2" || meBody["user_id"] == "" {
+		t.Fatalf("expected flat tenant_id & user_id in /me, got %+v", meBody)
+	}
+
+	// 2. Look texture exposes X-Kroma-Domain-Min / Max headers
+	reqTex := httptest.NewRequest(http.MethodGet, "/api/v1/looks/fuji_classic_neg/texture", nil)
+	reqTex.Header.Set("Authorization", "Bearer "+tok)
+	rrTex := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrTex, reqTex)
+	if rrTex.Code != http.StatusOK || rrTex.Header().Get("X-Kroma-Domain-Min") == "" || rrTex.Header().Get("X-Kroma-Domain-Max") == "" {
+		t.Fatalf("expected domain headers on look texture: code=%d min=%q max=%q",
+			rrTex.Code, rrTex.Header().Get("X-Kroma-Domain-Min"), rrTex.Header().Get("X-Kroma-Domain-Max"))
+	}
+
+	// 3. Delete custom look trims optional "custom:" prefix
+	reqCreateLk := httptest.NewRequest(http.MethodPost, "/api/v1/looks", strings.NewReader(`{"name":"Test Look","recipe":{"version":2}}`))
+	reqCreateLk.Header.Set("Authorization", "Bearer "+tok)
+	rrCreateLk := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrCreateLk, reqCreateLk)
+	var lkResp struct {
+		Look struct{ ID string `json:"id"` } `json:"look"`
+	}
+	_ = json.Unmarshal(rrCreateLk.Body.Bytes(), &lkResp)
+	reqDelLk := httptest.NewRequest(http.MethodDelete, "/api/v1/looks/custom:"+lkResp.Look.ID, nil)
+	reqDelLk.Header.Set("Authorization", "Bearer "+tok)
+	rrDelLk := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrDelLk, reqDelLk)
+	if rrDelLk.Code != http.StatusOK {
+		t.Fatalf("expected DELETE /looks/custom:<id> to succeed, got %d %s", rrDelLk.Code, rrDelLk.Body.String())
+	}
+
+	// 4. Batch export rejects invalid format traversal with 400
+	reqP := httptest.NewRequest(http.MethodPost, "/api/v1/projects", strings.NewReader(`{"name":"Sec Proj"}`))
+	reqP.Header.Set("Authorization", "Bearer "+tok)
+	rrP := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrP, reqP)
+	var pr struct{ Project struct{ ID string `json:"id"` } `json:"project"` }
+	_ = json.Unmarshal(rrP.Body.Bytes(), &pr)
+
+	reqS := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+pr.Project.ID+"/samples", nil)
+	reqS.Header.Set("Authorization", "Bearer "+tok)
+	rrS := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrS, reqS)
+
+	reqCl := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+pr.Project.ID+"/batches/cluster", strings.NewReader(`{}`))
+	reqCl.Header.Set("Authorization", "Bearer "+tok)
+	rrCl := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrCl, reqCl)
+	var bat struct {
+		BatchID  string `json:"batch_id"`
+		Clusters []struct {
+			ClusterID string   `json:"cluster_id"`
+			AssetIDs  []string `json:"asset_ids"`
+		} `json:"clusters"`
+	}
+	_ = json.Unmarshal(rrCl.Body.Bytes(), &bat)
+
+	reqBadFmt := httptest.NewRequest(http.MethodPost, "/api/v1/batches/"+bat.BatchID+"/export", strings.NewReader(`{"format":"../../evil"}`))
+	reqBadFmt.Header.Set("Authorization", "Bearer "+tok)
+	rrBadFmt := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrBadFmt, reqBadFmt)
+	if rrBadFmt.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid batch export format traversal, got %d", rrBadFmt.Code)
+	}
+
+	// 5. PATCH /batches/{id}/clusters supports single-cluster anchor update without nulling clusters_json!
+	if len(bat.Clusters) > 0 && len(bat.Clusters[0].AssetIDs) > 1 {
+		newAnchor := bat.Clusters[0].AssetIDs[1]
+		reqPatch := httptest.NewRequest(http.MethodPatch, "/api/v1/batches/"+bat.BatchID+"/clusters",
+			strings.NewReader(`{"cluster_id":"`+bat.Clusters[0].ClusterID+`","anchor_asset_id":"`+newAnchor+`"}`))
+		reqPatch.Header.Set("Authorization", "Bearer "+tok)
+		rrPatch := httptest.NewRecorder()
+		env.pubHandler.ServeHTTP(rrPatch, reqPatch)
+		if rrPatch.Code != http.StatusOK || !strings.Contains(rrPatch.Body.String(), newAnchor) {
+			t.Fatalf("single-cluster PATCH failed: %d %s", rrPatch.Code, rrPatch.Body.String())
+		}
+	}
+
+	// 6. sanitizeFilenameBase strips path traversal
+	if got := sanitizeFilenameBase(`../../etc\passwd.jpg`); strings.Contains(got, "..") || strings.Contains(got, "/") || strings.Contains(got, `\`) {
+		t.Fatalf("sanitizeFilenameBase failed to strip traversal: %q", got)
+	}
+
+	// 7. POST /api/v1/batches/{id}/audit executes structured Tier-2 outlier auto-repair!
+	env.mockLLM.Handler = func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+		return &llm.ChatResponse{
+			Model:   "gpt-5.4",
+			Content: `[{"index":1,"delta_ev":0.25,"delta_temp":-150,"delta_tint":2,"reason":"微提曝光校正偏暖"}]`,
+			Usage:   llm.Usage{PromptTokens: 400, CompletionTokens: 60},
+		}, nil
+	}
+	reqAudit := httptest.NewRequest(http.MethodPost, "/api/v1/batches/"+bat.BatchID+"/audit", strings.NewReader(`{}`))
+	reqAudit.Header.Set("Authorization", "Bearer "+tok)
+	rrAudit := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrAudit, reqAudit)
+	if rrAudit.Code != http.StatusOK || !strings.Contains(rrAudit.Body.String(), `"applied":true`) {
+		t.Fatalf("batch audit auto-repair failed: %d %s", rrAudit.Code, rrAudit.Body.String())
+	}
+
+	// 8. Upload with ?role=reference MUST NOT pollute project asset list!
+	var refBuf bytes.Buffer
+	mw := multipart.NewWriter(&refBuf)
+	fw, _ := mw.CreateFormFile("file", "ref_movie.jpg")
+	_, _ = fw.Write(generateSampleScene("street"))
+	_ = mw.Close()
+	reqRef := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+pr.Project.ID+"/assets?role=reference", &refBuf)
+	reqRef.Header.Set("Authorization", "Bearer "+tok)
+	reqRef.Header.Set("Content-Type", mw.FormDataContentType())
+	rrRef := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrRef, reqRef)
+	if rrRef.Code != http.StatusCreated || !strings.Contains(rrRef.Body.String(), `"asset_role":"reference"`) {
+		t.Fatalf("reference upload failed: %d %s", rrRef.Code, rrRef.Body.String())
+	}
+	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+pr.Project.ID+"/assets", nil)
+	reqList.Header.Set("Authorization", "Bearer "+tok)
+	rrList := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrList, reqList)
+	var listResp struct {
+		Assets []struct{ Filename string `json:"filename"` } `json:"assets"`
+	}
+	_ = json.Unmarshal(rrList.Body.Bytes(), &listResp)
+	for _, a := range listResp.Assets {
+		if a.Filename == "ref_movie.jpg" {
+			t.Fatalf("reference asset leaked into ListProjectAssets!")
+		}
+	}
+
+	// 9. Batch export with only_inliers=true skips outlier items cleanly
+	_, items, _ := env.st.GetBatch(context.Background(), "ten_r2", bat.BatchID)
+	if len(items) >= 2 {
+		items[0].IsOutlier = true
+		_ = env.st.UpdateBatchItemPropagation(context.Background(), "ten_r2", bat.BatchID, items[0])
+		reqInliers := httptest.NewRequest(http.MethodPost, "/api/v1/batches/"+bat.BatchID+"/export", strings.NewReader(`{"format":"xmp","only_inliers":true}`))
+		reqInliers.Header.Set("Authorization", "Bearer "+tok)
+		rrInliers := httptest.NewRecorder()
+		env.pubHandler.ServeHTTP(rrInliers, reqInliers)
+		if rrInliers.Code != http.StatusAccepted {
+			t.Fatalf("only_inliers batch export start failed: %d %s", rrInliers.Code, rrInliers.Body.String())
+		}
+		var inJob struct {
+			Job struct{ TotalItems int `json:"total_items"` } `json:"job"`
+		}
+		_ = json.Unmarshal(rrInliers.Body.Bytes(), &inJob)
+		if inJob.Job.TotalItems != len(items)-1 {
+			t.Fatalf("expected only_inliers total_items=%d, got %d", len(items)-1, inJob.Job.TotalItems)
+		}
+	}
+}

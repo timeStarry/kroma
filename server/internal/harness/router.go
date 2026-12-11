@@ -46,12 +46,13 @@ func BudgetForRoute(route string) Budget {
 
 // RuleAction describes a Tier 0a deterministic local edit executed with 0 LLM tokens.
 type RuleAction struct {
-	Kind       string  `json:"kind"` // undo | reset | remove_grain | set_look | single_axis
-	Field      string  `json:"field,omitempty"`
-	OpMode     string  `json:"op_mode,omitempty"` // patch | delta
-	FloatVal   float64 `json:"float_val,omitempty"`
-	StringVal  string  `json:"string_val,omitempty"`
-	Summary    string  `json:"summary"`
+	Kind      string  `json:"kind"` // undo | reset | rollback_version | remove_grain | remove_look | set_look | set_crop | rotate_90 | single_axis
+	Field     string  `json:"field,omitempty"`
+	OpMode    string  `json:"op_mode,omitempty"` // patch | delta
+	FloatVal  float64 `json:"float_val,omitempty"`
+	IntVal    int     `json:"int_val,omitempty"`
+	StringVal string  `json:"string_val,omitempty"`
+	Summary   string  `json:"summary"`
 }
 
 // RouteDecision captures the 4-tier routing decision and deterministic metadata.
@@ -91,27 +92,34 @@ var (
 	fastDeltaRegex = regexp.MustCompile(`(?i)(天空|肤色|皮肤|主体|背景|绿植|高光|阴影|暗部|亮部|曝光|亮度|明度|对比度|清晰度|去雾|饱和度|自然饱和|锐化|颗粒|稍微亮|再亮|更亮|稍微暗|再暗|更暗|sky|skin|subject|background|highlights|shadows|exposure|brightness|contrast|clarity|dehaze|saturation|vibrance|sharpness|brighter|darker)`)
 	fastDeltaModRe = regexp.MustCompile(`(?i)(一点|稍微|略微|微调|柔和|压暗|提亮|拉起来|收一点|降一点|加一点|减一点|增强|减弱|更亮|更暗|再暗|再亮|slightly|a bit|softer|darker|brighter|less|more)`)
 
-	singleAxisPatterns = []struct {
-		re      *regexp.Regexp
-		field   string
-		cnName  string
-		absHint bool // true if bare unsigned value means absolute patch (e.g. temp 5600K)
+	pureRollbackRe = regexp.MustCompile(`(?i)^(?:回到|切回|切换回|恢复到|恢复|返回|退回|switch\s+to|back\s+to)\s*(?:原版|原片|最初那?版|v0|第\s*([一二三四五六七八九十\d]+)\s*版|v\s*(\d+))$`)
+
+	spokenAxisPatterns = []struct {
+		re     *regexp.Regexp
+		field  string
+		cnName string
+		absDef bool
 	}{
-		{regexp.MustCompile(`(?i)^(?:曝光|exposure)\s*([+-]?\d+(?:\.\d+)?)\s*(?:ev)?$`), "tone.exposure", "曝光", false},
-		{regexp.MustCompile(`(?i)^(?:色温|temp|temperature)\s*([+-]?\d+(?:\.\d+)?)\s*k?$`), "wb.temp", "色温", true},
-		{regexp.MustCompile(`(?i)^(?:色调|tint)\s*([+-]?\d+(?:\.\d+)?)$`), "wb.tint", "色调", false},
-		{regexp.MustCompile(`(?i)^(?:对比度|contrast)\s*([+-]?\d+(?:\.\d+)?)$`), "tone.contrast", "对比度", false},
-		{regexp.MustCompile(`(?i)^(?:高光|highlights)\s*([+-]?\d+(?:\.\d+)?)$`), "tone.highlights", "高光", false},
-		{regexp.MustCompile(`(?i)^(?:阴影|shadows)\s*([+-]?\d+(?:\.\d+)?)$`), "tone.shadows", "阴影", false},
-		{regexp.MustCompile(`(?i)^(?:白色|whites)\s*([+-]?\d+(?:\.\d+)?)$`), "tone.whites", "白色", false},
-		{regexp.MustCompile(`(?i)^(?:黑色|blacks)\s*([+-]?\d+(?:\.\d+)?)$`), "tone.blacks", "黑色", false},
-		{regexp.MustCompile(`(?i)^(?:去雾|dehaze)\s*([+-]?\d+(?:\.\d+)?)$`), "presence.dehaze", "去雾", false},
-		{regexp.MustCompile(`(?i)^(?:清晰度|clarity)\s*([+-]?\d+(?:\.\d+)?)$`), "presence.clarity", "清晰度", false},
-		{regexp.MustCompile(`(?i)^(?:自然饱和|自然饱和度|vibrance)\s*([+-]?\d+(?:\.\d+)?)$`), "color.vibrance", "自然饱和度", false},
-		{regexp.MustCompile(`(?i)^(?:饱和度|saturation)\s*([+-]?\d+(?:\.\d+)?)$`), "color.saturation", "饱和度", false},
-		{regexp.MustCompile(`(?i)^(?:锐化|sharpness)\s*([+-]?\d+(?:\.\d+)?)$`), "detail.sharpness", "锐化", false},
-		{regexp.MustCompile(`(?i)^(?:颗粒|grain)\s*([+-]?\d+(?:\.\d+)?)$`), "grain.amount", "颗粒", true},
+		{regexp.MustCompile(`(?i)^(?:曝光|exposure)\s*(?:(加|增加|提|提高|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)\s*(?:ev)?$`), "tone.exposure", "曝光", false},
+		{regexp.MustCompile(`(?i)^(?:色温|temp|temperature)\s*(?:(加|增加|提高|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)\s*k?$`), "wb.temp", "色温", true},
+		{regexp.MustCompile(`(?i)^(?:色调|tint)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "wb.tint", "色调", false},
+		{regexp.MustCompile(`(?i)^(?:对比度|contrast)\s*(?:(加|增加|提高|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.contrast", "对比度", false},
+		{regexp.MustCompile(`(?i)^(?:高光|highlights)\s*(?:(加|增加|提高|减|降低|压|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.highlights", "高光", false},
+		{regexp.MustCompile(`(?i)^(?:阴影|shadows)\s*(?:(加|增加|提高|提|减|降低|压|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.shadows", "阴影", false},
+		{regexp.MustCompile(`(?i)^(?:白色|whites)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.whites", "白色", false},
+		{regexp.MustCompile(`(?i)^(?:黑色|blacks)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "tone.blacks", "黑色", false},
+		{regexp.MustCompile(`(?i)^(?:去雾|dehaze)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "presence.dehaze", "去雾", false},
+		{regexp.MustCompile(`(?i)^(?:清晰度|clarity)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "presence.clarity", "清晰度", false},
+		{regexp.MustCompile(`(?i)^(?:自然饱和度?|vibrance)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "color.vibrance", "自然饱和度", false},
+		{regexp.MustCompile(`(?i)^(?:饱和度|saturation)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "color.saturation", "饱和度", false},
+		{regexp.MustCompile(`(?i)^(?:锐化|sharpness)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "detail.sharpness", "锐化", true},
+		{regexp.MustCompile(`(?i)^(?:颗粒|grain)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)$`), "grain.amount", "颗粒", true},
+		{regexp.MustCompile(`(?i)^(?:风格强度|滤镜强度|lut\s*强度|look\s*strength)\s*(?:(加|增加|减|降低|调到|设为|调为|调至|设置为)|([+-]))?\s*(\d+(?:\.\d+)?)\s*%?$`), "look.strength", "风格强度", true},
 	}
+
+	rotateRe = regexp.MustCompile(`(?i)^(?:(顺时针|右转|向右|逆时针|左转|向左)?\s*(?:旋转|转)\s*(90|180|270)\s*度?|(右转|左转)\s*90\s*度?)$`)
+	cropRe   = regexp.MustCompile(`(?i)^(?:裁成|裁剪成|裁剪为|裁剪|crop(?:\s+to)?)\s*(1:1|4:5|3:2|4:3|16:9|9:16|原比例|original)$`)
+	uncropRe = regexp.MustCompile(`(?i)^(?:取消裁剪|恢复裁剪|重置裁剪|uncrop|reset\s+crop)$`)
 
 	lookAliases = map[string][]string{
 		"fuji_classic_chrome":   {"富士经典正片", "classic chrome", "fuji_classic_chrome"},
@@ -159,7 +167,19 @@ func ClassifyIntent(prompt, mode, refAssetID string, looks []engine.LookInfo) Ro
 		}
 	}
 
-	// Escalation guard #2: cross-version references MUST go to Tier 1 VLM (with inspect_history).
+	// Tier 0a PURE history rollback ("回到第一版" / "切回v1" / "恢复原版" WITHOUT compound retention clauses)
+	// checked BEFORE cross-version escalation guard so simple rollbacks take <50ms & 0 LLM tokens!
+	if rb := matchPureRollbackRule(cleanPrompt); rb != nil {
+		return RouteDecision{
+			Route:      RouteRuleFast,
+			Tier:       "tier_0a",
+			Reason:     "deterministic local rule matched (rollback_version)",
+			RuleAction: rb,
+			Budget:     BudgetForRoute(RouteRuleFast),
+		}
+	}
+
+	// Escalation guard #2: compound cross-version references ("太黄了保留第一版通透", "回到第一版但保留暗部") MUST go to Tier 1 VLM.
 	if hasCrossVersionReference(cleanPrompt) {
 		return RouteDecision{
 			Route:  RouteStandard,
@@ -228,8 +248,48 @@ func hasCrossVersionReference(prompt string) bool {
 	return false
 }
 
+func matchPureRollbackRule(prompt string) *RuleAction {
+	trimmed := strings.Trim(strings.TrimSpace(prompt), " 。.!！?？,，")
+	lower := strings.ToLower(trimmed)
+	// Any compound clause MUST escalate to Tier 1 VLM (not pure rollback)
+	compoundTokens := []string{"但", "保留", "同时", "并且", "结合", "加上", "减去", "压", "提", "keep", "while", "but", "and", "，", ","}
+	for _, tok := range compoundTokens {
+		if strings.Contains(lower, tok) {
+			return nil
+		}
+	}
+	m := pureRollbackRe.FindStringSubmatch(trimmed)
+	if m == nil {
+		return nil
+	}
+	if m[1] == "" && m[2] == "" {
+		return &RuleAction{Kind: "rollback_version", IntVal: 0, Summary: "切回原片版本 (v0)"}
+	}
+	rawNum := m[1]
+	if rawNum == "" {
+		rawNum = m[2]
+	}
+	idx := parseChineseOrArabicInt(rawNum)
+	if idx < 0 {
+		return nil
+	}
+	return &RuleAction{Kind: "rollback_version", IntVal: idx, Summary: "切回第 " + strconv.Itoa(idx) + " 版"}
+}
+
+func parseChineseOrArabicInt(s string) int {
+	if n, err := strconv.Atoi(s); err == nil {
+		return n
+	}
+	cn := map[string]int{"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+	if v, ok := cn[s]; ok {
+		return v
+	}
+	return -1
+}
+
 func matchTier0aRule(prompt, lower string, looks []engine.LookInfo) *RuleAction {
 	trimmed := strings.Trim(lower, " 。.!！?？,，")
+	trimmedOrig := strings.Trim(strings.TrimSpace(prompt), " 。.!！?？,，")
 
 	// 1. Pure Undo
 	switch trimmed {
@@ -249,36 +309,94 @@ func matchTier0aRule(prompt, lower string, looks []engine.LookInfo) *RuleAction 
 		return &RuleAction{Kind: "remove_grain", Field: "grain.amount", OpMode: "patch", FloatVal: 0, Summary: "关闭胶片颗粒"}
 	}
 
-	// 4. Explicit Single-Axis Numeric Command
-	for _, pat := range singleAxisPatterns {
-		m := pat.re.FindStringSubmatch(strings.Trim(prompt, " 。.!！"))
-		if len(m) == 2 {
-			valStr := m[1]
-			v, err := strconv.ParseFloat(valStr, 64)
+	// 4. Pure Remove Look
+	switch trimmed {
+	case "去掉风格", "取消风格", "清除风格", "移除风格", "关闭风格", "不要风格", "去掉lut", "关闭lut", "remove look", "no look":
+		return &RuleAction{Kind: "remove_look", Field: "look.look_id", OpMode: "patch", Summary: "移除风格 LUT"}
+	}
+
+	// 5. Pure Rotate 90/180/270
+	if m := rotateRe.FindStringSubmatch(trimmedOrig); m != nil {
+		dir := m[1]
+		degStr := m[2]
+		if dir == "" {
+			dir = m[3]
+			degStr = "90"
+		}
+		deg, _ := strconv.Atoi(degStr)
+		if deg == 0 {
+			deg = 90
+		}
+		if dir == "逆时针" || dir == "左转" || dir == "向左" {
+			deg = (360 - deg%360) % 360
+		}
+		return &RuleAction{
+			Kind:     "rotate_90",
+			Field:    "geometry.rotate_90",
+			OpMode:   "delta",
+			IntVal:   deg,
+			FloatVal: float64(deg),
+			Summary:  "旋转 " + strconv.Itoa(deg) + "°",
+		}
+	}
+
+	// 6. Pure Aspect Crop / Uncrop
+	if uncropRe.MatchString(trimmedOrig) {
+		return &RuleAction{Kind: "set_crop", StringVal: "original", Summary: "恢复原始裁剪"}
+	}
+	if m := cropRe.FindStringSubmatch(trimmedOrig); m != nil {
+		preset := strings.ToLower(m[1])
+		if preset == "原比例" {
+			preset = "original"
+		}
+		return &RuleAction{Kind: "set_crop", StringVal: preset, Summary: "裁剪比例 " + preset}
+	}
+
+	// 7. Explicit & Spoken Single-Axis Numeric Commands
+	for _, pat := range spokenAxisPatterns {
+		m := pat.re.FindStringSubmatch(trimmedOrig)
+		if len(m) == 4 {
+			verb := m[1]
+			sign := m[2]
+			val, err := strconv.ParseFloat(m[3], 64)
 			if err != nil {
 				continue
 			}
 			opMode := "delta"
-			if pat.absHint && !strings.HasPrefix(valStr, "+") && !strings.HasPrefix(valStr, "-") {
+			switch verb {
+			case "调到", "设为", "调为", "调至", "设置为":
 				opMode = "patch"
+			case "减", "降低", "压":
+				opMode = "delta"
+				val = -val
+			case "加", "增加", "提", "提高":
+				opMode = "delta"
+			default:
+				if sign == "-" {
+					opMode = "delta"
+					val = -val
+				} else if sign == "+" {
+					opMode = "delta"
+				} else if pat.absDef {
+					opMode = "patch"
+				}
 			}
-			// Also if wb.temp >= 2000 without sign, definitely patch
-			if pat.field == "wb.temp" && v >= 2000 {
+			if pat.field == "wb.temp" && val >= 2000 && sign == "" && verb != "加" && verb != "增加" && verb != "减" && verb != "降低" {
 				opMode = "patch"
 			}
 			return &RuleAction{
 				Kind:     "single_axis",
 				Field:    pat.field,
 				OpMode:   opMode,
-				FloatVal: v,
-				Summary:  pat.cnName + " " + valStr,
+				FloatVal: val,
+				Summary:  pat.cnName + " " + m[1] + m[2] + m[3],
 			}
 		}
 	}
 
-	// 5. Pure Look Switch (only if short command without extra styling requirements)
-	if len([]rune(trimmed)) <= 24 && !strings.ContainsAny(trimmed, "，,但同时并且另外再") {
-		prefixes := []string{"换", "切换", "套用", "应用", "使用", "用", "换成", "改为", "switch to ", "apply ", "use "}
+	// 8. Pure Look Switch (built-in + tenant custom looks)
+	if len([]rune(trimmed)) <= 32 && !strings.ContainsAny(trimmed, "，,但同时并且另外再") {
+		prefixes := []string{"换成", "切换成", "切换为", "切换到", "切换", "换", "套用", "应用", "使用", "用", "改为", "switch to ", "apply ", "use "}
 		candidate := trimmed
 		hasSwitchVerb := false
 		for _, pre := range prefixes {
@@ -288,7 +406,7 @@ func matchTier0aRule(prompt, lower string, looks []engine.LookInfo) *RuleAction 
 				break
 			}
 		}
-		if hasSwitchVerb || strings.HasPrefix(candidate, "fuji_") || strings.HasPrefix(candidate, "kodak_") || strings.HasPrefix(candidate, "leica_") {
+		if hasSwitchVerb || strings.HasPrefix(candidate, "fuji_") || strings.HasPrefix(candidate, "kodak_") || strings.HasPrefix(candidate, "leica_") || strings.HasPrefix(candidate, "custom:") {
 			for id, aliases := range lookAliases {
 				for _, al := range aliases {
 					if candidate == al {
@@ -303,7 +421,8 @@ func matchTier0aRule(prompt, lower string, looks []engine.LookInfo) *RuleAction 
 				}
 			}
 			for _, lk := range looks {
-				if candidate == strings.ToLower(lk.ID) || candidate == strings.ToLower(lk.Name) {
+				if candidate == strings.ToLower(lk.ID) || candidate == strings.ToLower(lk.Name) ||
+					strings.TrimPrefix(strings.ToLower(lk.ID), "custom:") == candidate {
 					return &RuleAction{
 						Kind:      "set_look",
 						Field:     "look.look_id",

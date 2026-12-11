@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { parseSseChunkBuffer } from "../src/api/client";
+import {
+  normalizeBatchEnvelope,
+  normalizeCritic,
+  parseSseChunkBuffer,
+} from "../src/api/client";
 import { runLocalDeterministicAgent } from "../src/engine/localAgent";
 import {
   buildBuiltinLut3D,
@@ -12,6 +16,7 @@ import {
   createDefaultLocalAdjust,
   createDefaultRecipe,
   enforceFieldLocks,
+  formatLockLabel,
   toggleFieldLock,
 } from "../src/engine/recipe";
 
@@ -34,11 +39,16 @@ describe("Anti-AI-Overwrite Lock Gate & Local Agent", () => {
     candidate.tone.exposure = 0.6; // unlocked -> must apply
     candidate.local_ops[0].adjust.exposure = -1.0; // locked layer -> must be blocked
 
-    const { recipe, blocked } = enforceFieldLocks(base, candidate, ["wb", "local:loc_skin"]);
+    const { recipe, blocked } = enforceFieldLocks(base, candidate, [
+      "wb",
+      "local_ops:loc_skin",
+    ]);
     expect(recipe.wb.temp).toBe(5800);
     expect(recipe.tone.exposure).toBe(0.6);
     expect(recipe.local_ops[0].adjust.exposure).toBe(0.25);
-    expect(blocked).toEqual(["wb", "local:loc_skin"]);
+    expect(blocked).toEqual(["wb", "local_ops:loc_skin"]);
+    expect(formatLockLabel("local_ops:loc_skin", base.local_ops)).toBe("局部·肤色保护");
+    expect(formatLockLabel("grain")).toBe("胶片颗粒");
   });
 
   it("toggles locks idempotently and enforces them in standalone agent runs", () => {
@@ -62,7 +72,7 @@ describe("Anti-AI-Overwrite Lock Gate & Local Agent", () => {
     const res = runLocalDeterministicAgent("生成 3 方案", "variants", base, []);
     expect(res.routeTier).toBe("tier_1_variants");
     expect(res.variants).toHaveLength(3);
-    expect(res.variants?.[0].critic.verdict).toBe("PASS");
+    expect(res.variants?.[0].critic?.verdict).toBe("PASS");
   });
 });
 
@@ -95,8 +105,92 @@ describe("3D LUT .cube & Honest Lightroom .xmp", () => {
     expect(parsed.data.length).toBe(17 * 17 * 17 * 4);
   });
 
-  it("rejects invalid .cube grid sizes", () => {
+  it("rejects invalid .cube grid sizes and 1D LUTs, and parses DOMAIN_MIN/MAX", () => {
     expect(() => parseCubeLut("LUT_3D_SIZE 16\n0 0 0\n")).toThrow();
+    expect(() => parseCubeLut("LUT_1D_SIZE 33\n0 0 0\n")).toThrow();
+
+    const rows: string[] = [];
+    for (let i = 0; i < 17 * 17 * 17; i++) {
+      rows.push("0.1 0.2 0.3");
+    }
+    const domainCube = [
+      'TITLE "Domain Test"',
+      "DOMAIN_MIN -0.1 0.0 0.05",
+      "DOMAIN_MAX 1.2 1.1 0.95",
+      "LUT_3D_SIZE 17",
+      ...rows,
+    ].join("\n");
+    const parsed = parseCubeLut(domainCube);
+    expect(parsed.size).toBe(17);
+    expect(parsed.domainMin).toEqual([-0.1, 0, 0.05]);
+    expect(parsed.domainMax).toEqual([1.2, 1.1, 0.95]);
+  });
+
+  it("normalizes nested Critic envelopes and Batch envelopes safely without NaN", () => {
+    expect(normalizeCritic({})).toBeNull();
+    expect(normalizeCritic({ verdict: "PASS" })).toBeNull();
+
+    const nested = normalizeCritic({
+      critic: {
+        verdict: "WARN",
+        score: 84.5,
+        checks: [
+          {
+            id: "highlight_clip",
+            status: "WARN",
+            value: 3.1,
+            threshold: "<= 2.0%",
+            message: "高光轻微溢出",
+          },
+        ],
+      },
+    });
+    expect(nested).not.toBeNull();
+    expect(nested?.verdict).toBe("WARN");
+    expect(nested?.score).toBe(84.5);
+    expect(nested?.checks[0].name).toBe("highlight_clip");
+    expect(nested?.checks[0].threshold).toBe("<= 2.0%");
+
+    const batch = normalizeBatchEnvelope(
+      {
+        batch_id: "b_1",
+        clusters: [
+          {
+            cluster_id: "c_0",
+            label: "室内暖光",
+            anchor_asset_id: "a_1",
+            asset_ids: ["a_1", "a_2"],
+            ev_std: 0.42,
+            cct_std: 310,
+          },
+        ],
+        items: [
+          {
+            asset_id: "a_1",
+            filename: "01.jpg",
+            cluster_id: "c_0",
+            is_anchor: true,
+            delta_ev: 0,
+            delta_cct: 0,
+          },
+          {
+            asset_id: "a_2",
+            filename: "02.jpg",
+            cluster_id: "c_0",
+            delta_ev: 0.65,
+            delta_cct: -280,
+            is_outlier: true,
+          },
+        ],
+      },
+      "proj_1",
+      [],
+    );
+    expect(batch.batch_id).toBe("b_1");
+    expect(batch.clusters).toHaveLength(1);
+    expect(batch.clusters[0].items).toHaveLength(2);
+    expect(batch.clusters[0].items[1].is_outlier).toBe(true);
+    expect(batch.clusters[0].items[1].delta_ev).toBe(0.65);
   });
 
   it("honestly discloses unmapped 3D LUT and local masks in XMP export", () => {

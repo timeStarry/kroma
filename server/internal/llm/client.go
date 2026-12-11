@@ -105,6 +105,49 @@ type ChatRequest struct {
 	ResponseFormat any       `json:"response_format,omitempty"`
 }
 
+// MarshalJSON adapts token limit and temperature fields for modern reasoning/GPT-5+ models
+// (gpt-5*, gpt-6*, o1*, o3*, o4*), which require max_completion_tokens and reject temperature overrides.
+func (r ChatRequest) MarshalJSON() ([]byte, error) {
+	payload := map[string]any{
+		"model":    r.Model,
+		"messages": r.Messages,
+	}
+	if len(r.Tools) > 0 {
+		payload["tools"] = r.Tools
+	}
+	if r.ToolChoice != nil {
+		payload["tool_choice"] = r.ToolChoice
+	}
+	if r.ResponseFormat != nil {
+		payload["response_format"] = r.ResponseFormat
+	}
+	if UsesModernCompletionTokens(r.Model) {
+		if r.MaxTokens > 0 {
+			payload["max_completion_tokens"] = r.MaxTokens
+		}
+		// Omit temperature override for gpt-5/gpt-6/o3/o4 compatibility.
+	} else {
+		if r.MaxTokens > 0 {
+			payload["max_tokens"] = r.MaxTokens
+		}
+		if r.Temperature != nil {
+			payload["temperature"] = *r.Temperature
+		}
+	}
+	return json.Marshal(payload)
+}
+
+// UsesModernCompletionTokens returns true for OpenAI model families expecting max_completion_tokens.
+func UsesModernCompletionTokens(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, prefix := range []string{"gpt-5", "gpt-6", "o1", "o3", "o4"} {
+		if strings.HasPrefix(m, prefix) || strings.Contains(m, "/"+prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 type Usage struct {
 	PromptTokens     int     `json:"prompt_tokens"`
 	CompletionTokens int     `json:"completion_tokens"`
@@ -164,6 +207,33 @@ func FoldVisionHistory(msgs []Message) []Message {
 		} else {
 			out[i] = m
 		}
+	}
+	return out
+}
+
+// StripAllImages removes every image_url part from messages (used on text-only Critic repair turns
+// so previously attached 1024px frames are never re-sent and never consume vision call budget).
+func StripAllImages(msgs []Message) []Message {
+	out := make([]Message, len(msgs))
+	for i, m := range msgs {
+		if !m.HasImage() {
+			out[i] = m
+			continue
+		}
+		cp := m
+		var parts []ContentPart
+		for _, p := range m.Parts {
+			if p.Type == "text" {
+				parts = append(parts, p)
+			} else if p.Type == "image_url" {
+				parts = append(parts, ContentPart{
+					Type: "text",
+					Text: "[image omitted for text-only numerical repair turn]",
+				})
+			}
+		}
+		cp.Parts = parts
+		out[i] = cp
 	}
 	return out
 }

@@ -81,7 +81,12 @@ pub enum BaselineStyle {
 
 impl BaselineStyle {
     pub fn parse(raw: Option<&str>) -> Self {
-        match raw.map(str::trim).unwrap_or("natural").to_ascii_lowercase().as_str() {
+        match raw
+            .map(str::trim)
+            .unwrap_or("natural")
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "vivid" => Self::Vivid,
             "portrait" => Self::Portrait,
             _ => Self::Natural,
@@ -513,15 +518,9 @@ pub fn estimate_auto_level(luma: &[f32], w: usize, h: usize) -> AutoLevelEstimat
             let gx = (3.0 * smooth[r0 + x + 1]
                 + 10.0 * smooth[r1 + x + 1]
                 + 3.0 * smooth[r2 + x + 1])
-                - (3.0 * smooth[r0 + x - 1]
-                    + 10.0 * smooth[r1 + x - 1]
-                    + 3.0 * smooth[r2 + x - 1]);
-            let gy = (3.0 * smooth[r2 + x - 1]
-                + 10.0 * smooth[r2 + x]
-                + 3.0 * smooth[r2 + x + 1])
-                - (3.0 * smooth[r0 + x - 1]
-                    + 10.0 * smooth[r0 + x]
-                    + 3.0 * smooth[r0 + x + 1]);
+                - (3.0 * smooth[r0 + x - 1] + 10.0 * smooth[r1 + x - 1] + 3.0 * smooth[r2 + x - 1]);
+            let gy = (3.0 * smooth[r2 + x - 1] + 10.0 * smooth[r2 + x] + 3.0 * smooth[r2 + x + 1])
+                - (3.0 * smooth[r0 + x - 1] + 10.0 * smooth[r0 + x] + 3.0 * smooth[r0 + x + 1]);
             let m = (gx * gx + gy * gy).sqrt() * (1.0 / 32.0);
             let idx = r1 + x;
             mag[idx] = m;
@@ -1036,15 +1035,19 @@ pub fn solve_baseline(
     let eff_p25 = (p25 + exposure * 0.09).clamp(0.0, 1.0);
     if eff_p25 < 0.34 {
         let lift = ((0.36 - eff_p25) * 190.0).clamp(0.0, 58.0);
-        let noise_cap = if analysis.sigma_luma > 0.025 { 0.65 } else { 1.0 };
+        let noise_cap = if analysis.sigma_luma > 0.025 {
+            0.65
+        } else {
+            1.0
+        };
         let night_cap = if is_night { 0.45 } else { 1.0 };
         let style_m = match style {
             BaselineStyle::Portrait => 1.10,
             BaselineStyle::Vivid => 0.85,
             BaselineStyle::Natural => 1.0,
         };
-        shadows = (lift * noise_cap * night_cap * style_m)
-            .clamp(0.0, if is_night { 26.0 } else { 58.0 });
+        shadows =
+            (lift * noise_cap * night_cap * style_m).clamp(0.0, if is_night { 26.0 } else { 58.0 });
     }
 
     // 4. Whites & Blacks
@@ -1211,12 +1214,12 @@ mod tests {
     fn ffcc_recovers_cool_blue_cast_toward_warmer_wb() {
         // Synthetic scene with strong blue/cool cast (R < G < B)
         let cool = RgbImage::from_fn(96, 96, |x, y| {
-            let v = if ((x / 8) + (y / 8)) % 2 == 0 { 1.0 } else { 0.55 };
-            Rgb([
-                (95.0 * v) as u8,
-                (135.0 * v) as u8,
-                (195.0 * v) as u8,
-            ])
+            let v = if ((x / 8) + (y / 8)) % 2 == 0 {
+                1.0
+            } else {
+                0.55
+            };
+            Rgb([(95.0 * v) as u8, (135.0 * v) as u8, (195.0 * v) as u8])
         });
         let analysis = analyze_optical_image(&cool, &ExifInfo::default());
         assert!(

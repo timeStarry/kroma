@@ -251,8 +251,10 @@ type ExportLookTextureParams struct {
 }
 
 type ExportLookTextureResult struct {
-	Size   int    `json:"size"`
-	Format string `json:"format"` // rgba32f_flat
+	Size      int        `json:"size"`
+	Format    string     `json:"format"` // rgba32f_flat
+	DomainMin [3]float32 `json:"domain_min,omitempty"`
+	DomainMax [3]float32 `json:"domain_max,omitempty"`
 }
 
 type ExtractStyleRefParams struct {
@@ -375,6 +377,7 @@ type PropagateTarget struct {
 type PropagateAnchorParams struct {
 	AnchorWorkPath string            `json:"anchor_work_path"`
 	AnchorRecipe   recipe.EditRecipe `json:"anchor_recipe"`
+	CustomLUTPath  string            `json:"custom_lut_path,omitempty"`
 	Targets        []PropagateTarget `json:"targets"`
 	AdaptExposure  bool              `json:"adapt_exposure"`
 	AdaptWB        bool              `json:"adapt_wb"`
@@ -414,58 +417,58 @@ type RenderContactSheetResult struct {
 	Count  int `json:"count"`
 }
 
-// BuiltinLooks returns the 10 curated built-in 3D LUT Looks defined in CONTRACTS.md Section 4.
+// BuiltinLooks returns the 10 curated built-in 17^3 3D LUT Looks defined in CONTRACTS.md Section 4 & engine/src/lut.rs.
 func BuiltinLooks() []LookInfo {
 	return []LookInfo{
 		{
 			ID: "fuji_classic_chrome", Name: "富士经典正片", Category: "film",
 			MoodTags: []string{"纪实", "低饱和", "青绿", "杂志", "documentary", "muted"},
-			Description: "克制低饱和、青绿偏移、微硬暗部、杂志纪实感", IsMonochrome: false, LUTSize: 33,
+			Description: "克制低饱和、青绿偏移、微硬暗部、杂志纪实感", IsMonochrome: false, LUTSize: 17,
 		},
 		{
 			ID: "fuji_classic_neg", Name: "富士经典负片", Category: "film",
 			MoodTags: []string{"街拍", "高反差", "胶片", "浓郁", "street", "film"},
-			Description: "高反差街拍、暗部偏青绿、高光微暖、浓郁红橙", IsMonochrome: false, LUTSize: 33,
+			Description: "高反差街拍、暗部偏青绿、高光微暖、浓郁红橙", IsMonochrome: false, LUTSize: 17,
 		},
 		{
 			ID: "kodak_portra_400", Name: "柯达 Portra 400", Category: "portrait",
 			MoodTags: []string{"人像", "肤色", "温暖", "柔和", "胶片", "portrait"},
-			Description: "细腻通透肤色、柔和暖高光、轻抬黑场、胶片人像经典", IsMonochrome: false, LUTSize: 33,
+			Description: "细腻通透肤色、柔和暖高光、轻抬黑场、胶片人像经典", IsMonochrome: false, LUTSize: 17,
 		},
 		{
 			ID: "kodak_gold_200", Name: "柯达金 200", Category: "film",
 			MoodTags: []string{"复古", "暖金", "旅拍", "日落", "warm", "vintage"},
-			Description: "暖金日光氛围、复古琥珀中调、轻松旅拍生活感", IsMonochrome: false, LUTSize: 33,
+			Description: "暖金日光氛围、复古琥珀中调、轻松旅拍生活感", IsMonochrome: false, LUTSize: 17,
 		},
 		{
 			ID: "japanese_airy", Name: "日系空气清透", Category: "editorial",
 			MoodTags: []string{"日系", "清新", "通透", "高调", "空气感", "airy"},
-			Description: "高明度低对比、轻微青白高光、通透肤色、轻盈呼吸感", IsMonochrome: false, LUTSize: 33,
+			Description: "高明度低对比、轻微青白高光、通透肤色、轻盈呼吸感", IsMonochrome: false, LUTSize: 17,
 		},
 		{
 			ID: "cinematic_teal_orange", Name: "电影青橙", Category: "cinema",
 			MoodTags: []string{"电影感", "青橙", "院线", "夜景", "cinematic", "teal_orange"},
-			Description: "暗部青蓝沉稳、高光与肤色暖橘分离、院线层次", IsMonochrome: false, LUTSize: 33,
+			Description: "暗部青蓝沉稳、高光与肤色暖橘分离、院线层次", IsMonochrome: false, LUTSize: 17,
 		},
 		{
 			ID: "nordic_muted", Name: "北欧极简低饱", Category: "editorial",
 			MoodTags: []string{"极简", "北欧", "冷灰", "建筑", "静物", "minimal"},
-			Description: "退饱和冷灰中性调、克制青松绿、高级建筑/静物", IsMonochrome: false, LUTSize: 33,
+			Description: "退饱和冷灰中性调、克制青松绿、高级建筑/静物", IsMonochrome: false, LUTSize: 17,
 		},
 		{
 			ID: "editorial_clean", Name: "商业杂志净透", Category: "commercial",
 			MoodTags: []string{"商业", "电商", "干净", "通透", "杂志", "clean"},
-			Description: "精准白平衡、高微观反差、纯净高光、电商/时尚通用", IsMonochrome: false, LUTSize: 33,
+			Description: "精准白平衡、高微观反差、纯净高光、电商/时尚通用", IsMonochrome: false, LUTSize: 17,
 		},
 		{
 			ID: "moody_emerald", Name: "深邃森系暗调", Category: "moody",
 			MoodTags: []string{"森系", "暗调", "情绪", "墨绿", "风光", "moody"},
-			Description: "压暗绿叶偏墨绿、低明度厚重阴影、情绪风光/林间", IsMonochrome: false, LUTSize: 33,
+			Description: "压暗绿叶偏墨绿、低明度厚重阴影、情绪风光/林间", IsMonochrome: false, LUTSize: 17,
 		},
 		{
 			ID: "leica_monochrome", Name: "徕卡高反差黑白", Category: "monochrome",
 			MoodTags: []string{"黑白", "银盐", "高反差", "单色", "monochrome", "bw"},
-			Description: "银盐质感黑白转换、厚重黑场、高光细腻层次", IsMonochrome: true, LUTSize: 33,
+			Description: "银盐质感黑白转换、厚重黑场、高光细腻层次", IsMonochrome: true, LUTSize: 17,
 		},
 	}
 }

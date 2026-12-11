@@ -19,10 +19,10 @@ func TestApplyOpsAndClamping(t *testing.T) {
 		{
 			ID:   "loc_sky",
 			Name: "天空压暗",
-			Target: &LocalTarget{
+			Target: &LocalTargetPatch{
 				Kind:    "region",
 				Region:  "sky",
-				Feather: 0.25,
+				Feather: ptrFloat(0.25),
 			},
 			Adjust: map[string]any{"exposure": -0.7, "highlights": -20.0},
 		},
@@ -40,13 +40,14 @@ func TestApplyOpsAndClamping(t *testing.T) {
 		t.Fatalf("unexpected recipe values: %+v", r1)
 	}
 
-	// Delta mode adjusts relative to r1
+	// Delta mode adjusts relative to r1 AND preserves existing feather=0.25 when omitted!
 	r2, _, err := ApplyOps(r1, "delta", map[string]any{
 		"tone.exposure": -4.6,
 		"wb.temp":       -300.0,
 	}, []LocalOpPatch{
 		{
 			ID:     "loc_sky",
+			Target: &LocalTargetPatch{Kind: "region", Region: "sky"},
 			Adjust: map[string]any{"exposure": -0.2},
 		},
 	})
@@ -62,7 +63,17 @@ func TestApplyOpsAndClamping(t *testing.T) {
 	if math.Abs(r2.LocalOps[0].Adjust.Exposure-(-0.9)) > 1e-4 {
 		t.Fatalf("expected sky exposure -0.9, got %v", r2.LocalOps[0].Adjust.Exposure)
 	}
+	if math.Abs(r2.LocalOps[0].Target.Feather-0.25) > 1e-4 {
+		t.Fatalf("omitting feather in patch must preserve existing feather=0.25, got %v", r2.LocalOps[0].Target.Feather)
+	}
+
+	// Unknown / misspelled field path MUST return an error
+	if _, _, err := ApplyOps(base, "patch", map[string]any{"tone.exposrue": 0.5}, nil); err == nil {
+		t.Fatalf("expected error on unknown EditRecipe field path tone.exposrue")
+	}
 }
+
+func ptrFloat(v float64) *float64 { return &v }
 
 func TestEnforceLocksServerGate(t *testing.T) {
 	base := Default()
@@ -141,6 +152,50 @@ func TestThreeWayMergeCleanAndConflict(t *testing.T) {
 	_, conflicts2 := ThreeWayMerge(base, ours2, theirs2)
 	if !slices.Contains(conflicts2, "tone.exposure") {
 		t.Fatalf("expected conflict on tone.exposure, got %v", conflicts2)
+	}
+
+	// Semantic region conflict even when user & agent used different layer IDs!
+	ours3 := base.Clone()
+	ours3.LocalOps = []LocalOp{{
+		ID: "user_sky_1", Name: "天空", Enabled: true, Opacity: 100,
+		Target: LocalTarget{Kind: "region", Region: "sky", Feather: 0.2},
+		Adjust: LocalAdjust{Exposure: -0.3},
+	}}
+	theirs3 := base.Clone()
+	theirs3.LocalOps = []LocalOp{{
+		ID: "agent_sky_9", Name: "天空压暗", Enabled: true, Opacity: 100,
+		Target: LocalTarget{Kind: "region", Region: "sky", Feather: 0.2},
+		Adjust: LocalAdjust{Exposure: -0.9},
+	}}
+	_, conflicts3 := ThreeWayMerge(base, ours3, theirs3)
+	if !slices.Contains(conflicts3, "local_ops.region:sky") {
+		t.Fatalf("expected semantic region conflict local_ops.region:sky, got %v", conflicts3)
+	}
+}
+
+func TestEnforceLocksAliasesLocalAndBareRegion(t *testing.T) {
+	base := Default()
+	proposed := base.Clone()
+	proposed.LocalOps = []LocalOp{
+		{
+			ID: "loc_1", Name: "皮肤", Enabled: true, Opacity: 100,
+			Target: LocalTarget{Kind: "region", Region: "skin", Feather: 0.2},
+			Adjust: LocalAdjust{Exposure: 0.5},
+		},
+		{
+			ID: "loc_2", Name: "天空", Enabled: true, Opacity: 100,
+			Target: LocalTarget{Kind: "region", Region: "sky", Feather: 0.2},
+			Adjust: LocalAdjust{Exposure: -0.6},
+		},
+	}
+
+	// Lock using bare "skin" and "local:loc_2"
+	sanitized, blocked := EnforceLocks(base, proposed, []string{"skin", "local:loc_2"})
+	if len(sanitized.LocalOps) != 0 {
+		t.Fatalf("expected both locked local ops stripped, got %+v", sanitized.LocalOps)
+	}
+	if !slices.Contains(blocked, "local_ops:skin") || !slices.Contains(blocked, "local_ops:loc_2") {
+		t.Fatalf("expected both skin and loc_2 blocked, got %v", blocked)
 	}
 }
 

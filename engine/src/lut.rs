@@ -44,6 +44,15 @@ pub struct BuiltinLook {
     pub lut: Lut3D,
 }
 
+/// Metadata returned by `export_look_texture` so WebGL2 normalizes custom `.cube` domains identically.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExportLookTextureResult {
+    pub size: usize,
+    pub format: String,
+    pub domain_min: [f32; 3],
+    pub domain_max: [f32; 3],
+}
+
 impl Lut3D {
     pub fn identity(size: usize) -> Result<Self> {
         ensure!(
@@ -440,7 +449,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "fuji_classic_chrome".into(),
                 name: "富士经典正片".into(),
                 category: "film".into(),
-                mood_tags: vec!["documentary".into(), "muted".into(), "editorial".into(), "cool".into()],
+                mood_tags: vec![
+                    "documentary".into(),
+                    "muted".into(),
+                    "editorial".into(),
+                    "cool".into(),
+                ],
                 description: "克制低饱和、青绿偏移、微硬暗部、杂志纪实感".into(),
                 is_monochrome: false,
                 lut_size: N,
@@ -455,7 +469,7 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                     0.82,
                     [-0.014, -0.006], // cool cyan-green shadow depth
                     [-0.004, 0.003],
-                    [0.003, 0.008],   // restrained warm neutral highlight
+                    [0.003, 0.008], // restrained warm neutral highlight
                     &[
                         (255.0, 50.0, -14.0, 0.80, -0.03), // blue -> muted cyan-slate
                         (142.0, 45.0, 12.0, 0.78, -0.04),  // green -> deep muted teal-green
@@ -470,7 +484,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "fuji_classic_neg".into(),
                 name: "富士经典负片".into(),
                 category: "film".into(),
-                mood_tags: vec!["street".into(), "contrast".into(), "retro".into(), "film".into()],
+                mood_tags: vec![
+                    "street".into(),
+                    "contrast".into(),
+                    "retro".into(),
+                    "film".into(),
+                ],
                 description: "高反差街拍、暗部偏青绿、高光微暖、浓郁红橙".into(),
                 is_monochrome: false,
                 lut_size: N,
@@ -485,7 +504,7 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                     0.96,
                     [-0.022, -0.004], // signature cyan-green shadow cast
                     [0.003, 0.005],
-                    [0.008, 0.016],   // warm creamy highlight
+                    [0.008, 0.016], // warm creamy highlight
                     &[
                         (28.0, 35.0, 6.0, 1.18, -0.01),    // rich deep red/orange
                         (140.0, 48.0, 18.0, 0.82, -0.05),  // olive-teal dark greens
@@ -500,7 +519,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "kodak_portra_400".into(),
                 name: "柯达 Portra 400".into(),
                 category: "film".into(),
-                mood_tags: vec!["portrait".into(), "skin".into(), "warm".into(), "soft".into()],
+                mood_tags: vec![
+                    "portrait".into(),
+                    "skin".into(),
+                    "warm".into(),
+                    "soft".into(),
+                ],
                 description: "细腻通透肤色、柔和暖高光、轻抬黑场、胶片人像经典".into(),
                 is_monochrome: false,
                 lut_size: N,
@@ -530,7 +554,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "kodak_gold_200".into(),
                 name: "柯达金 200".into(),
                 category: "film".into(),
-                mood_tags: vec!["travel".into(), "golden".into(), "vintage".into(), "warm".into()],
+                mood_tags: vec![
+                    "travel".into(),
+                    "golden".into(),
+                    "vintage".into(),
+                    "warm".into(),
+                ],
                 description: "暖金日光氛围、复古琥珀中调、轻松旅拍生活感".into(),
                 is_monochrome: false,
                 lut_size: N,
@@ -560,7 +589,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "japanese_airy".into(),
                 name: "日系空气清透".into(),
                 category: "editorial".into(),
-                mood_tags: vec!["airy".into(), "bright".into(), "pastel".into(), "japanese".into()],
+                mood_tags: vec![
+                    "airy".into(),
+                    "bright".into(),
+                    "pastel".into(),
+                    "japanese".into(),
+                ],
                 description: "高明度低对比、轻微青白高光、通透肤色、轻盈呼吸感".into(),
                 is_monochrome: false,
                 lut_size: N,
@@ -577,9 +611,9 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                     [-0.005, -0.004],
                     [-0.006, -0.006], // slight cyan-white crisp highlight
                     &[
-                        (48.0, 30.0, -4.0, 0.90, 0.03),  // translucent fair luminous skin
-                        (140.0, 45.0, 8.0, 0.80, 0.03),  // fresh pale mint-green
-                        (250.0, 50.0, -12.0, 0.94, 0.03),// clear pastel sky cyan-blue
+                        (48.0, 30.0, -4.0, 0.90, 0.03),   // translucent fair luminous skin
+                        (140.0, 45.0, 8.0, 0.80, 0.03),   // fresh pale mint-green
+                        (250.0, 50.0, -12.0, 0.94, 0.03), // clear pastel sky cyan-blue
                     ],
                 )
             }),
@@ -590,7 +624,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "cinematic_teal_orange".into(),
                 name: "电影青橙".into(),
                 category: "cinematic".into(),
-                mood_tags: vec!["cinematic".into(), "teal_orange".into(), "dramatic".into(), "night".into()],
+                mood_tags: vec![
+                    "cinematic".into(),
+                    "teal_orange".into(),
+                    "dramatic".into(),
+                    "night".into(),
+                ],
                 description: "暗部青蓝沉稳、高光与肤色暖橘分离、院线层次".into(),
                 is_monochrome: false,
                 lut_size: N,
@@ -605,11 +644,11 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                     1.02,
                     [-0.026, -0.022], // deep steady cinema teal-blue shadows
                     [0.004, 0.008],
-                    [0.014, 0.024],   // warm tungsten-orange highlights
+                    [0.014, 0.024], // warm tungsten-orange highlights
                     &[
-                        (52.0, 38.0, -6.0, 1.12, 0.015),  // warm separated skin/orange
-                        (145.0, 50.0, 26.0, 0.85, -0.03), // push greens toward cinema teal
-                        (255.0, 50.0, -22.0, 1.05, -0.02),// deep cinematic cyan-blue
+                        (52.0, 38.0, -6.0, 1.12, 0.015),   // warm separated skin/orange
+                        (145.0, 50.0, 26.0, 0.85, -0.03),  // push greens toward cinema teal
+                        (255.0, 50.0, -22.0, 1.05, -0.02), // deep cinematic cyan-blue
                     ],
                 )
             }),
@@ -620,7 +659,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "nordic_muted".into(),
                 name: "北欧极简低饱".into(),
                 category: "editorial".into(),
-                mood_tags: vec!["minimal".into(), "nordic".into(), "architecture".into(), "cool".into()],
+                mood_tags: vec![
+                    "minimal".into(),
+                    "nordic".into(),
+                    "architecture".into(),
+                    "cool".into(),
+                ],
                 description: "退饱和冷灰中性调、克制青松绿、高级建筑/静物".into(),
                 is_monochrome: false,
                 lut_size: N,
@@ -649,7 +693,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "editorial_clean".into(),
                 name: "商业杂志净透".into(),
                 category: "editorial".into(),
-                mood_tags: vec!["commercial".into(), "clean".into(), "fashion".into(), "pure".into()],
+                mood_tags: vec![
+                    "commercial".into(),
+                    "clean".into(),
+                    "fashion".into(),
+                    "pure".into(),
+                ],
                 description: "精准白平衡、高微观反差、纯净高光、电商/时尚通用".into(),
                 is_monochrome: false,
                 lut_size: N,
@@ -678,7 +727,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "moody_emerald".into(),
                 name: "深邃森系暗调".into(),
                 category: "cinematic".into(),
-                mood_tags: vec!["moody".into(), "forest".into(), "dark".into(), "nature".into()],
+                mood_tags: vec![
+                    "moody".into(),
+                    "forest".into(),
+                    "dark".into(),
+                    "nature".into(),
+                ],
                 description: "压暗绿叶偏墨绿、低明度厚重阴影、情绪风光/林间".into(),
                 is_monochrome: false,
                 lut_size: N,
@@ -693,11 +747,11 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                     0.88,
                     [-0.018, -0.002], // dark mossy forest shadow
                     [-0.008, 0.002],
-                    [0.002, 0.006],   // muted atmospheric highlights
+                    [0.002, 0.006], // muted atmospheric highlights
                     &[
-                        (135.0, 52.0, 18.0, 0.88, -0.08), // deep dark emerald foliage
-                        (88.0, 40.0, -14.0, 0.82, -0.04), // earthy ochre yellows
-                        (245.0, 48.0, -12.0, 0.78, -0.05),// brooding overcast sky
+                        (135.0, 52.0, 18.0, 0.88, -0.08),  // deep dark emerald foliage
+                        (88.0, 40.0, -14.0, 0.82, -0.04),  // earthy ochre yellows
+                        (245.0, 48.0, -12.0, 0.78, -0.05), // brooding overcast sky
                     ],
                 )
             }),
@@ -708,7 +762,12 @@ fn build_all_builtin_looks() -> Vec<BuiltinLook> {
                 id: "leica_monochrome".into(),
                 name: "徕卡高反差黑白".into(),
                 category: "monochrome".into(),
-                mood_tags: vec!["bw".into(), "monochrome".into(), "street".into(), "high_contrast".into()],
+                mood_tags: vec![
+                    "bw".into(),
+                    "monochrome".into(),
+                    "street".into(),
+                    "high_contrast".into(),
+                ],
                 description: "银盐质感黑白转换、厚重黑场、高光细腻层次".into(),
                 is_monochrome: true,
                 lut_size: N,

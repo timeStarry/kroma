@@ -21,6 +21,7 @@ func TestBenchDryRunAblationReport(t *testing.T) {
 		t.Fatalf("prepare test image: %v", err)
 	}
 
+	rendersDir := filepath.Join(tmp, "renders")
 	rep, err := RunBenchmark(context.Background(), BenchConfig{
 		Cases: []BenchCase{
 			{
@@ -33,17 +34,23 @@ func TestBenchDryRunAblationReport(t *testing.T) {
 				LockedFields:   []string{"wb.temp", "grain.amount"},
 			},
 		},
-		Engine:      eng,
-		LLM:         newDryRunMockLLM(),
-		VLMModel:    "gpt-5.4",
-		FastModel:   "gpt-5.4-mini",
-		EnableJudge: true,
-		JudgeModel:  "gpt-5.4",
-		DryRun:      true,
-		WorkDir:     tmp,
+		Engine:         eng,
+		LLM:            newDryRunMockLLM(),
+		VLMModel:       "gpt-5.4",
+		FastModel:      "gpt-5.4-mini",
+		EnableJudge:    true,
+		JudgeModel:     "gpt-5.4",
+		SaveRendersDir: rendersDir,
+		DryRun:         true,
+		WorkDir:        tmp,
 	})
 	if err != nil {
 		t.Fatalf("RunBenchmark: %v", err)
+	}
+	for _, fn := range []string{"original.jpg", "group_a_naive.jpg", "group_b_harness.jpg", "before_after_a.jpg", "before_after_b.jpg", "ab_compare_sheet.jpg"} {
+		if st, serr := os.Stat(filepath.Join(rendersDir, "case_01", fn)); serr != nil || st.Size() == 0 {
+			t.Fatalf("expected saved render artifact %s, err=%v", fn, serr)
+		}
 	}
 
 	// Group B (Harness) MUST enforce 100% lock zero-overwrite while Group A (Naive) violates locks!

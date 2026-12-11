@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -27,14 +28,15 @@ func (s *Server) handleExportAsset(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
 	assetID := r.PathValue("id")
 	var req struct {
-		RevisionID   string `json:"revision_id"`
-		Format       string `json:"format"` // jpeg | png | xmp | cube | json
-		Quality      int    `json:"quality"`
-		MaxEdge      int    `json:"max_edge"`
-		ColorSpace   string `json:"color_space"` // srgb | display_p3 | adobe_rgb
-		PreserveExif *bool  `json:"preserve_exif"`
+		RevisionID   string          `json:"revision_id"`
+		Format       string          `json:"format"` // jpeg | png | xmp | cube | json
+		Quality      int             `json:"quality"`
+		MaxEdge      int             `json:"max_edge"`
+		ColorSpace   string          `json:"color_space"` // srgb | display_p3 | adobe_rgb
+		PreserveExif *bool           `json:"preserve_exif"`
+		Recipe       json.RawMessage `json:"recipe,omitempty"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
@@ -73,14 +75,24 @@ func (s *Server) handleExportAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "revision not found")
 		return
 	}
-	rec, err := recipe.Parse([]byte(rev.RecipeJSON))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "corrupt recipe json")
-		return
+
+	var rec recipe.EditRecipe
+	if len(strings.TrimSpace(string(req.Recipe))) > 2 {
+		rec, err = recipe.Parse(req.Recipe)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid recipe payload: "+err.Error())
+			return
+		}
+	} else {
+		rec, err = recipe.Parse([]byte(rev.RecipeJSON))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "corrupt recipe json")
+			return
+		}
 	}
 
 	jobID := "exp_" + uuid.NewString()[:12]
-	baseName := strings.TrimSuffix(asset.Filename, filepath.Ext(asset.Filename))
+	baseName := sanitizeFilenameBase(asset.Filename)
 	ext := "." + format
 	if format == "jpeg" {
 		ext = ".jpg"
@@ -128,11 +140,15 @@ func (s *Server) handleExportAsset(w http.ResponseWriter, r *http.Request) {
 			outBytes, err = s.storage.PutFile(r.Context(), p.TenantID, outKey, outPath)
 			return err
 		default: // jpeg | png
-			srcLocal := filepath.Join(dir, "src"+filepath.Ext(asset.SrcKey))
 			srcKey := asset.SrcKey
 			if srcKey == "" {
 				srcKey = asset.WorkKey
 			}
+			srcExt := filepath.Ext(srcKey)
+			if srcExt == "" {
+				srcExt = ".jpg"
+			}
+			srcLocal := filepath.Join(dir, "src"+srcExt)
 			if err := s.storage.CopyToPath(r.Context(), p.TenantID, srcKey, srcLocal); err != nil {
 				return err
 			}
@@ -207,6 +223,7 @@ func (s *Server) handleClusterBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
 
+	// ListAssetsByProject already excludes asset_role='reference'
 	assets, err := s.store.ListAssetsByProject(r.Context(), p.TenantID, projectID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -291,11 +308,7 @@ func (s *Server) handleClusterBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"batch":    batch,
-		"clusters": clusterRes.Clusters,
-		"items":    savedItems,
-	})
+	writeJSON(w, http.StatusCreated, s.buildBatchResponse(r.Context(), p.TenantID, batch, savedItems, false))
 }
 
 func (s *Server) handleGetBatch(w http.ResponseWriter, r *http.Request) {
@@ -309,55 +322,69 @@ func (s *Server) handleGetBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var clusters []engine.BatchCluster
-	_ = json.Unmarshal([]byte(batch.ClustersJSON), &clusters)
-
-	itemViews := make([]map[string]any, 0, len(items))
-	for _, it := range items {
-		var crit any
-		_ = json.Unmarshal([]byte(it.CriticJSON), &crit)
-		previewURL := s.signMediaURL(p.TenantID, it.PreviewKey, "batch_preview")
-		if previewURL == "" {
-			if a, err := s.store.GetAsset(r.Context(), p.TenantID, it.AssetID); err == nil {
-				previewURL = s.signMediaURL(p.TenantID, a.ThumbKey, "thumb")
-			}
-		}
-		itemViews = append(itemViews, map[string]any{
-			"id":                  it.ID,
-			"asset_id":            it.AssetID,
-			"cluster_id":          it.ClusterID,
-			"is_anchor":           it.IsAnchor,
-			"anchor_revision_id":  it.AnchorRevisionID,
-			"applied_revision_id": it.AppliedRevisionID,
-			"delta_ev":            it.DeltaEV,
-			"delta_cct":           it.DeltaCCT,
-			"deviation_score":     it.DeviationScore,
-			"is_outlier":          it.IsOutlier,
-			"preview_url":         previewURL,
-			"critic":              crit,
-			"status":              it.Status,
-		})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"batch":    batch,
-		"clusters": clusters,
-		"items":    itemViews,
-	})
+	writeJSON(w, http.StatusOK, s.buildBatchResponse(r.Context(), p.TenantID, batch, items, false))
 }
 
+// handlePatchBatchClusters supports BOTH full-cluster list updates ({"clusters":[...]})
+// AND single-cluster anchor/membership updates ({"cluster_id":"...","anchor_asset_id":"..."}),
+// never overwriting clusters_json with "null".
 func (s *Server) handlePatchBatchClusters(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
 	batchID := r.PathValue("id")
 	var req struct {
-		Clusters []engine.BatchCluster `json:"clusters"`
+		Clusters      []engine.BatchCluster `json:"clusters"`
+		ClusterID     string                `json:"cluster_id"`
+		AnchorAssetID string                `json:"anchor_asset_id"`
+		AssetIDs      []string              `json:"asset_ids"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	clustersJSON, _ := json.Marshal(req.Clusters)
+
+	batch, existingItems, err := s.store.GetBatch(r.Context(), p.TenantID, batchID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "batch not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var clusters []engine.BatchCluster
+	if len(req.Clusters) > 0 {
+		clusters = req.Clusters
+	} else if req.ClusterID != "" {
+		_ = json.Unmarshal([]byte(batch.ClustersJSON), &clusters)
+		found := false
+		for i := range clusters {
+			if clusters[i].ClusterID == req.ClusterID {
+				if req.AnchorAssetID != "" {
+					clusters[i].AnchorAssetID = req.AnchorAssetID
+				}
+				if len(req.AssetIDs) > 0 {
+					clusters[i].AssetIDs = req.AssetIDs
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeError(w, http.StatusNotFound, "cluster_id not found in batch")
+			return
+		}
+	} else {
+		writeError(w, http.StatusBadRequest, "clusters array or cluster_id is required")
+		return
+	}
+
+	if clusters == nil {
+		clusters = []engine.BatchCluster{}
+	}
+	clustersJSON, _ := json.Marshal(clusters)
 	var updates []store.BatchItem
-	for _, cl := range req.Clusters {
+	for _, cl := range clusters {
 		for _, aid := range cl.AssetIDs {
 			updates = append(updates, store.BatchItem{
 				AssetID:   aid,
@@ -367,14 +394,18 @@ func (s *Server) handlePatchBatchClusters(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if err := s.store.UpdateBatchClusters(r.Context(), p.TenantID, batchID, string(clustersJSON), updates); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "batch not found")
-			return
-		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clusters": req.Clusters})
+	_ = existingItems
+	updatedBatch, updatedItems, err := s.store.GetBatch(r.Context(), p.TenantID, batchID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp := s.buildBatchResponse(r.Context(), p.TenantID, updatedBatch, updatedItems, false)
+	resp["ok"] = true
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
@@ -400,7 +431,6 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Determine cluster & anchor
 	var clusterItems []store.BatchItem
 	anchorAssetID := req.AnchorAssetID
 	for _, it := range items {
@@ -445,6 +475,8 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 		if err := s.storage.CopyToPath(r.Context(), p.TenantID, anchorAsset.WorkKey, anchorWork); err != nil {
 			return err
 		}
+		customLUTPath := s.stageCustomLUTForRecipe(r.Context(), p.TenantID, anchorRecipe, dir)
+
 		targets := make([]engine.PropagateTarget, 0, len(clusterItems))
 		previewPaths := make(map[string]string)
 		for _, it := range clusterItems {
@@ -471,6 +503,7 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 		propRes, perr = s.engine.PropagateAnchor(r.Context(), engine.PropagateAnchorParams{
 			AnchorWorkPath: anchorWork,
 			AnchorRecipe:   anchorRecipe,
+			CustomLUTPath:  customLUTPath,
 			Targets:        targets,
 			AdaptExposure:  adaptEV,
 			AdaptWB:        adaptWB,
@@ -528,19 +561,79 @@ func (s *Server) handlePropagateBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := map[string]any{
-		"batch_id":                 batchID,
-		"anchor_asset_id":          anchorAssetID,
-		"anchor_revision_id":       anchorRevID,
-		"results":                  propRes.Results,
-		"outlier_count":            len(outliers),
-		"skipped_geometric_shapes": propRes.SkippedGeometricShapes,
-	}
+	updatedBatch, updatedItems, _ := s.store.GetBatch(r.Context(), p.TenantID, batchID)
+	resp := s.buildBatchResponse(r.Context(), p.TenantID, updatedBatch, updatedItems, propRes.SkippedGeometricShapes)
+	resp["anchor_asset_id"] = anchorAssetID
+	resp["anchor_revision_id"] = anchorRevID
+	resp["results"] = propRes.Results
+	resp["outlier_count"] = len(outliers)
+
 	if req.RunAudit && len(outliers) > 0 {
-		contactKey, auditSummary, _ := s.orch.RunBatchAudit(r.Context(), p.TenantID, batchID, outliers)
-		resp["contact_sheet_url"] = s.signMediaURL(p.TenantID, contactKey, "contact_sheet")
-		resp["audit_summary"] = auditSummary
+		auditRes, _ := s.orch.RunBatchAudit(r.Context(), p.TenantID, batchID, outliers)
+		if auditRes != nil {
+			resp["contact_sheet_url"] = s.signMediaURL(p.TenantID, auditRes.ContactSheetKey, "contact_sheet")
+			resp["audit_summary"] = auditRes.Summary
+			resp["audit_repairs"] = auditRes.Repairs
+		}
 	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleAuditBatch runs Tier-2 3x3 outlier contact-sheet VLM audit and auto-repairs outlier frames.
+func (s *Server) handleAuditBatch(w http.ResponseWriter, r *http.Request) {
+	p := getPrincipal(r)
+	batchID := r.PathValue("id")
+	var req struct {
+		ClusterID string   `json:"cluster_id"`
+		AssetIDs  []string `json:"asset_ids"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
+
+	_, items, err := s.store.GetBatch(r.Context(), p.TenantID, batchID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "batch not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	allow := make(map[string]bool, len(req.AssetIDs))
+	for _, id := range req.AssetIDs {
+		allow[id] = true
+	}
+	var targets []store.BatchItem
+	for _, it := range items {
+		if req.ClusterID != "" && it.ClusterID != req.ClusterID {
+			continue
+		}
+		if len(allow) > 0 {
+			if allow[it.AssetID] {
+				targets = append(targets, it)
+			}
+			continue
+		}
+		if it.IsOutlier {
+			targets = append(targets, it)
+		}
+	}
+	// If no item was flagged as outlier yet, audit top items (up to 9) when explicitly requested
+	if len(targets) == 0 && len(items) > 0 && len(allow) == 0 {
+		limit := min(9, len(items))
+		targets = items[:limit]
+	}
+
+	auditRes, err := s.orch.RunBatchAudit(r.Context(), p.TenantID, batchID, targets)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updatedBatch, updatedItems, _ := s.store.GetBatch(r.Context(), p.TenantID, batchID)
+	resp := s.buildBatchResponse(r.Context(), p.TenantID, updatedBatch, updatedItems, false)
+	resp["contact_sheet_url"] = s.signMediaURL(p.TenantID, auditRes.ContactSheetKey, "contact_sheet")
+	resp["summary"] = auditRes.Summary
+	resp["repairs"] = auditRes.Repairs
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -548,14 +641,25 @@ func (s *Server) handleExportBatch(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
 	batchID := r.PathValue("id")
 	var req struct {
-		Format  string `json:"format"` // jpeg | png | xmp | cube
-		Quality int    `json:"quality"`
-		MaxEdge int    `json:"max_edge"`
+		Format      string `json:"format"` // strict whitelist: jpeg | png | xmp | cube
+		Quality     int    `json:"quality"`
+		MaxEdge     int    `json:"max_edge"`
+		OnlyInliers bool   `json:"only_inliers"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if format == "" {
 		format = "jpeg"
+	}
+	// P0-1 Security Fix: strict format whitelist!
+	switch format {
+	case "jpeg", "png", "xmp", "cube":
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported batch export format; allowed: jpeg, png, xmp, cube")
+		return
 	}
 	if req.Quality <= 0 || req.Quality > 100 {
 		req.Quality = 95
@@ -567,25 +671,47 @@ func (s *Server) handleExportBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	filtered := make([]store.BatchItem, 0, len(items))
+	for _, it := range items {
+		if req.OnlyInliers && it.IsOutlier {
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	if len(filtered) == 0 {
+		writeError(w, http.StatusBadRequest, "no batch items eligible for export")
+		return
+	}
+
 	job, err := s.store.CreateExportJob(r.Context(), store.ExportJob{
 		TenantID:       p.TenantID,
 		ProjectID:      batch.ProjectID,
 		BatchID:        batch.ID,
 		Format:         "zip_" + format,
 		Status:         "running",
-		TotalItems:     len(items),
+		TotalItems:     len(filtered),
 		DoneItems:      0,
-		OutputFilename: fmt.Sprintf("kroma_batch_%s_%s.zip", batch.ID, format),
+		OutputFilename: fmt.Sprintf("kroma_batch_%s_%s.zip", sanitizeFilenameBase(batch.ID), format),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	// Execute async batch ZIP build in background goroutine
-	go s.runBatchExportJob(p.TenantID, job, items, format, req.Quality, req.MaxEdge)
+	// Track with WaitGroup for graceful shutdown & bound concurrency via exportSem
+	s.exportWG.Add(1)
+	go func() {
+		defer s.exportWG.Done()
+		s.exportSem <- struct{}{}
+		defer func() { <-s.exportSem }()
+		s.runBatchExportJob(p.TenantID, job, filtered, format, req.Quality, req.MaxEdge)
+	}()
 
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"job_id": job.ID,
+		"status": job.Status,
+		"job":    job,
+	})
 }
 
 func (s *Server) runBatchExportJob(tenantID string, job store.ExportJob, items []store.BatchItem, format string, quality, maxEdge int) {
@@ -595,6 +721,9 @@ func (s *Server) runBatchExportJob(tenantID string, job store.ExportJob, items [
 	outKey := storage.TenantKey(tenantID, "exports", job.ID, job.OutputFilename)
 	scratchRoot := filepath.Join(s.cfg.DataDir, "scratch")
 
+	var failedItems []string
+	done := 0
+
 	err := engine.WithScratchDir(scratchRoot, func(dir string) error {
 		zipPath := filepath.Join(dir, job.OutputFilename)
 		zf, err := os.Create(zipPath)
@@ -603,10 +732,10 @@ func (s *Server) runBatchExportJob(tenantID string, job store.ExportJob, items [
 		}
 		zw := zip.NewWriter(zf)
 
-		done := 0
 		for i, it := range items {
 			asset, err := s.store.GetAsset(ctx, tenantID, it.AssetID)
 			if err != nil {
+				failedItems = append(failedItems, it.AssetID+": asset not found")
 				continue
 			}
 			revID := it.AppliedRevisionID
@@ -615,10 +744,11 @@ func (s *Server) runBatchExportJob(tenantID string, job store.ExportJob, items [
 			}
 			rev, err := s.store.GetRevision(ctx, tenantID, revID)
 			if err != nil {
+				failedItems = append(failedItems, it.AssetID+": revision not found")
 				continue
 			}
 			rec, _ := recipe.Parse([]byte(rev.RecipeJSON))
-			baseName := strings.TrimSuffix(asset.Filename, filepath.Ext(asset.Filename))
+			baseName := sanitizeFilenameBase(asset.Filename)
 			ext := "." + format
 			if format == "jpeg" {
 				ext = ".jpg"
@@ -638,7 +768,11 @@ func (s *Server) runBatchExportJob(tenantID string, job store.ExportJob, items [
 				if srcKey == "" {
 					srcKey = asset.WorkKey
 				}
-				srcLocal := filepath.Join(dir, fmt.Sprintf("src_%d%s", i, filepath.Ext(srcKey)))
+				srcExt := filepath.Ext(srcKey)
+				if srcExt == "" {
+					srcExt = ".jpg"
+				}
+				srcLocal := filepath.Join(dir, fmt.Sprintf("src_%d%s", i, srcExt))
 				if rerr = s.storage.CopyToPath(ctx, tenantID, srcKey, srcLocal); rerr == nil {
 					mDir := s.stageMasksForAsset(ctx, tenantID, asset, filepath.Join(dir, fmt.Sprintf("masks_%d", i)))
 					_, rerr = s.engine.RenderExport(ctx, engine.RenderExportParams{
@@ -656,13 +790,29 @@ func (s *Server) runBatchExportJob(tenantID string, job store.ExportJob, items [
 				}
 			}
 			if rerr != nil {
+				failedItems = append(failedItems, it.AssetID+": "+rerr.Error())
 				continue
 			}
-			if b, err := os.ReadFile(itemOut); err == nil {
-				if fw, err := zw.Create(entryName); err == nil {
-					_, _ = fw.Write(b)
-				}
+
+			// Stream file into ZIP via os.Open + io.Copy (avoid full-file os.ReadFile RAM spikes)
+			inFile, oerr := os.Open(itemOut)
+			if oerr != nil {
+				failedItems = append(failedItems, it.AssetID+": "+oerr.Error())
+				continue
 			}
+			fw, werr := zw.Create(entryName)
+			if werr != nil {
+				_ = inFile.Close()
+				failedItems = append(failedItems, it.AssetID+": "+werr.Error())
+				continue
+			}
+			_, cerr := io.Copy(fw, inFile)
+			_ = inFile.Close()
+			if cerr != nil {
+				failedItems = append(failedItems, it.AssetID+": "+cerr.Error())
+				continue
+			}
+
 			done++
 			job.DoneItems = done
 			_ = s.store.UpdateExportJob(ctx, job)
@@ -674,6 +824,10 @@ func (s *Server) runBatchExportJob(tenantID string, job store.ExportJob, items [
 		}
 		if err := zf.Close(); err != nil {
 			return err
+		}
+		// P0-1 Fix: NEVER silently mark an empty or partially failed ZIP as "done"!
+		if len(failedItems) > 0 || (done == 0 && len(items) > 0) {
+			return fmt.Errorf("batch export failed (%d/%d succeeded): %s", done, len(items), strings.Join(failedItems, "; "))
 		}
 		n, err := s.storage.PutFile(ctx, tenantID, outKey, zipPath)
 		if err != nil {
@@ -704,11 +858,135 @@ func (s *Server) handleGetExportJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	resp := map[string]any{"job": job}
+	progress := 0.0
+	if job.TotalItems > 0 {
+		progress = float64(job.DoneItems) / float64(job.TotalItems)
+	} else if job.Status == "done" {
+		progress = 1.0
+	}
+	resp := map[string]any{
+		"job_id":     job.ID,
+		"status":     job.Status,
+		"progress":   progress,
+		"done_items": job.DoneItems,
+		"total_items": job.TotalItems,
+		"error_msg":  job.ErrorMsg,
+		"job":        job,
+	}
 	if job.Status == "done" && job.OutputKey != "" {
 		resp["download_url"] = s.signMediaURL(p.TenantID, job.OutputKey, "export")
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) buildBatchResponse(ctx context.Context, tenantID string, batch store.Batch, items []store.BatchItem, skippedGeo bool) map[string]any {
+	var clusters []engine.BatchCluster
+	_ = json.Unmarshal([]byte(batch.ClustersJSON), &clusters)
+
+	byCluster := make(map[string][]map[string]any)
+	itemViews := make([]map[string]any, 0, len(items))
+
+	for _, it := range items {
+		var crit any
+		if it.CriticJSON != "" && it.CriticJSON != "{}" {
+			_ = json.Unmarshal([]byte(it.CriticJSON), &crit)
+		}
+		filename := it.AssetID
+		thumbURL := s.signMediaURL(tenantID, it.PreviewKey, "batch_preview")
+		var recObj any
+		if a, err := s.store.GetAsset(ctx, tenantID, it.AssetID); err == nil {
+			filename = a.Filename
+			if thumbURL == "" {
+				thumbURL = s.signMediaURL(tenantID, a.ThumbKey, "thumb")
+			}
+			revID := it.AppliedRevisionID
+			if revID == "" {
+				revID = a.HeadRevisionID
+			}
+			if rev, rerr := s.store.GetRevision(ctx, tenantID, revID); rerr == nil {
+				if parsed, perr := recipe.Parse([]byte(rev.RecipeJSON)); perr == nil {
+					recObj = parsed
+				}
+			}
+		}
+		card := map[string]any{
+			"id":                  it.ID,
+			"asset_id":            it.AssetID,
+			"filename":            filename,
+			"thumb_url":           thumbURL,
+			"preview_url":         thumbURL,
+			"cluster_id":          it.ClusterID,
+			"is_anchor":           it.IsAnchor,
+			"anchor_revision_id":  it.AnchorRevisionID,
+			"applied_revision_id": it.AppliedRevisionID,
+			"delta_ev":            it.DeltaEV,
+			"delta_cct":           it.DeltaCCT,
+			"deviation_score":     it.DeviationScore,
+			"is_outlier":          it.IsOutlier,
+			"critic":              crit,
+			"recipe":              recObj,
+			"status":              it.Status,
+		}
+		itemViews = append(itemViews, card)
+		byCluster[it.ClusterID] = append(byCluster[it.ClusterID], card)
+	}
+
+	clusterViews := make([]map[string]any, 0, len(clusters))
+	for _, cl := range clusters {
+		cards := byCluster[cl.ClusterID]
+		if cards == nil {
+			cards = []map[string]any{}
+		}
+		clusterViews = append(clusterViews, map[string]any{
+			"cluster_id":      cl.ClusterID,
+			"label":           cl.Label,
+			"anchor_asset_id": cl.AnchorAssetID,
+			"asset_ids":       cl.AssetIDs,
+			"ev_std":          cl.EVStd,
+			"cct_std":         cl.CCTStd,
+			"items":           cards,
+		})
+	}
+
+	return map[string]any{
+		"batch_id":                 batch.ID,
+		"project_id":               batch.ProjectID,
+		"batch":                    batch,
+		"clusters":                 clusterViews,
+		"items":                    itemViews,
+		"skipped_geometric_shapes": skippedGeo,
+	}
+}
+
+// sanitizeFilenameBase removes directory separators, ".." traversal sequences, and control characters
+// to prevent ZIP Slip or local path traversal when writing exported entries.
+func sanitizeFilenameBase(filename string) string {
+	// Strip both POSIX and Windows directory prefixes
+	s := strings.ReplaceAll(filename, "\\", "/")
+	if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	ext := filepath.Ext(s)
+	if ext != "" && len(ext) < len(s) {
+		s = strings.TrimSuffix(s, ext)
+	}
+	s = strings.ReplaceAll(s, "..", "_")
+	var sb strings.Builder
+	for _, r := range s {
+		if r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' || unicode.IsControl(r) {
+			sb.WriteByte('_')
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	out := strings.Trim(sb.String(), ". ")
+	if out == "" {
+		return "photo"
+	}
+	if len([]rune(out)) > 80 {
+		out = string([]rune(out)[:80])
+	}
+	return out
 }
 
 func (s *Server) stageCustomLUTForRecipe(ctx context.Context, tenantID string, rec recipe.EditRecipe, dir string) string {

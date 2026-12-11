@@ -58,23 +58,36 @@ export function ExportDialog(props: ExportDialogProps) {
 
   let dialogRef: HTMLDialogElement | undefined;
 
-  // Fallback light-dismiss for browsers without native `closedby` (Safari)
+  // Fallback light-dismiss for Safari using pointerdown+pointerup to prevent accidental drag-out close
   onMount(() => {
     const el = dialogRef;
     if (!el) return;
-    const handleBackdrop = (event: MouseEvent) => {
-      if ("closedBy" in HTMLDialogElement.prototype) return;
-      if (event.target !== el) return;
+    let downOnBackdrop = false;
+    const isOutside = (ev: PointerEvent) => {
+      if (ev.target !== el) return false;
       const rect = el.getBoundingClientRect();
-      const inside =
-        rect.top <= event.clientY &&
-        event.clientY <= rect.top + rect.height &&
-        rect.left <= event.clientX &&
-        event.clientX <= rect.left + rect.width;
-      if (!inside) el.close();
+      return !(
+        rect.top <= ev.clientY &&
+        ev.clientY <= rect.top + rect.height &&
+        rect.left <= ev.clientX &&
+        ev.clientX <= rect.left + rect.width
+      );
     };
-    el.addEventListener("click", handleBackdrop);
-    onCleanup(() => el.removeEventListener("click", handleBackdrop));
+    const onDown = (ev: PointerEvent) => {
+      if ("closedBy" in HTMLDialogElement.prototype) return;
+      downOnBackdrop = isOutside(ev);
+    };
+    const onUp = (ev: PointerEvent) => {
+      if ("closedBy" in HTMLDialogElement.prototype) return;
+      if (downOnBackdrop && isOutside(ev)) el.close();
+      downOnBackdrop = false;
+    };
+    el.addEventListener("pointerdown", onDown);
+    el.addEventListener("pointerup", onUp);
+    onCleanup(() => {
+      el.removeEventListener("pointerdown", onDown);
+      el.removeEventListener("pointerup", onUp);
+    });
   });
 
   createEffect(() => {

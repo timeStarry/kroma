@@ -1,11 +1,10 @@
 /**
- * 1:1 Tone Curve Editor (`DESIGN.md` Section 4)
- * - Recessed 1:1 square canvas with live luminance histogram underlay
- * - Channel tabs [RGB | R | G | B]
+ * 1:1 Tone Curve Editor (`DESIGN.md` Section 4 · R2 Hardened)
+ * - Recessed 1:1 square canvas with live luminance histogram underlay + ResizeObserver
  * - Exact Fritsch-Carlson monotone cubic Hermite LUT shared with pipeline.rs & webgl.ts
- * - Click to add point (up to 16), drag to shape, double-click or right-click to delete
+ * - Pointer + full keyboard control point editing (Arrow keys nudge/switch, Delete removes)
  */
-import { createEffect, createSignal, onMount } from "solid-js";
+import { createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import {
   buildMonotoneCurveLut,
   clamp,
@@ -34,6 +33,7 @@ const CHANNELS: { key: CurveChannelKey; label: string; colorVar: string }[] = [
 
 export function ToneCurve(props: ToneCurveProps) {
   const [channel, setChannel] = createSignal<CurveChannelKey>("rgb");
+  const [selectedIndex, setSelectedIndex] = createSignal(0);
   let canvasRef: HTMLCanvasElement | undefined;
   let dragIndex = -1;
 
@@ -59,7 +59,7 @@ export function ToneCurve(props: ToneCurveProps) {
     const canvas = canvasRef;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const cssSize = Math.max(180, Math.round(rect.width || 220));
+    const cssSize = Math.max(160, Math.round(rect.width || 220));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     if (canvas.width !== cssSize * dpr || canvas.height !== cssSize * dpr) {
       canvas.width = cssSize * dpr;
@@ -75,7 +75,8 @@ export function ToneCurve(props: ToneCurveProps) {
     const styles = getComputedStyle(document.documentElement);
 
     const bgInset = styles.getPropertyValue("--kr-bg-inset").trim() || "#101010";
-    const gridCol = styles.getPropertyValue("--kr-border-subtle").trim() || "rgba(255,255,255,0.07)";
+    const gridCol =
+      styles.getPropertyValue("--kr-border-subtle").trim() || "rgba(255,255,255,0.07)";
     const histCol = styles.getPropertyValue("--kr-hist-luma").trim() || "rgba(235,235,235,0.28)";
     const chSpec = CHANNELS.find((c) => c.key === channel())!;
     const strokeCol = styles.getPropertyValue(chSpec.colorVar).trim() || "#e6e6e6";
@@ -84,7 +85,6 @@ export function ToneCurve(props: ToneCurveProps) {
     ctx.fillStyle = bgInset;
     ctx.fillRect(0, 0, w, h);
 
-    // 4x4 optical grid
     ctx.strokeStyle = gridCol;
     ctx.lineWidth = 1 * dpr;
     for (let i = 0; i <= 4; i++) {
@@ -99,7 +99,6 @@ export function ToneCurve(props: ToneCurveProps) {
       ctx.stroke();
     }
 
-    // Identity diagonal guide
     ctx.beginPath();
     ctx.setLineDash([3 * dpr, 3 * dpr]);
     ctx.moveTo(pad, pad + inner);
@@ -107,7 +106,6 @@ export function ToneCurve(props: ToneCurveProps) {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Live luminance histogram underlay
     const tel = props.telemetry;
     if (tel && tel.maxBin > 0) {
       const bins =
@@ -132,7 +130,6 @@ export function ToneCurve(props: ToneCurveProps) {
       ctx.fill();
     }
 
-    // Fritsch-Carlson Monotone Cubic Spline LUT curve
     const pts = activePoints();
     const lut = buildMonotoneCurveLut(pts);
     ctx.strokeStyle = strokeCol;
@@ -146,25 +143,35 @@ export function ToneCurve(props: ToneCurveProps) {
     }
     ctx.stroke();
 
-    // Control points
+    const activeIdx = dragIndex !== -1 ? dragIndex : selectedIndex();
     for (let i = 0; i < pts.length; i++) {
       const px = pad + pts[i][0] * inner;
       const py = pad + (1 - pts[i][1]) * inner;
+      const isActive = i === activeIdx;
       ctx.beginPath();
-      ctx.arc(px, py, 4.2 * dpr, 0, Math.PI * 2);
-      ctx.fillStyle = i === dragIndex ? accent : bgInset;
+      ctx.arc(px, py, (isActive ? 4.6 : 3.8) * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = isActive ? accent : bgInset;
       ctx.fill();
-      ctx.strokeStyle = i === dragIndex ? accent : strokeCol;
+      ctx.strokeStyle = isActive ? accent : strokeCol;
       ctx.lineWidth = 1.6 * dpr;
       ctx.stroke();
     }
   };
 
-  onMount(draw);
+  onMount(() => {
+    draw();
+    if (canvasRef && typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => draw());
+      ro.observe(canvasRef);
+      onCleanup(() => ro.disconnect());
+    }
+  });
+
   createEffect(() => {
     void props.value;
     void props.telemetry;
     void channel();
+    void selectedIndex();
     draw();
   });
 
@@ -208,7 +215,10 @@ export function ToneCurve(props: ToneCurveProps) {
                 "has-dot": props.value[ch.key].length >= 2,
               }}
               aria-selected={channel() === ch.key}
-              onClick={() => setChannel(ch.key)}
+              onClick={() => {
+                setChannel(ch.key);
+                setSelectedIndex(0);
+              }}
             >
               {ch.label}
             </button>
@@ -222,6 +232,7 @@ export function ToneCurve(props: ToneCurveProps) {
           disabled={props.disabled}
           onClick={() => {
             setChannelPoints([[0, 0], [1, 1]]);
+            setSelectedIndex(0);
             props.onCommit?.();
           }}
         >
@@ -233,7 +244,59 @@ export function ToneCurve(props: ToneCurveProps) {
         <canvas
           ref={canvasRef}
           class="kr-curve-canvas"
-          aria-label="色调曲线交互画布，单击添加控制点，双击删除控制点"
+          tabindex={props.disabled ? -1 : 0}
+          role="application"
+          aria-label="色调曲线交互画布，单击添加控制点，方向键微调控制点，Delete 删除控制点"
+          onKeyDown={(e) => {
+            if (props.disabled) return;
+            const pts = activePoints().map((p): CurvePoint => [p[0], p[1]]);
+            const idx = clamp(selectedIndex(), 0, pts.length - 1);
+            const step = e.shiftKey ? 0.005 : 0.025;
+            if (e.key === "ArrowUp") {
+              e.preventDefault();
+              pts[idx] = [pts[idx][0], clamp(pts[idx][1] + step, 0, 1)];
+              setChannelPoints(pts);
+            } else if (e.key === "ArrowDown") {
+              e.preventDefault();
+              pts[idx] = [pts[idx][0], clamp(pts[idx][1] - step, 0, 1)];
+              setChannelPoints(pts);
+            } else if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              if (e.altKey) {
+                setSelectedIndex(Math.max(0, idx - 1));
+              } else if (idx > 0 && idx < pts.length - 1) {
+                const minX = pts[idx - 1][0] + 0.015;
+                pts[idx] = [clamp(pts[idx][0] - step, minX, pts[idx + 1][0] - 0.015), pts[idx][1]];
+                setChannelPoints(pts);
+              } else {
+                setSelectedIndex(Math.max(0, idx - 1));
+              }
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              if (e.altKey) {
+                setSelectedIndex(Math.min(pts.length - 1, idx + 1));
+              } else if (idx > 0 && idx < pts.length - 1) {
+                const maxX = pts[idx + 1][0] - 0.015;
+                pts[idx] = [clamp(pts[idx][0] + step, pts[idx - 1][0] + 0.015, maxX), pts[idx][1]];
+                setChannelPoints(pts);
+              } else {
+                setSelectedIndex(Math.min(pts.length - 1, idx + 1));
+              }
+            } else if (e.key === "Backspace" || e.key === "Delete") {
+              if (idx > 0 && idx < pts.length - 1 && pts.length > 2) {
+                e.preventDefault();
+                pts.splice(idx, 1);
+                setSelectedIndex(Math.max(0, idx - 1));
+                setChannelPoints(pts);
+                props.onCommit?.();
+              }
+            }
+          }}
+          onKeyUp={(e) => {
+            if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+              props.onCommit?.();
+            }
+          }}
           onPointerDown={(e) => {
             if (props.disabled || e.button !== 0) return;
             const [nx, ny] = toNorm(e);
@@ -241,10 +304,12 @@ export function ToneCurve(props: ToneCurveProps) {
             const hit = findHitPoint(nx, ny, pts);
             if (hit !== -1) {
               dragIndex = hit;
+              setSelectedIndex(hit);
             } else if (pts.length < 16) {
               pts.push([nx, ny]);
               pts.sort((a, b) => a[0] - b[0]);
               dragIndex = pts.findIndex((p) => p[0] === nx && p[1] === ny);
+              setSelectedIndex(dragIndex);
               setChannelPoints(pts);
             }
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -273,6 +338,7 @@ export function ToneCurve(props: ToneCurveProps) {
             const hit = findHitPoint(nx, ny, pts);
             if (hit > 0 && hit < pts.length - 1 && pts.length > 2) {
               pts.splice(hit, 1);
+              setSelectedIndex(Math.max(0, hit - 1));
               setChannelPoints(pts);
               props.onCommit?.();
             }
@@ -285,6 +351,7 @@ export function ToneCurve(props: ToneCurveProps) {
             const hit = findHitPoint(nx, ny, pts);
             if (hit > 0 && hit < pts.length - 1 && pts.length > 2) {
               pts.splice(hit, 1);
+              setSelectedIndex(Math.max(0, hit - 1));
               setChannelPoints(pts);
               props.onCommit?.();
             }

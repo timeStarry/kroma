@@ -1,17 +1,16 @@
 /**
- * Lighting-Clustered Batch Consistency Lightbox Wall (`DESIGN.md` Section 3.5)
- * - Groups photos by lighting cluster with EV/CCT variance
- * - Marks Anchor photo badge (`锚点`) with toggle to reassign anchor
- * - Bottom telemetry strip per card: ΔEV / ΔCCT deviation cursor & Inlier/Outlier geometric dot
- * - Top filters: [全部 | 仅看离群 | 按偏差排序] + Propagate Anchor + Batch Export ZIP
- * - Double-click or button jumps to Single Darkroom with return banner
+ * Lighting-Clustered Batch Consistency Lightbox Wall (`DESIGN.md` Section 3.5 · R2 Upgraded)
+ * - Distinguishes single-click selection from double-click entering Single Darkroom
+ * - Wires real Batch Audit (`POST /api/v1/batches/{id}/audit`) for Top-9 outlier repair
+ * - Wires real Async Batch ZIP Export with progress bar & download trigger
  */
 import { createSignal, For, Show } from "solid-js";
-import type { BatchAssetCard, BatchState } from "../api/client";
+import type { BatchAssetCard, BatchState, ExportJobStatus } from "../api/client";
 import {
   AlertHexIcon,
   CheckCircleIcon,
   DownloadIcon,
+  EyeIcon,
   PinIcon,
   ResetIcon,
   SparkleIcon,
@@ -22,15 +21,19 @@ export type BatchFilterMode = "all" | "outliers" | "by_deviation";
 export interface BatchWallProps {
   batch: BatchState | null;
   busy: boolean;
+  exportJob: ExportJobStatus | null;
   onRecluster: () => void;
   onSetAnchor: (clusterId: string, assetId: string) => void;
   onPropagateCluster: (clusterId: string) => void;
+  onAuditBatch: () => void;
   onBatchExport: () => void;
+  onDownloadExportZip: (url: string, filename: string) => void;
   onOpenAssetInDarkroom: (assetId: string) => void;
 }
 
 export function BatchWall(props: BatchWallProps) {
   const [filter, setFilter] = createSignal<BatchFilterMode>("all");
+  const [selectedAssetId, setSelectedAssetId] = createSignal<string | null>(null);
 
   const filterCards = (items: readonly BatchAssetCard[]): BatchAssetCard[] => {
     let list = [...items];
@@ -101,15 +104,62 @@ export function BatchWall(props: BatchWallProps) {
           </button>
           <button
             type="button"
+            class="kr-control-btn"
+            disabled={props.busy || totalCount() === 0}
+            onClick={props.onAuditBatch}
+            title="使用 VLM 抽检 Top-9 离群帧 3×3 联系表并自动修补"
+          >
+            <EyeIcon size={13} />
+            <span>AI 抽检并修补 Top-9 离群帧</span>
+          </button>
+          <button
+            type="button"
             class="kr-primary-btn"
             disabled={props.busy || totalCount() === 0}
             onClick={props.onBatchExport}
           >
             <DownloadIcon size={14} />
-            <span>批量导出 ZIP</span>
+            <span>
+              {props.exportJob?.status === "running"
+                ? `打包中 (${props.exportJob.done_items}/${props.exportJob.total_items})`
+                : "批量导出 ZIP"}
+            </span>
           </button>
         </div>
       </div>
+
+      {/* Audit Summary / Export Job Status Strip */}
+      <Show when={props.batch?.audit_summary || props.exportJob}>
+        <div class="kr-batch-status-banner">
+          <Show when={props.batch?.audit_summary}>
+            <span class="kr-batch-audit-text">视觉抽检结论：{props.batch!.audit_summary}</span>
+          </Show>
+          <Show when={props.exportJob}>
+            {(job) => (
+              <div class="kr-batch-job-pill">
+                <span class="kr-num">
+                  {job().status === "running"
+                    ? `批量导出进行中 ${job().done_items}/${job().total_items}`
+                    : job().status === "done"
+                      ? `已生成 ${job().output_filename}`
+                      : `导出失败：${job().error_msg ?? "未知错误"}`}
+                </span>
+                <Show when={job().status === "done" && job().download_url}>
+                  <button
+                    type="button"
+                    class="kr-primary-btn kr-btn-xs"
+                    onClick={() =>
+                      props.onDownloadExportZip(job().download_url!, job().output_filename)
+                    }
+                  >
+                    下载 ZIP
+                  </button>
+                </Show>
+              </div>
+            )}
+          </Show>
+        </div>
+      </Show>
 
       {/* Clustered Lightbox Canvas */}
       <div class="kr-batch-scroll">
@@ -154,21 +204,25 @@ export function BatchWall(props: BatchWallProps) {
                   <div class="kr-batch-grid">
                     <For each={cards()}>
                       {(card) => {
-                        const devPct = () => Math.min(100, Math.max(4, Math.round(card.deviation_score * 100)));
+                        const devPct = () =>
+                          Math.min(100, Math.max(4, Math.round(card.deviation_score * 100)));
+                        const isSelected = () => selectedAssetId() === card.asset_id;
                         return (
                           <article
                             class="kr-batch-card"
                             classList={{
                               "is-anchor": card.is_anchor,
                               "is-outlier": card.is_outlier,
+                              "is-selected": isSelected(),
                             }}
                           >
                             <button
                               type="button"
                               class="kr-batch-thumb-btn"
+                              aria-pressed={isSelected()}
+                              onClick={() => setSelectedAssetId(card.asset_id)}
                               onDblClick={() => props.onOpenAssetInDarkroom(card.asset_id)}
-                              onClick={() => props.onOpenAssetInDarkroom(card.asset_id)}
-                              title="点击进入单图暗房精修"
+                              title="单击选中卡片，双击进入单图暗房精修"
                             >
                               <img
                                 src={card.thumb_url}
@@ -203,7 +257,6 @@ export function BatchWall(props: BatchWallProps) {
                                 </span>
                               </div>
 
-                              {/* ΔEV / ΔCCT Telemetry + Deviation Cursor Bar */}
                               <div class="kr-batch-telemetry kr-num">
                                 <span>
                                   ΔEV {card.delta_ev >= 0 ? "+" : ""}
@@ -227,6 +280,7 @@ export function BatchWall(props: BatchWallProps) {
                                   <button
                                     type="button"
                                     class="kr-mini-btn"
+                                    disabled={props.busy}
                                     onClick={() =>
                                       props.onSetAnchor(cluster.cluster_id, card.asset_id)
                                     }

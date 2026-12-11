@@ -1,12 +1,13 @@
 /**
- * Left AI Collaboration Panel (`DESIGN.md` Section 3)
+ * Left AI Collaboration Panel (`DESIGN.md` Section 3 · R2 Upgraded)
  * - Global Taste Memory collapsible bar
- * - Reference Image attachment capsule
- * - Streaming SSE tool trace
- * - Parameter Diff Chips (top 5 + collapse toggle, region mask hover fade-in, old -> new tooltip, click cross-panel pulse)
- * - Variant Blind-Selection Cards (thumbnails blitted onto 2D canvas from the single WebGL2 context)
- * - Active Lock Bar (`生效锁定条`) pinned directly above composer with instant `×` unlock
- * - Running state `停止 (Esc)` with 250ms delayed Tier 0 loading guard
+ * - Reference Image attachment capsule (real server upload when online)
+ * - Streaming SSE tool trace + Chinese route badges
+ * - Parameter Diff Chips (top 5 + collapse toggle, region mask hover, click cross-panel focus)
+ * - NEW: Real-time AI Grading Blend Intensity Slider (0%–150%, 0ms WebGL2, 0 Token!)
+ * - Variant Blind-Selection Cards (cover-cropped 2D Canvas blit from single WebGL2 context)
+ * - Active Lock Bar (`生效锁定条`) + per-turn `sourcePrompt` retry & error retry
+ * - IME composition-safe Enter handling (`!e.isComposing`)
  */
 import { createEffect, createSignal, For, Show } from "solid-js";
 import type { AgentRunMode, CriticReport, VariantCandidate } from "../api/client";
@@ -17,6 +18,7 @@ import {
   type LocalOp,
   type RegionKind,
 } from "../engine/recipe";
+import { GradingSlider } from "./GradingSlider";
 import {
   AlertHexIcon,
   CheckCircleIcon,
@@ -25,6 +27,7 @@ import {
   GridIcon,
   ImageIcon,
   LockIcon,
+  ResetIcon,
   SendIcon,
   SlidersIcon,
   SparkleIcon,
@@ -40,6 +43,7 @@ export interface AgentToolTraceItem {
 }
 
 export interface AgentConflictInfo {
+  branchRevisionId: string;
   agentSummary: string;
   agentRecipe: EditRecipe;
   conflictingFields: string[];
@@ -49,6 +53,7 @@ export interface AgentTurn {
   id: string;
   role: "user" | "assistant";
   text: string;
+  sourcePrompt?: string;
   mode?: AgentRunMode;
   routeLabel?: string;
   toolSteps?: AgentToolTraceItem[];
@@ -59,6 +64,9 @@ export interface AgentTurn {
   conflict?: AgentConflictInfo | null;
   tasteSuggestion?: string | null;
   refThumbUrl?: string | null;
+  baseRecipe?: EditRecipe | null;
+  committedRecipe?: EditRecipe | null;
+  blendPercent?: number;
   isError?: boolean;
   isSafeAbort?: boolean;
 }
@@ -69,11 +77,11 @@ export interface AgentPanelProps {
   lockedFields: readonly string[];
   localOps: readonly LocalOp[];
   isRunning: boolean;
-  showRunningVisual: boolean; // delayed 250ms for Tier 0 anti-flash
-  activeVariantIndex: number | null; // 0, 1, 2 or null
+  showRunningVisual: boolean;
+  activeVariantIndex: number | null;
   multiUpMode: "off" | "2up" | "3up";
   hasActiveAsset: boolean;
-  refImage: { name: string; thumbUrl: string; file?: File } | null;
+  refImage: { name: string; thumbUrl: string; uploading?: boolean; assetId?: string } | null;
   onOpenTaste: () => void;
   onQuickSaveTaste: (snippet: string) => void;
   onSubmitPrompt: (prompt: string, mode: AgentRunMode) => void;
@@ -82,6 +90,8 @@ export interface AgentPanelProps {
   onClearRefImage: () => void;
   onUnlockField: (lockKey: string) => void;
   onRetryUnlocked: (blockedKeys: string[], promptText: string) => void;
+  onBlendTurn: (turnId: string, percent: number) => void;
+  onCommitBlend: () => void;
   onHoverDiffChip: (region: RegionKind | null) => void;
   onClickDiffChip: (chip: DiffChip) => void;
   onPreviewVariant: (index: number | null) => void;
@@ -145,17 +155,10 @@ export function AgentPanel(props: AgentPanelProps) {
 
   const handleSend = () => {
     const text = input().trim();
-    if (!text || props.isRunning || !props.hasActiveAsset) return;
+    if (!text || props.isRunning || !props.hasActiveAsset || props.refImage?.uploading) return;
     const effectiveMode: AgentRunMode = props.refImage && mode() === "auto" ? "reference" : mode();
     props.onSubmitPrompt(text, effectiveMode);
     setInput("");
-  };
-
-  const lastUserPrompt = () => {
-    for (let i = props.turns.length - 1; i >= 0; i--) {
-      if (props.turns[i].role === "user") return props.turns[i].text;
-    }
-    return "重新调整当前画面";
   };
 
   return (
@@ -226,27 +229,26 @@ export function AgentPanel(props: AgentPanelProps) {
                   <div class="kr-assistant-card">
                     {/* Header: Route Badge + Critic Pill */}
                     <div class="kr-assistant-head">
-                      <span class="kr-route-badge">
-                        {turn.routeLabel ?? "暗房引擎"}
-                      </span>
-                      <Show when={turn.critic}>
-                        {(c) => (
-                          <span
-                            class="kr-mini-critic kr-num"
-                            classList={{
-                              "is-pass": c().verdict === "PASS",
-                              "is-warn": c().verdict === "WARN",
-                              "is-fail": c().verdict === "FAIL",
-                            }}
+                      <span class="kr-route-badge">{turn.routeLabel ?? "暗房引擎"}</span>
+                      <Show when={turn.critic && Number.isFinite(turn.critic.score)}>
+                        <span
+                          class="kr-mini-critic kr-num"
+                          classList={{
+                            "is-pass": turn.critic!.verdict === "PASS",
+                            "is-warn": turn.critic!.verdict === "WARN",
+                            "is-fail": turn.critic!.verdict === "FAIL",
+                          }}
+                        >
+                          <Show
+                            when={turn.critic!.verdict === "PASS"}
+                            fallback={<AlertHexIcon size={12} />}
                           >
-                            <Show when={c().verdict === "PASS"} fallback={<AlertHexIcon size={12} />}>
-                              <CheckCircleIcon size={12} />
-                            </Show>
-                            <span>
-                              {Math.round(c().score)} · {c().verdict}
-                            </span>
+                            <CheckCircleIcon size={12} />
+                          </Show>
+                          <span>
+                            {Math.round(turn.critic!.score)} · {turn.critic!.verdict}
                           </span>
-                        )}
+                        </span>
                       </Show>
                     </div>
 
@@ -259,9 +261,7 @@ export function AgentPanel(props: AgentPanelProps) {
                           aria-expanded={expandedTraceTurns().has(turn.id)}
                           onClick={() => toggleTurnSet(setExpandedTraceTurns, turn.id)}
                         >
-                          <span class="kr-num">
-                            执行轨迹 ({turn.toolSteps!.length} 步)
-                          </span>
+                          <span>执行轨迹 ({turn.toolSteps!.length} 步)</span>
                           <ChevronDownIcon size={12} />
                         </button>
                         <Show when={expandedTraceTurns().has(turn.id)}>
@@ -284,6 +284,23 @@ export function AgentPanel(props: AgentPanelProps) {
 
                     <p class="kr-assistant-text">{turn.text}</p>
 
+                    {/* Retry Action on Failed / Safe-Aborted Turns */}
+                    <Show when={(turn.isError || turn.isSafeAbort) && turn.sourcePrompt}>
+                      <div class="kr-retry-row">
+                        <button
+                          type="button"
+                          class="kr-control-btn kr-btn-sm"
+                          disabled={props.isRunning}
+                          onClick={() =>
+                            props.onSubmitPrompt(turn.sourcePrompt!, turn.mode ?? "auto")
+                          }
+                        >
+                          <ResetIcon size={12} />
+                          <span>重新执行此指令</span>
+                        </button>
+                      </div>
+                    </Show>
+
                     {/* Blocked Locked Modules Notice */}
                     <Show when={turn.blockedLockedFields && turn.blockedLockedFields.length > 0}>
                       <div class="kr-blocked-lock-notice">
@@ -299,12 +316,34 @@ export function AgentPanel(props: AgentPanelProps) {
                         <button
                           type="button"
                           class="kr-mini-btn"
+                          disabled={props.isRunning}
                           onClick={() =>
-                            props.onRetryUnlocked(turn.blockedLockedFields!, lastUserPrompt())
+                            props.onRetryUnlocked(
+                              turn.blockedLockedFields!,
+                              turn.sourcePrompt ?? "重新调整当前画面",
+                            )
                           }
                         >
                           临时解锁重调
                         </button>
+                      </div>
+                    </Show>
+
+                    {/* Real-time AI Grading Blend Intensity Slider (0%–150%, 0ms WebGL2, 0 Token) */}
+                    <Show when={turn.baseRecipe && turn.committedRecipe}>
+                      <div class="kr-blend-box">
+                        <GradingSlider
+                          label="AI 调色混合强度"
+                          value={turn.blendPercent ?? 100}
+                          defaultValue={100}
+                          min={0}
+                          max={150}
+                          step={1}
+                          unit="%"
+                          disabled={props.isRunning}
+                          onChange={(pct) => props.onBlendTurn(turn.id, pct)}
+                          onCommit={props.onCommitBlend}
+                        />
                       </div>
                     </Show>
 
@@ -350,7 +389,7 @@ export function AgentPanel(props: AgentPanelProps) {
                       })()}
                     </Show>
 
-                    {/* Variant Blind-Selection Stack (Single WebGL2 Context -> 2D Canvas Blit) */}
+                    {/* Variant Blind-Selection Stack */}
                     <Show when={turn.variants && turn.variants.length > 0}>
                       <div class="kr-variants-block">
                         <div class="kr-variants-bar">
@@ -408,7 +447,9 @@ export function AgentPanel(props: AgentPanelProps) {
                                       <div class="kr-variant-title">{variant.label}</div>
                                       <div class="kr-variant-hint">{variant.style_hint}</div>
                                       <div class="kr-variant-meta kr-num">
-                                        <span>Critic {Math.round(variant.critic.score)}</span>
+                                        <Show when={variant.critic && Number.isFinite(variant.critic.score)}>
+                                          <span>Critic {Math.round(variant.critic!.score)}</span>
+                                        </Show>
                                         <Show when={isPreviewing()}>
                                           <span class="kr-variant-live-tag">预览中</span>
                                         </Show>
@@ -489,7 +530,6 @@ export function AgentPanel(props: AgentPanelProps) {
           </For>
         </Show>
 
-        {/* Delayed Running Indicator */}
         <Show when={props.showRunningVisual}>
           <div class="kr-running-indicator">
             <span class="kr-pulse-dot" />
@@ -502,7 +542,7 @@ export function AgentPanel(props: AgentPanelProps) {
 
       {/* Bottom Composer Dock */}
       <div class="kr-composer-dock">
-        {/* Pinned Active Lock Bar directly above input (`DESIGN.md` Section 3.3) */}
+        {/* Pinned Active Lock Bar directly above input */}
         <Show when={props.lockedFields.length > 0}>
           <div class="kr-lock-bar" role="region" aria-label="生效锁定条">
             <div class="kr-lock-bar-title">
@@ -533,7 +573,9 @@ export function AgentPanel(props: AgentPanelProps) {
             <div class="kr-ref-capsule">
               <img src={refImg().thumbUrl} alt="参考风格图" class="kr-ref-thumb" />
               <div class="kr-ref-meta">
-                <span class="kr-ref-label">参考风格图（肤色保护开启）</span>
+                <span class="kr-ref-label">
+                  {refImg().uploading ? "正在上传参考图…" : "参考风格图（按住 R 对比）"}
+                </span>
                 <span class="kr-truncate kr-muted">{refImg().name}</span>
               </div>
               <button
@@ -573,12 +615,12 @@ export function AgentPanel(props: AgentPanelProps) {
             placeholder={
               props.hasActiveAsset
                 ? "描述调色意图，例如：天空压暗、去黄保肤、富士负片感…"
-                : "请先导入照片或点击右侧样片开始调色…"
+                : "请先导入照片或点击中央样片开始调色…"
             }
             value={input()}
             onInput={(e) => setInput(e.currentTarget.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
                 e.preventDefault();
                 handleSend();
               }
@@ -606,7 +648,7 @@ export function AgentPanel(props: AgentPanelProps) {
                 class="kr-icon-btn"
                 classList={{ "is-active": Boolean(props.refImage) }}
                 disabled={!props.hasActiveAsset || props.isRunning}
-                title="挂载参考风格图（自动切换至参考迁移模式）"
+                title="挂载参考风格图（自动上传并切换至参考迁移模式）"
                 aria-label="挂载参考风格图"
                 onClick={() => refFileInput?.click()}
               >
@@ -640,7 +682,7 @@ export function AgentPanel(props: AgentPanelProps) {
                 <button
                   type="button"
                   class="kr-primary-btn kr-btn-sm"
-                  disabled={!props.hasActiveAsset || !input().trim()}
+                  disabled={!props.hasActiveAsset || !input().trim() || Boolean(props.refImage?.uploading)}
                   onClick={handleSend}
                 >
                   <SendIcon size={13} />

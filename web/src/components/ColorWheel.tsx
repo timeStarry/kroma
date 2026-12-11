@@ -1,20 +1,21 @@
 /**
- * 3-Way Darkroom Color Grading Wheels (`DESIGN.md` Section 4)
- * - Top segmented switcher: [阴影 | 中间调 | 高光 | 总览]
- * - Default single-zone 168px low-luminance calibration wheel + dedicated luminance slider
- * - Plus Balance & Blending sliders; Shift+drag 0.1x precision; double-click resets wheel
+ * 3-Way Darkroom Color Grading Wheels (`DESIGN.md` Section 4 · R2 Hardened)
+ * - Caches static low-luminance color disc onto an offscreen canvas (60fps zero re-rasterize!)
+ * - Supports keyboard arrow navigation (Shift = 0.1x fine step, Backspace/Delete = reset)
+ * - Supports external `focusZone` switching when user clicks a Diff Chip in AgentPanel
  */
 import { createEffect, createSignal, onMount, Show } from "solid-js";
 import { clamp, type ColorGradingRecipe, type ColorWheelValue } from "../engine/recipe";
 import { GradingSlider } from "./GradingSlider";
 
-type WheelZone = "shadows" | "midtones" | "highlights";
+export type WheelZone = "shadows" | "midtones" | "highlights";
 type WheelTab = WheelZone | "overview";
 
 export interface ColorWheelProps {
   value: ColorGradingRecipe;
   disabled?: boolean;
   highlightControlId?: string | null;
+  focusZone?: WheelZone | null;
   onChange: (next: ColorGradingRecipe) => void;
   onCommit?: () => void;
 }
@@ -36,6 +37,45 @@ function hsvToRgb(hDeg: number, s: number, v: number): [number, number, number] 
   return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
 }
 
+const discBitmapCache = new Map<string, HTMLCanvasElement>();
+
+function getCachedColorDisc(w: number, h: number, dpr: number): HTMLCanvasElement {
+  const key = `${w}x${h}@${dpr}`;
+  const cached = discBitmapCache.get(key);
+  if (cached) return cached;
+
+  const off = document.createElement("canvas");
+  off.width = w;
+  off.height = h;
+  const ctx = off.getContext("2d")!;
+  const cx = w / 2;
+  const cy = h / 2;
+  const radius = Math.min(cx, cy) - 4 * dpr;
+
+  const img = ctx.createImageData(w, h);
+  for (let py = 0; py < h; py++) {
+    for (let px = 0; px < w; px++) {
+      const dx = px - cx;
+      const dy = py - cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= radius) {
+        const sat = dist / radius;
+        const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+        const [r, g, b] = hsvToRgb(deg, sat * 0.52, 0.24 + sat * 0.16);
+        const idx = (py * w + px) * 4;
+        const aa = dist > radius - 1.2 * dpr ? clamp((radius - dist) / (1.2 * dpr), 0, 1) : 1;
+        img.data[idx] = r;
+        img.data[idx + 1] = g;
+        img.data[idx + 2] = b;
+        img.data[idx + 3] = Math.round(aa * 255);
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  discBitmapCache.set(key, off);
+  return off;
+}
+
 function SingleWheelCanvas(props: {
   size: number;
   label: string;
@@ -54,51 +94,29 @@ function SingleWheelCanvas(props: {
     if (!canvas) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const size = props.size;
-    if (canvas.width !== Math.round(size * dpr) || canvas.height !== Math.round(size * dpr)) {
-      canvas.width = Math.round(size * dpr);
-      canvas.height = Math.round(size * dpr);
+    const w = Math.round(size * dpr);
+    const h = Math.round(size * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
     }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const w = canvas.width;
-    const h = canvas.height;
     const cx = w / 2;
     const cy = h / 2;
     const radius = Math.min(cx, cy) - 4 * dpr;
 
     ctx.clearRect(0, 0, w, h);
-
-    // Draw low-luminance darkroom calibration color disc
-    const img = ctx.createImageData(w, h);
-    for (let py = 0; py < h; py++) {
-      for (let px = 0; px < w; px++) {
-        const dx = px - cx;
-        const dy = py - cy;
-        const dist = Math.hypot(dx, dy);
-        if (dist <= radius) {
-          const sat = dist / radius;
-          const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
-          // Restrained low-luminance darkroom palette so it never fatigues color judgment
-          const [r, g, b] = hsvToRgb(deg, sat * 0.52, 0.24 + sat * 0.16);
-          const idx = (py * w + px) * 4;
-          const aa = dist > radius - 1.2 * dpr ? clamp((radius - dist) / (1.2 * dpr), 0, 1) : 1;
-          img.data[idx] = r;
-          img.data[idx + 1] = g;
-          img.data[idx + 2] = b;
-          img.data[idx + 3] = Math.round(aa * 255);
-        }
-      }
-    }
-    ctx.putImageData(img, 0, 0);
+    ctx.drawImage(getCachedColorDisc(w, h, dpr), 0, 0);
 
     const styles = getComputedStyle(document.documentElement);
-    const borderCol = styles.getPropertyValue("--kr-border-default").trim() || "rgba(255,255,255,0.12)";
+    const borderCol =
+      styles.getPropertyValue("--kr-border-default").trim() || "rgba(255,255,255,0.12)";
     const textMuted = styles.getPropertyValue("--kr-text-muted").trim() || "#6b6b6b";
     const accent = styles.getPropertyValue("--kr-accent").trim() || "#d99b43";
     const thumbCol = styles.getPropertyValue("--kr-text-primary").trim() || "#f2f2f2";
 
-    // Subtle concentric optical rings & crosshair
     ctx.strokeStyle = borderCol;
     ctx.lineWidth = 1 * dpr;
     ctx.beginPath();
@@ -119,13 +137,11 @@ function SingleWheelCanvas(props: {
     ctx.stroke();
     ctx.globalAlpha = 1;
 
-    // Reticle position
     const rad = (props.wheel.hue * Math.PI) / 180;
     const rDist = (props.wheel.sat / 100) * radius;
     const rx = cx + Math.cos(rad) * rDist;
     const ry = cy + Math.sin(rad) * rDist;
 
-    // Vector line from center
     if (props.wheel.sat > 0.5) {
       ctx.strokeStyle = accent;
       ctx.lineWidth = 1.2 * dpr;
@@ -135,7 +151,6 @@ function SingleWheelCanvas(props: {
       ctx.stroke();
     }
 
-    // Handle dot
     ctx.beginPath();
     ctx.arc(rx, ry, 5 * dpr, 0, Math.PI * 2);
     ctx.fillStyle = props.wheel.sat > 0.5 ? accent : thumbCol;
@@ -153,6 +168,20 @@ function SingleWheelCanvas(props: {
     draw();
   });
 
+  const applyVectorDelta = (dxNorm: number, dyNorm: number) => {
+    const curRad = (props.wheel.hue * Math.PI) / 180;
+    const curR = props.wheel.sat / 100;
+    const nx = Math.cos(curRad) * curR + dxNorm;
+    const ny = Math.sin(curRad) * curR + dyNorm;
+    const dist = Math.min(Math.hypot(nx, ny), 1);
+    const deg = ((Math.atan2(ny, nx) * 180) / Math.PI + 360) % 360;
+    props.onUpdate({
+      ...props.wheel,
+      hue: Math.round(deg),
+      sat: Math.round(dist * 100),
+    });
+  };
+
   const applyPointer = (clientX: number, clientY: number, shiftKey: boolean, isDelta: boolean) => {
     const canvas = canvasRef;
     if (!canvas || props.disabled) return;
@@ -161,17 +190,7 @@ function SingleWheelCanvas(props: {
     if (radius <= 0) return;
 
     if (shiftKey && isDelta) {
-      const curRad = (props.wheel.hue * Math.PI) / 180;
-      const curR = (props.wheel.sat / 100) * radius;
-      const nx = Math.cos(curRad) * curR + (clientX - prevX) * 0.15;
-      const ny = Math.sin(curRad) * curR + (clientY - prevY) * 0.15;
-      const dist = Math.min(Math.hypot(nx, ny), radius);
-      const deg = ((Math.atan2(ny, nx) * 180) / Math.PI + 360) % 360;
-      props.onUpdate({
-        ...props.wheel,
-        hue: Math.round(deg),
-        sat: Math.round((dist / radius) * 100),
-      });
+      applyVectorDelta(((clientX - prevX) * 0.15) / radius, ((clientY - prevY) * 0.15) / radius);
     } else {
       const dx = clientX - (rect.left + rect.width * 0.5);
       const dy = clientY - (rect.top + rect.height * 0.5);
@@ -195,10 +214,36 @@ function SingleWheelCanvas(props: {
         style={{ width: `${props.size}px`, height: `${props.size}px` }}
         role="slider"
         tabindex={props.disabled ? -1 : 0}
-        aria-label={`${props.label}色轮，色相 ${Math.round(props.wheel.hue)} 度，饱和度 ${Math.round(props.wheel.sat)}%`}
+        aria-label={`${props.label}色轮，色相 ${Math.round(props.wheel.hue)} 度，饱和度 ${Math.round(props.wheel.sat)}%，支持方向键微调`}
         aria-valuenow={Math.round(props.wheel.sat)}
         aria-valuemin={0}
         aria-valuemax={100}
+        onKeyDown={(e) => {
+          if (props.disabled) return;
+          const step = e.shiftKey ? 0.01 : 0.04;
+          if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            applyVectorDelta(-step, 0);
+          } else if (e.key === "ArrowRight") {
+            e.preventDefault();
+            applyVectorDelta(step, 0);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            applyVectorDelta(0, -step);
+          } else if (e.key === "ArrowDown") {
+            e.preventDefault();
+            applyVectorDelta(0, step);
+          } else if (e.key === "Backspace" || e.key === "Delete") {
+            e.preventDefault();
+            props.onUpdate({ ...props.wheel, hue: 0, sat: 0 });
+            props.onCommit?.();
+          }
+        }}
+        onKeyUp={(e) => {
+          if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+            props.onCommit?.();
+          }
+        }}
         onPointerDown={(e) => {
           if (props.disabled) return;
           dragging = true;
@@ -235,6 +280,12 @@ function SingleWheelCanvas(props: {
 
 export function ColorWheel(props: ColorWheelProps) {
   const [tab, setTab] = createSignal<WheelTab>("midtones");
+
+  createEffect(() => {
+    if (props.focusZone) {
+      setTab(props.focusZone);
+    }
+  });
 
   const tabs: { key: WheelTab; label: string }[] = [
     { key: "shadows", label: "阴影" },

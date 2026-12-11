@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     icc::{srgb_to_linear, srgb_to_linear_ext},
     io_safe::{resize_long_edge, write_gray_png},
-    pipeline::{inv_geometry_uv, linear_rgb_to_oklab, linear_rgb_to_perceptual_hs, luma_709, smoothstep},
+    pipeline::{
+        inv_geometry_uv, linear_rgb_to_oklab, linear_rgb_to_perceptual_hs, luma_709, smoothstep,
+    },
     recipe::{GeometryEdit, VALID_REGIONS},
 };
 
@@ -51,7 +53,11 @@ impl MaskPlane {
     /// Out-of-bounds `(u, v)` strictly returns `0.0` (matching `CONTRACTS.md` II.8).
     #[inline]
     pub fn sample_bilinear(&self, u: f32, v: f32) -> f32 {
-        if self.width == 0 || self.height == 0 || !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        if self.width == 0
+            || self.height == 0
+            || !(0.0..=1.0).contains(&u)
+            || !(0.0..=1.0).contains(&v)
+        {
             return 0.0;
         }
         let fx = u * self.width as f32 - 0.5;
@@ -164,11 +170,7 @@ pub struct ExtractedRegions {
 /// Pluggable semantic segmentation interface (v1.5 ONNX / BiRefNet / SAM-2 adapter hook).
 pub trait MaskProvider: Send + Sync {
     fn name(&self) -> &'static str;
-    fn extract_masks(
-        &self,
-        img: &RgbImage,
-        masks_dir: Option<&Path>,
-    ) -> Result<ExtractedRegions>;
+    fn extract_masks(&self, img: &RgbImage, masks_dir: Option<&Path>) -> Result<ExtractedRegions>;
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -179,11 +181,7 @@ impl MaskProvider for BuiltinPerceptualMaskProvider {
         "builtin_perceptual_guided_v1"
     }
 
-    fn extract_masks(
-        &self,
-        img: &RgbImage,
-        masks_dir: Option<&Path>,
-    ) -> Result<ExtractedRegions> {
+    fn extract_masks(&self, img: &RgbImage, masks_dir: Option<&Path>) -> Result<ExtractedRegions> {
         let small = resize_long_edge(img, MASK_MAX_EDGE);
         let w = small.width() as usize;
         let h = small.height() as usize;
@@ -241,10 +239,16 @@ impl MaskProvider for BuiltinPerceptualMaskProvider {
             for x in 0..w {
                 let xm1 = x.saturating_sub(1);
                 let xp1 = (x + 1).min(w - 1);
-                let gx = (guide_y[ym1 * w + xp1] + 2.0 * guide_y[y * w + xp1] + guide_y[yp1 * w + xp1])
-                    - (guide_y[ym1 * w + xm1] + 2.0 * guide_y[y * w + xm1] + guide_y[yp1 * w + xm1]);
-                let gy = (guide_y[yp1 * w + xm1] + 2.0 * guide_y[yp1 * w + x] + guide_y[yp1 * w + xp1])
-                    - (guide_y[ym1 * w + xm1] + 2.0 * guide_y[ym1 * w + x] + guide_y[ym1 * w + xp1]);
+                let gx =
+                    (guide_y[ym1 * w + xp1] + 2.0 * guide_y[y * w + xp1] + guide_y[yp1 * w + xp1])
+                        - (guide_y[ym1 * w + xm1]
+                            + 2.0 * guide_y[y * w + xm1]
+                            + guide_y[yp1 * w + xm1]);
+                let gy =
+                    (guide_y[yp1 * w + xm1] + 2.0 * guide_y[yp1 * w + x] + guide_y[yp1 * w + xp1])
+                        - (guide_y[ym1 * w + xm1]
+                            + 2.0 * guide_y[ym1 * w + x]
+                            + guide_y[ym1 * w + xp1]);
                 grad[y * w + x] = (gx * gx + gy * gy).sqrt() * 0.25;
             }
         }
@@ -302,22 +306,27 @@ impl MaskProvider for BuiltinPerceptualMaskProvider {
                 let blue_sky = (1.0 - smoothstep(18.0, 46.0, circular_diff_deg(hh, 212.0)))
                     * smoothstep(0.08, 0.24, hs)
                     * smoothstep(0.28, 0.52, l);
-                let overcast_sky = smoothstep(0.64, 0.84, l) * (1.0 - smoothstep(0.04, 0.11, chroma));
+                let overcast_sky =
+                    smoothstep(0.64, 0.84, l) * (1.0 - smoothstep(0.04, 0.11, chroma));
                 let sunset_sky = (1.0 - smoothstep(0.22, 0.52, ny))
                     * smoothstep(0.45, 0.70, l)
                     * (1.0 - smoothstep(15.0, 42.0, circular_diff_deg(hh, 32.0)))
                     * smoothstep(0.10, 0.30, hs);
-                p_sky[idx] = (pos_sky * smooth_tex * blue_sky.max(overcast_sky * 0.92).max(sunset_sky * 0.85))
-                    .clamp(0.0, 1.0);
+                p_sky[idx] = (pos_sky
+                    * smooth_tex
+                    * blue_sky.max(overcast_sky * 0.92).max(sunset_sky * 0.85))
+                .clamp(0.0, 1.0);
 
                 // 2. Skin prior: multicultural OKLab warm peach-brown locus
                 let l_ok_w = smoothstep(0.24, 0.36, l) * (1.0 - smoothstep(0.84, 0.94, l));
                 let a_ok_w = smoothstep(0.018, 0.035, a) * (1.0 - smoothstep(0.145, 0.185, a));
                 let b_ok_w = smoothstep(0.014, 0.030, b) * (1.0 - smoothstep(0.135, 0.175, b));
-                let c_ok_w = smoothstep(0.026, 0.045, chroma) * (1.0 - smoothstep(0.17, 0.22, chroma));
+                let c_ok_w =
+                    smoothstep(0.026, 0.045, chroma) * (1.0 - smoothstep(0.17, 0.22, chroma));
                 let hue_ok_w = 1.0 - smoothstep(16.0, 30.0, circular_diff_deg(ok_hue, 46.0));
                 let tex_skin = 1.0 - smoothstep(0.10, 0.22, g);
-                p_skin[idx] = (l_ok_w * a_ok_w * b_ok_w * c_ok_w * hue_ok_w * tex_skin).clamp(0.0, 1.0);
+                p_skin[idx] =
+                    (l_ok_w * a_ok_w * b_ok_w * c_ok_w * hue_ok_w * tex_skin).clamp(0.0, 1.0);
 
                 // 3. Foliage prior: natural greens / yellow-greens / deep pine
                 let green_hue = 1.0 - smoothstep(32.0, 56.0, circular_diff_deg(hh, 118.0));
@@ -376,7 +385,10 @@ impl MaskProvider for BuiltinPerceptualMaskProvider {
         let q_skin = guided_filter_box(&guide_y, &p_skin, w, h, radius.min(8), 0.004);
         let q_foliage = guided_filter_box(&guide_y, &p_foliage, w, h, radius, 0.005);
         let q_subject = guided_filter_box(&guide_y, &p_subject, w, h, radius, 0.008);
-        let q_background: Vec<f32> = q_subject.iter().map(|&v| (1.0 - v).clamp(0.0, 1.0)).collect();
+        let q_background: Vec<f32> = q_subject
+            .iter()
+            .map(|&v| (1.0 - v).clamp(0.0, 1.0))
+            .collect();
         let q_hi = guided_filter_box(&guide_y, &p_hi, w, h, radius, 0.012);
         let q_sh = guided_filter_box(&guide_y, &p_sh, w, h, radius, 0.012);
 

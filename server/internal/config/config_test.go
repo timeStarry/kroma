@@ -120,15 +120,19 @@ func TestProductionFailClosed(t *testing.T) {
 		})
 	}
 
-	// Valid production config succeeds
+	// Valid production config succeeds (also verify MEDIA_HMAC_SECRET & ENGINE_FAST_WORKERS aliases)
 	cfg, err := Load(mapLookup(map[string]string{
-		"APP_ENV":        "production",
-		"HMAC_SECRET":    goodHMAC,
-		"SESSION_SECRET": goodSess,
-		"OPENAI_API_KEY": "sk-secret-value-never-log",
+		"APP_ENV":             "production",
+		"MEDIA_HMAC_SECRET":   goodHMAC,
+		"SESSION_SECRET":      goodSess,
+		"ENGINE_FAST_WORKERS": "4",
+		"OPENAI_API_KEY":      "sk-secret-value-never-log",
 	}))
 	if err != nil {
-		t.Fatalf("expected valid production config to pass, got: %v", err)
+		t.Fatalf("expected valid production config with aliases to pass, got: %v", err)
+	}
+	if cfg.EngineInteractiveWorkers != 4 {
+		t.Fatalf("expected ENGINE_FAST_WORKERS=4, got %d", cfg.EngineInteractiveWorkers)
 	}
 	if strings.Contains(cfg.String(), "sk-secret-value-never-log") {
 		t.Fatalf("Config.String leaked OPENAI_API_KEY!")

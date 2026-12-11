@@ -1460,14 +1460,11 @@ impl EditRecipe {
         match mode {
             "patch" => {
                 // If patch explicitly sets wb.mode = "as_shot" without temp/tint, reset WB cleanly.
-                let explicit_as_shot = ops
-                    .get("wb")
-                    .and_then(Value::as_object)
-                    .is_some_and(|wb| {
-                        wb.get("mode").and_then(Value::as_str) == Some("as_shot")
-                            && !wb.contains_key("temp")
-                            && !wb.contains_key("tint")
-                    });
+                let explicit_as_shot = ops.get("wb").and_then(Value::as_object).is_some_and(|wb| {
+                    wb.get("mode").and_then(Value::as_str) == Some("as_shot")
+                        && !wb.contains_key("temp")
+                        && !wb.contains_key("tint")
+                });
                 let mut current = serde_json::to_value(&*self)?;
                 json_merge_patch(&mut current, ops);
                 if explicit_as_shot {
@@ -2063,5 +2060,15 @@ mod tests {
         let mut bad_curve = EditRecipe::default();
         bad_curve.curve.rgb = vec![[0.5, 0.5], [0.3, 0.7]];
         assert!(bad_curve.validate().is_err());
+    }
+
+    #[test]
+    fn curve_canonicalize_deduplicates_duplicate_x_keeping_latest_y() {
+        let mut r = EditRecipe::default();
+        r.curve.rgb = vec![[0.0, 0.0], [0.5, 0.4], [0.5, 0.62], [1.0, 1.0]];
+        r.canonicalize();
+        r.validate().unwrap();
+        assert_eq!(r.curve.rgb.len(), 3);
+        assert!((r.curve.rgb[1][1] - 0.62).abs() < 1e-4);
     }
 }

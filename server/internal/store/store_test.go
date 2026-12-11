@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -183,5 +184,61 @@ func TestTasteProfileLengthLimit(t *testing.T) {
 	}
 	if _, err := st.UpsertTasteProfile(ctx, ten.ID, "", strings.Repeat("色", 601)); !errors.Is(err, ErrTasteProfileTooLong) {
 		t.Fatalf("expected ErrTasteProfileTooLong for 601 runes, got %v", err)
+	}
+}
+
+func TestAssetRoleFilteringChronologicalRevisionsAndQuotaReset(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// Create tenant whose quota_reset_at is already in the past and used_quota_units == monthly_quota_units
+	past := time.Now().UTC().Add(-2 * time.Hour)
+	ten, err := st.CreateTenant(ctx, Tenant{
+		Name:              "Reset Studio",
+		MonthlyQuotaUnits: 100,
+		UsedQuotaUnits:    100,
+		QuotaResetAt:      past,
+	})
+	if err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+
+	// ReserveQuota MUST automatically reset used_quota_units to 0 when quota_reset_at elapsed!
+	if _, err := st.ReserveQuota(ctx, ten.ID, "run_after_reset", 40); err != nil {
+		t.Fatalf("expected quota auto-reset on elapsed quota_reset_at, got: %v", err)
+	}
+	tenAfter, _ := st.GetTenant(ctx, ten.ID)
+	if tenAfter.UsedQuotaUnits != 0 || tenAfter.ReservedQuotaUnits != 40 || !tenAfter.QuotaResetAt.After(time.Now().UTC()) {
+		t.Fatalf("unexpected tenant state after rollover: %+v", tenAfter)
+	}
+
+	// Verify asset_role='reference' is filtered out of ListAssetsByProject
+	proj, _ := st.CreateProject(ctx, Project{TenantID: ten.ID, Name: "P1"})
+	photo, rev0, err := st.CreateAssetWithInitialRevision(ctx, Asset{
+		TenantID: ten.ID, ProjectID: proj.ID, Filename: "main.jpg", AssetRole: "photo",
+	}, Revision{RecipeJSON: `{"version":2}`})
+	if err != nil {
+		t.Fatalf("create photo: %v", err)
+	}
+	if rev0.CriticJSON != "" {
+		t.Fatalf("expected empty critic_json when no critic run, got %q", rev0.CriticJSON)
+	}
+	_, _, err = st.CreateAssetWithInitialRevision(ctx, Asset{
+		TenantID: ten.ID, ProjectID: proj.ID, Filename: "ref.jpg", AssetRole: "reference",
+	}, Revision{RecipeJSON: `{"version":2}`})
+	if err != nil {
+		t.Fatalf("create reference: %v", err)
+	}
+	listed, err := st.ListAssetsByProject(ctx, ten.ID, proj.ID)
+	if err != nil || len(listed) != 1 || listed[0].ID != photo.ID {
+		t.Fatalf("expected ListAssetsByProject to exclude reference assets, got %+v", listed)
+	}
+
+	// Chronological ListRevisions (oldest -> newest)
+	rev1, _ := st.CommitRevision(ctx, Revision{TenantID: ten.ID, AssetID: photo.ID, AuthorType: "user", RecipeJSON: `{"version":2}`, Summary: "v1"}, rev0.ID)
+	rev2, _ := st.CommitRevision(ctx, Revision{TenantID: ten.ID, AssetID: photo.ID, AuthorType: "agent", RecipeJSON: `{"version":2}`, Summary: "v2"}, rev1.ID)
+	revs, err := st.ListRevisions(ctx, ten.ID, photo.ID, 10)
+	if err != nil || len(revs) != 3 || revs[0].ID != rev0.ID || revs[1].ID != rev1.ID || revs[2].ID != rev2.ID {
+		t.Fatalf("expected chronological revision order [rev0, rev1, rev2], got %+v", revs)
 	}
 }

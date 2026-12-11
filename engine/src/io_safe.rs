@@ -140,7 +140,10 @@ pub struct LoadedImage {
 pub fn inspect_image_header(path: &Path) -> Result<(u32, u32)> {
     let meta = fs::metadata(path)
         .with_context(|| format!("E_IO: Cannot stat image file {}", path.display()))?;
-    ensure!(meta.is_file(), "E_INVALID: Image path is not a regular file");
+    ensure!(
+        meta.is_file(),
+        "E_INVALID: Image path is not a regular file"
+    );
     ensure!(
         meta.len() > 0 && meta.len() <= MAX_IMAGE_FILE_BYTES,
         "E_LIMIT: Image file size {} exceeds limit ({MAX_IMAGE_FILE_BYTES} bytes)",
@@ -299,8 +302,8 @@ pub fn load_oriented_image(path: &Path) -> Result<LoadedImage> {
         .into_decoder()
         .context("E_DECODE: Failed to initialize image decoder")?;
     let icc_bytes = decoder.icc_profile().ok().flatten();
-    let dynamic = DynamicImage::from_decoder(decoder)
-        .context("E_DECODE: Failed to decode image pixels")?;
+    let dynamic =
+        DynamicImage::from_decoder(decoder).context("E_DECODE: Failed to decode image pixels")?;
     let rgb_raw = dynamic.to_rgb8();
 
     let orientation = exif_info.orientation;
@@ -564,15 +567,20 @@ pub fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> Result<()> {
             .context("E_IO: Failed writing temporary output file")?;
         writer.flush().context("E_IO: Failed flushing temp file")?;
     }
-    tmp.persist(out_path)
-        .map_err(|e| anyhow::anyhow!("E_IO: Failed committing output {}: {}", out_path.display(), e.error))?;
+    tmp.persist(out_path).map_err(|e| {
+        anyhow::anyhow!(
+            "E_IO: Failed committing output {}: {}",
+            out_path.display(),
+            e.error
+        )
+    })?;
     Ok(())
 }
 
 /// Read up to `max_bytes` from a file, returning `E_LIMIT` if the file exceeds `max_bytes`.
 pub fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-    let meta = fs::metadata(path)
-        .with_context(|| format!("E_IO: Cannot stat file {}", path.display()))?;
+    let meta =
+        fs::metadata(path).with_context(|| format!("E_IO: Cannot stat file {}", path.display()))?;
     ensure!(meta.is_file(), "E_INVALID: Path is not a regular file");
     if meta.len() > max_bytes as u64 {
         bail!(
@@ -581,8 +589,8 @@ pub fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
             meta.len()
         );
     }
-    let file = File::open(path)
-        .with_context(|| format!("E_IO: Cannot open file {}", path.display()))?;
+    let file =
+        File::open(path).with_context(|| format!("E_IO: Cannot open file {}", path.display()))?;
     let mut out = Vec::with_capacity(meta.len() as usize);
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut out)
@@ -628,7 +636,11 @@ mod tests {
         ihdr.extend_from_slice(&h.to_be_bytes());
         ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
         push_chunk(&mut png, b"IHDR", &ihdr);
-        push_chunk(&mut png, b"IDAT", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        push_chunk(
+            &mut png,
+            b"IDAT",
+            &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        );
         push_chunk(&mut png, b"IEND", &[]);
         png
     }

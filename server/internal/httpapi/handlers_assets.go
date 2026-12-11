@@ -127,7 +127,15 @@ func (s *Server) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	asset, rev0, err := s.ingestAssetBytes(r.Context(), p.TenantID, projectID, filename, data)
+	role := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
+	if role == "" {
+		role = strings.ToLower(strings.TrimSpace(r.FormValue("role")))
+	}
+	if role != "reference" {
+		role = "photo"
+	}
+
+	asset, rev0, err := s.ingestAssetBytesWithRole(r.Context(), p.TenantID, projectID, filename, role, data)
 	if err != nil {
 		var rpcErr *engine.RPCError
 		if errors.As(err, &rpcErr) && (rpcErr.Code == "E_LIMIT" || rpcErr.Code == "E_DECODE" || rpcErr.Code == "E_INVALID") {
@@ -144,6 +152,10 @@ func (s *Server) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ingestAssetBytes(ctx context.Context, tenantID, projectID, filename string, data []byte) (store.Asset, store.Revision, error) {
+	return s.ingestAssetBytesWithRole(ctx, tenantID, projectID, filename, "photo", data)
+}
+
+func (s *Server) ingestAssetBytesWithRole(ctx context.Context, tenantID, projectID, filename, assetRole string, data []byte) (store.Asset, store.Revision, error) {
 	assetID := "ast_" + uuid.NewString()[:12]
 	ext := strings.ToLower(filepath.Ext(filename))
 	if ext == "" {
@@ -240,6 +252,7 @@ func (s *Server) ingestAssetBytes(ctx context.Context, tenantID, projectID, file
 		WorkWidth:    prep.WorkWidth,
 		WorkHeight:   prep.WorkHeight,
 		ColorSpace:   prep.ColorSpace,
+		AssetRole:    assetRole,
 		Status:       status,
 		SrcKey:       srcKey,
 		WorkKey:      workKey,
@@ -251,6 +264,7 @@ func (s *Server) ingestAssetBytes(ctx context.Context, tenantID, projectID, file
 	}, store.Revision{
 		AuthorType: "original",
 		RecipeJSON: string(defRecipeBytes),
+		CriticJSON: "",
 		Summary:    "原片",
 	})
 }
@@ -344,6 +358,7 @@ func (s *Server) decorateAsset(tenantID string, a store.Asset) map[string]any {
 		"work_width":       a.WorkWidth,
 		"work_height":      a.WorkHeight,
 		"color_space":      a.ColorSpace,
+		"asset_role":       a.AssetRole,
 		"status":           a.Status,
 		"head_revision_id": a.HeadRevisionID,
 		"locked_fields":    locked,
@@ -416,6 +431,7 @@ func (s *Server) handleCreateRevision(w http.ResponseWriter, r *http.Request) {
 		AuthorType:       author,
 		RecipeJSON:       string(recJSON),
 		LockedFieldsJSON: asset.LockedFieldsJSON,
+		CriticJSON:       "", // No Critic evaluated on local manual save (prevents stale/empty {} badge!)
 		Summary:          summary,
 		DiffChipsJSON:    string(chipsJSON),
 	}, req.ExpectedHeadRevisionID)
@@ -549,6 +565,8 @@ func (s *Server) handleGetLookTexture(w http.ResponseWriter, r *http.Request) {
 
 	var binData []byte
 	var lutSize int
+	domainMin := [3]float32{0, 0, 0}
+	domainMax := [3]float32{1, 1, 1}
 	err := engine.WithScratchDir(scratchRoot, func(dir string) error {
 		customPath := ""
 		if strings.HasPrefix(lookID, "custom:") {
@@ -575,6 +593,10 @@ func (s *Server) handleGetLookTexture(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		lutSize = res.Size
+		if res.DomainMax[0] > res.DomainMin[0] || res.DomainMax[1] > res.DomainMin[1] || res.DomainMax[2] > res.DomainMin[2] {
+			domainMin = res.DomainMin
+			domainMax = res.DomainMax
+		}
 		binData, err = os.ReadFile(outBin)
 		return err
 	})
@@ -589,6 +611,8 @@ func (s *Server) handleGetLookTexture(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Kroma-LUT-Size", strconv.Itoa(lutSize))
 	w.Header().Set("X-Kroma-LUT-Format", "rgba32f_flat")
+	w.Header().Set("X-Kroma-Domain-Min", fmt.Sprintf("%.6g,%.6g,%.6g", domainMin[0], domainMin[1], domainMin[2]))
+	w.Header().Set("X-Kroma-Domain-Max", fmt.Sprintf("%.6g,%.6g,%.6g", domainMax[0], domainMax[1], domainMax[2]))
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(binData)
@@ -698,7 +722,8 @@ func (s *Server) handleCreateCustomLook(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleDeleteCustomLook(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
-	deleted, err := s.store.DeleteCustomLook(r.Context(), p.TenantID, r.PathValue("id"))
+	lookID := strings.TrimPrefix(strings.TrimSpace(r.PathValue("id")), "custom:")
+	deleted, err := s.store.DeleteCustomLook(r.Context(), p.TenantID, lookID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "custom look not found")
@@ -759,17 +784,54 @@ func validateCubeLUT(data []byte) (int, error) {
 func (s *Server) handleGetTaste(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
 	projectID := strings.TrimSpace(r.URL.Query().Get("project_id"))
-	tp, err := s.store.GetTasteProfile(r.Context(), p.TenantID, projectID)
+	tenantTP, err := s.store.GetTasteProfile(r.Context(), p.TenantID, "")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"taste_profile": tp})
+	scope := "tenant"
+	activeTP := tenantTP
+	var projectTP *store.TasteProfile
+	if projectID != "" {
+		scope = "project"
+		ptp, perr := s.store.GetTasteProfile(r.Context(), p.TenantID, projectID)
+		if perr != nil {
+			writeError(w, http.StatusInternalServerError, perr.Error())
+			return
+		}
+		projectTP = &ptp
+		activeTP = ptp
+	}
+	mergedContent := strings.TrimSpace(tenantTP.Content)
+	if projectTP != nil && strings.TrimSpace(projectTP.Content) != "" {
+		if mergedContent != "" {
+			mergedContent = mergedContent + "\n" + strings.TrimSpace(projectTP.Content)
+		} else {
+			mergedContent = strings.TrimSpace(projectTP.Content)
+		}
+	}
+	profileObj := map[string]any{
+		"scope":      scope,
+		"project_id": projectID,
+		"content":    activeTP.Content,
+		"merged":     mergedContent,
+		"updated_at": activeTP.UpdatedAt,
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scope":           scope,
+		"project_id":      projectID,
+		"content":         activeTP.Content,
+		"profile":         profileObj,
+		"taste_profile":   profileObj,
+		"tenant_profile":  tenantTP,
+		"project_profile": projectTP,
+	})
 }
 
 func (s *Server) handlePutTaste(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
 	var req struct {
+		Scope     string `json:"scope"`
 		ProjectID string `json:"project_id"`
 		Content   string `json:"content"`
 	}
@@ -777,7 +839,11 @@ func (s *Server) handlePutTaste(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	tp, err := s.store.UpsertTasteProfile(r.Context(), p.TenantID, strings.TrimSpace(req.ProjectID), strings.TrimSpace(req.Content))
+	projectID := strings.TrimSpace(req.ProjectID)
+	if strings.EqualFold(req.Scope, "tenant") {
+		projectID = ""
+	}
+	tp, err := s.store.UpsertTasteProfile(r.Context(), p.TenantID, projectID, strings.TrimSpace(req.Content))
 	if err != nil {
 		if errors.Is(err, store.ErrTasteProfileTooLong) {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -786,5 +852,21 @@ func (s *Server) handlePutTaste(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"taste_profile": tp})
+	scope := "tenant"
+	if projectID != "" {
+		scope = "project"
+	}
+	profileObj := map[string]any{
+		"scope":      scope,
+		"project_id": projectID,
+		"content":    tp.Content,
+		"updated_at": tp.UpdatedAt,
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scope":         scope,
+		"project_id":    projectID,
+		"content":       tp.Content,
+		"profile":       profileObj,
+		"taste_profile": profileObj,
+	})
 }

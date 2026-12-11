@@ -11,16 +11,109 @@ import (
 
 const floatEps = 1e-4
 
+// LocalTargetPatch uses optional pointers so omitting fields like feather never zeroes
+// out an existing layer's properties during partial updates.
+type LocalTargetPatch struct {
+	Kind           string   `json:"kind,omitempty"`
+	Region         string   `json:"region,omitempty"`
+	SubtractRegion *string  `json:"subtract_region,omitempty"`
+	Feather        *float64 `json:"feather,omitempty"`
+	CX             *float64 `json:"cx,omitempty"`
+	CY             *float64 `json:"cy,omitempty"`
+	RX             *float64 `json:"rx,omitempty"`
+	RY             *float64 `json:"ry,omitempty"`
+	Rotation       *float64 `json:"rotation,omitempty"`
+	X0             *float64 `json:"x0,omitempty"`
+	Y0             *float64 `json:"y0,omitempty"`
+	X1             *float64 `json:"x1,omitempty"`
+	Y1             *float64 `json:"y1,omitempty"`
+	Min            *float64 `json:"min,omitempty"`
+	Max            *float64 `json:"max,omitempty"`
+	Hue            *float64 `json:"hue,omitempty"`
+	HueWidth       *float64 `json:"hue_width,omitempty"`
+	MinSat         *float64 `json:"min_sat,omitempty"`
+}
+
+func (tp *LocalTargetPatch) applyTo(dst *LocalTarget, isNew bool) {
+	if tp == nil {
+		return
+	}
+	if tp.Kind != "" {
+		dst.Kind = tp.Kind
+	} else if dst.Kind == "" && tp.Region != "" {
+		dst.Kind = "region"
+	}
+	if tp.Region != "" {
+		dst.Region = tp.Region
+	}
+	if tp.SubtractRegion != nil {
+		cp := *tp.SubtractRegion
+		if cp == "" {
+			dst.SubtractRegion = nil
+		} else {
+			dst.SubtractRegion = &cp
+		}
+	}
+	if tp.Feather != nil {
+		dst.Feather = *tp.Feather
+	} else if isNew && dst.Kind == "region" && dst.Feather == 0 {
+		dst.Feather = 0.2
+	}
+	if tp.CX != nil {
+		dst.CX = *tp.CX
+	}
+	if tp.CY != nil {
+		dst.CY = *tp.CY
+	}
+	if tp.RX != nil {
+		dst.RX = *tp.RX
+	}
+	if tp.RY != nil {
+		dst.RY = *tp.RY
+	}
+	if tp.Rotation != nil {
+		dst.Rotation = *tp.Rotation
+	}
+	if tp.X0 != nil {
+		dst.X0 = *tp.X0
+	}
+	if tp.Y0 != nil {
+		dst.Y0 = *tp.Y0
+	}
+	if tp.X1 != nil {
+		dst.X1 = *tp.X1
+	}
+	if tp.Y1 != nil {
+		dst.Y1 = *tp.Y1
+	}
+	if tp.Min != nil {
+		dst.Min = *tp.Min
+	}
+	if tp.Max != nil {
+		dst.Max = *tp.Max
+	}
+	if tp.Hue != nil {
+		dst.Hue = *tp.Hue
+	}
+	if tp.HueWidth != nil {
+		dst.HueWidth = *tp.HueWidth
+	}
+	if tp.MinSat != nil {
+		dst.MinSat = *tp.MinSat
+	}
+}
+
 // LocalOpPatch supports upserting, delta-updating, or removing a local adjustment layer.
 type LocalOpPatch struct {
-	Action  string       `json:"action,omitempty"` // "upsert" (default) | "remove"
-	ID      string       `json:"id,omitempty"`
-	Name    string       `json:"name,omitempty"`
-	Enabled *bool        `json:"enabled,omitempty"`
-	Opacity *float64     `json:"opacity,omitempty"`
-	Invert  *bool        `json:"invert,omitempty"`
-	Target  *LocalTarget `json:"target,omitempty"`
-	Adjust  map[string]any `json:"adjust,omitempty"`
+	Action  string            `json:"action,omitempty"` // "upsert" (default) | "remove"
+	ID      string            `json:"id,omitempty"`
+	Name    string            `json:"name,omitempty"`
+	Enabled *bool             `json:"enabled,omitempty"`
+	Opacity *float64          `json:"opacity,omitempty"`
+	Invert  *bool             `json:"invert,omitempty"`
+	Feather *float64          `json:"feather,omitempty"`
+	Target  *LocalTargetPatch `json:"target,omitempty"`
+	Adjust  map[string]any    `json:"adjust,omitempty"`
 }
 
 // ApplyOps applies a patch or delta map + optional local_ops patches onto base,
@@ -308,6 +401,11 @@ func applyFieldOp(r *EditRecipe, path string, val any, isDelta bool) error {
 		applyFloat(&r.Grain.Size, val, isDelta)
 	case "grain.roughness":
 		applyFloat(&r.Grain.Roughness, val, isDelta)
+	case "version":
+		// Accept schema version tag cleanly without error.
+		return nil
+	default:
+		return fmt.Errorf("unknown EditRecipe field path %q", path)
 	}
 	return nil
 }
@@ -319,7 +417,7 @@ func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) {
 			matchIdx = i
 			break
 		}
-		if lp.Target != nil && lp.Target.Kind == "region" && r.LocalOps[i].Target.Kind == "region" &&
+		if lp.Target != nil && (lp.Target.Kind == "region" || lp.Target.Kind == "") && r.LocalOps[i].Target.Kind == "region" &&
 			lp.Target.Region != "" && r.LocalOps[i].Target.Region == lp.Target.Region &&
 			strPtrEqual(lp.Target.SubtractRegion, r.LocalOps[i].Target.SubtractRegion) {
 			matchIdx = i
@@ -335,15 +433,17 @@ func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) {
 	}
 
 	var target *LocalOp
+	isNew := false
 	if matchIdx >= 0 {
 		target = &r.LocalOps[matchIdx]
 	} else {
 		if len(r.LocalOps) >= 8 {
 			return
 		}
+		isNew = true
 		id := lp.ID
 		if id == "" {
-			if lp.Target != nil && lp.Target.Kind == "region" && lp.Target.Region != "" {
+			if lp.Target != nil && lp.Target.Region != "" {
 				id = "loc_" + lp.Target.Region
 			} else {
 				id = fmt.Sprintf("loc_%d", len(r.LocalOps)+1+idx)
@@ -359,15 +459,7 @@ func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) {
 			Enabled: true,
 			Opacity: 100.0,
 		}
-		if lp.Target != nil {
-			newOp.Target = *lp.Target
-			if newOp.Target.Kind == "" && newOp.Target.Region != "" {
-				newOp.Target.Kind = "region"
-			}
-			if newOp.Target.Kind == "region" && newOp.Target.Feather == 0 {
-				newOp.Target.Feather = 0.2
-			}
-		}
+		lp.Target.applyTo(&newOp.Target, true)
 		r.LocalOps = append(r.LocalOps, newOp)
 		target = &r.LocalOps[len(r.LocalOps)-1]
 	}
@@ -384,12 +476,11 @@ func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) {
 	if lp.Invert != nil {
 		target.Invert = *lp.Invert
 	}
-	if lp.Target != nil && matchIdx >= 0 {
-		t := *lp.Target
-		if t.Kind == "" && t.Region != "" {
-			t.Kind = "region"
-		}
-		target.Target = t
+	if !isNew && lp.Target != nil {
+		lp.Target.applyTo(&target.Target, false)
+	}
+	if lp.Feather != nil {
+		target.Target.Feather = *lp.Feather
 	}
 	for k, v := range lp.Adjust {
 		switch k {
@@ -570,7 +661,7 @@ func EnforceLocks(base, proposed EditRecipe, lockedFields []string) (sanitized E
 	checkFloat("grain.roughness", base.Grain.Roughness, &sanitized.Grain.Roughness)
 
 	// Local Ops
-	if isLocked("local_ops") {
+	if isLocked("local_ops") || isLocked("local") {
 		if !reflect.DeepEqual(base.LocalOps, sanitized.LocalOps) {
 			sanitized.LocalOps = base.Clone().LocalOps
 			blocked = append(blocked, "local_ops")
@@ -578,13 +669,24 @@ func EnforceLocks(base, proposed EditRecipe, lockedFields []string) (sanitized E
 	} else {
 		lockedRegions := make(map[string]bool)
 		lockedIDs := make(map[string]bool)
+		bareRegions := map[string]bool{
+			"sky": true, "skin": true, "subject": true, "foliage": true,
+			"background": true, "highlights_zone": true, "shadows_zone": true,
+		}
 		for _, lf := range normalized {
-			if strings.HasPrefix(lf, "region:") {
+			switch {
+			case strings.HasPrefix(lf, "region:"):
 				lockedRegions[strings.TrimPrefix(lf, "region:")] = true
-			} else if strings.HasPrefix(lf, "local_ops:") {
+			case strings.HasPrefix(lf, "local_ops:"):
 				val := strings.TrimPrefix(lf, "local_ops:")
 				lockedRegions[val] = true
 				lockedIDs[val] = true
+			case strings.HasPrefix(lf, "local:"):
+				val := strings.TrimPrefix(lf, "local:")
+				lockedRegions[val] = true
+				lockedIDs[val] = true
+			case bareRegions[lf]:
+				lockedRegions[lf] = true
 			}
 		}
 		if len(lockedRegions) > 0 || len(lockedIDs) > 0 {
@@ -654,15 +756,17 @@ func enforceLocalOpLocks(baseOps, propOps []LocalOp, lockedRegions, lockedIDs ma
 }
 
 func localOpKey(op LocalOp) string {
-	if op.ID != "" {
-		return "id:" + op.ID
-	}
-	if op.Target.Kind == "region" {
+	// Key semantic region layers by semantic target first so concurrent edits to the same
+	// semantic region (even under different layer IDs) merge or conflict accurately.
+	if op.Target.Kind == "region" && op.Target.Region != "" {
 		sub := ""
-		if op.Target.SubtractRegion != nil {
+		if op.Target.SubtractRegion != nil && *op.Target.SubtractRegion != "" {
 			sub = "-" + *op.Target.SubtractRegion
 		}
 		return "region:" + op.Target.Region + sub
+	}
+	if op.ID != "" {
+		return "id:" + op.ID
 	}
 	return fmt.Sprintf("kind:%s:%s", op.Target.Kind, op.Name)
 }

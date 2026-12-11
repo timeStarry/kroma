@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  blendRecipes,
   buildMonotoneCurveLut,
   canonicalizeRecipe,
   cloneRecipe,
@@ -63,7 +64,7 @@ describe("EditRecipe v2 schema, canonicalization & sparse serialization", () => 
     expect(c.tone.highlights).toBe(100);
     expect(c.curve.rgb).toEqual([
       [0, 0],
-      [0.5, 0.6],
+      [0.5, 0.7],
       [1, 1],
     ]);
     expect(c.local_ops).toHaveLength(8);
@@ -142,6 +143,62 @@ describe("diffRecipes & RecipeHistory Undo/Redo", () => {
     const skyChip = chips.find((c) => c.section === "local_ops");
     expect(skyChip?.region).toBe("sky");
     expect(skyChip?.controlId).toBe("ctrl-local-loc_sky");
+  });
+
+  it("maps grain, color grading zones, and HSL bands cleanly on Diff Chips", () => {
+    const before = createDefaultRecipe();
+    const after = cloneRecipe(before);
+    after.grain.amount = 42;
+    after.color_grading.shadows.sat = 28;
+    after.color_grading.shadows.hue = 215;
+    after.hsl.blue.s = -30;
+
+    const chips = diffRecipes(before, after);
+    const grainChip = chips.find((c) => c.section === "grain");
+    expect(grainChip?.controlId).toBe("ctrl-grain-amount");
+
+    const cgChip = chips.find((c) => c.section === "color_grading");
+    expect(cgChip?.wheelZone).toBe("shadows");
+
+    const hslChip = chips.find((c) => c.section === "hsl");
+    expect(hslChip?.hslBand).toBe("blue");
+  });
+
+  it("blends base and agent recipes continuously across 0%..150%", () => {
+    const base = createDefaultRecipe();
+    base.tone.exposure = 0.2;
+    base.wb.temp = 5500;
+
+    const target = cloneRecipe(base);
+    target.tone.exposure = 1.2;
+    target.wb.temp = 6500;
+    target.look = { look_id: "kodak_portra_400", strength: 80 };
+    target.local_ops.push({
+      id: "loc_1",
+      name: "天空",
+      enabled: true,
+      opacity: 80,
+      invert: false,
+      target: { kind: "region", region: "sky", feather: 0.2 },
+      adjust: { ...createDefaultLocalAdjust(), exposure: -0.6 },
+    });
+
+    const at0 = blendRecipes(base, target, 0);
+    expect(at0.tone.exposure).toBeCloseTo(0.2, 4);
+    expect(at0.look.look_id).toBeNull();
+    expect(at0.local_ops).toHaveLength(0);
+
+    const at50 = blendRecipes(base, target, 0.5);
+    expect(at50.tone.exposure).toBeCloseTo(0.7, 4);
+    expect(at50.wb.temp).toBeCloseTo(6000, 1);
+    expect(at50.look.look_id).toBe("kodak_portra_400");
+    expect(at50.look.strength).toBeCloseTo(40, 2);
+    expect(at50.local_ops[0].adjust.exposure).toBeCloseTo(-0.3, 4);
+
+    const at150 = blendRecipes(base, target, 1.5);
+    expect(at150.tone.exposure).toBeCloseTo(1.7, 4);
+    expect(at150.look.strength).toBe(100); // clamped to 100
+    expect(at150.local_ops[0].adjust.exposure).toBeCloseTo(-0.9, 4);
   });
 
   it("supports undo, redo, drag coalescing, and truncates redo tail on new edit", () => {

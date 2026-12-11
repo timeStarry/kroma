@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"kroma/server/internal/engine"
@@ -548,5 +549,182 @@ func TestHarnessProgressivePreviewAndVisualVerifyRefine(t *testing.T) {
 		if !slices.Contains(types, want) {
 			t.Fatalf("missing expected SSE event %q in %v", want, types)
 		}
+	}
+}
+
+func TestTier0aExpandedSpokenRollbackAndCustomLook(t *testing.T) {
+	looks := append(engine.BuiltinLooks(), engine.LookInfo{ID: "custom:clook_warm", Name: "暖调复古自制"})
+	cases := []struct {
+		prompt    string
+		wantRoute string
+		wantKind  string
+	}{
+		{"回到第一版", RouteRuleFast, "rollback_version"},
+		{"切回 v1", RouteRuleFast, "rollback_version"},
+		{"恢复原版", RouteRuleFast, "rollback_version"},
+		{"曝光加0.3", RouteRuleFast, "single_axis"},
+		{"色温调到5600", RouteRuleFast, "single_axis"},
+		{"高光减20", RouteRuleFast, "single_axis"},
+		{"颗粒设为15", RouteRuleFast, "single_axis"},
+		{"风格强度60%", RouteRuleFast, "single_axis"},
+		{"去掉风格", RouteRuleFast, "remove_look"},
+		{"旋转90度", RouteRuleFast, "rotate_90"},
+		{"裁成4:5", RouteRuleFast, "set_crop"},
+		{"换暖调复古自制", RouteRuleFast, "set_look"},
+		// Compound cross-version STILL escalates to Tier 1!
+		{"回到第一版但保留暗部层次", RouteStandard, ""},
+		{"太黄了保留第一版通透", RouteStandard, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.prompt, func(t *testing.T) {
+			d := ClassifyIntent(tc.prompt, "auto", "", looks)
+			if d.Route != tc.wantRoute {
+				t.Fatalf("prompt=%q: got route %s (%s), want %s", tc.prompt, d.Route, d.Reason, tc.wantRoute)
+			}
+			if tc.wantKind != "" && (d.RuleAction == nil || d.RuleAction.Kind != tc.wantKind) {
+				t.Fatalf("prompt=%q: got kind %+v, want %s", tc.prompt, d.RuleAction, tc.wantKind)
+			}
+		})
+	}
+}
+
+func TestMultiTurnCurrentRenderedInputTurnLedgerAndMidRunLockReread(t *testing.T) {
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	// Turn 1: Tier 0a sets exposure +0.4 so asset head is now non-identity
+	orch0 := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: &llm.MockClient{}, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	if _, err := orch0.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "auto", Prompt: "曝光加0.4",
+	}); err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+
+	// Turn 2: VLM must receive current rendered frame note + Turn 1 ledger, AND a lock added mid-run must be enforced at commit!
+	var sawRenderedNote bool
+	var sawTurnLedger bool
+	mockLLM := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			for _, m := range req.Messages {
+				for _, p := range m.Parts {
+					if p.Type == "text" {
+						if strings.Contains(p.Text, "实时渲染画面") {
+							sawRenderedNote = true
+						}
+						if strings.Contains(p.Text, "曝光加0.4") {
+							sawTurnLedger = true
+						}
+					}
+				}
+			}
+			// Simulate user toggling lock on "grain.amount" WHILE agent is running!
+			_ = fx.st.UpdateAssetLocks(ctx, fx.ten.ID, fx.ast.ID, []string{"grain.amount"})
+			return &llm.ChatResponse{
+				Model: "gpt-5.4",
+				ToolCalls: []llm.ToolCall{{
+					ID: "c1", Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "propose_recipe",
+						Arguments: `{"mode":"patch","recipe_ops":{"tone":{"contrast":12},"grain":{"amount":45}},"summary":"增加对比与颗粒","finalize":true}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 600, CompletionTokens: 100},
+			}, nil
+		},
+	}
+
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockLLM, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	out, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "standard", Prompt: "太黄了调整成通透电影感",
+	})
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if !sawRenderedNote {
+		t.Fatalf("expected PRE_PERCEIVE to render and annotate current graded frame on multi-turn run")
+	}
+	if !sawTurnLedger {
+		t.Fatalf("expected PRE_PERCEIVE to inject prior turn prompt & diff_chips ledger")
+	}
+	if out.FinalRecipe.Grain.Amount != 0 {
+		t.Fatalf("mid-run newly locked grain.amount was NOT enforced on commit! got %v", out.FinalRecipe.Grain.Amount)
+	}
+	if !slices.Contains(out.BlockedLockedFields, "grain.amount") {
+		t.Fatalf("expected grain.amount in blocked_locked_fields after mid-run lock re-read, got %v", out.BlockedLockedFields)
+	}
+}
+
+func TestTextOnlyCriticRepairDoesNotBurnVisionBudget(t *testing.T) {
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	var callHasImg []bool
+	mockLLM := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			hasImg := false
+			for _, m := range req.Messages {
+				if m.HasImage() {
+					hasImg = true
+				}
+			}
+			callHasImg = append(callHasImg, hasImg)
+			if callIndex == 0 {
+				// Call 0 (Vision #1): overexpose to trigger Critic FAIL
+				return &llm.ChatResponse{
+					Model: "gpt-5.4",
+					ToolCalls: []llm.ToolCall{{
+						ID: "c1", Type: "function",
+						Function: llm.FunctionCall{
+							Name:      "propose_recipe",
+							Arguments: `{"mode":"patch","recipe_ops":{"tone":{"exposure":3.2}},"local_ops":[{"id":"loc_sky","name":"天空","target":{"kind":"region","region":"sky"},"adjust":{"exposure":-0.3}}],"summary":"过曝初版","finalize":true}`,
+						},
+					}},
+					Usage: llm.Usage{PromptTokens: 800, CompletionTokens: 100},
+				}, nil
+			}
+			if callIndex == 1 {
+				// Call 1 (Text-only Critic repair): MUST have 0 images! Now return clean PASS recipe.
+				return &llm.ChatResponse{
+					Model: "gpt-5.4",
+					ToolCalls: []llm.ToolCall{{
+						ID: "c2", Type: "function",
+						Function: llm.FunctionCall{
+							Name:      "propose_recipe",
+							Arguments: `{"mode":"patch","recipe_ops":{"tone":{"exposure":0.35,"highlights":-15}},"local_ops":[{"id":"loc_sky","name":"天空","target":{"kind":"region","region":"sky"},"adjust":{"exposure":-0.3}}],"summary":"修复曝光","finalize":true}`,
+						},
+					}},
+					Usage: llm.Usage{PromptTokens: 400, CompletionTokens: 90},
+				}, nil
+			}
+			// Call 2 (VLM_VISUAL_VERIFY Vision #2): receives compare image & approves!
+			return &llm.ChatResponse{
+				Model:   "gpt-5.4",
+				Content: "APPROVE",
+				Usage:   llm.Usage{PromptTokens: 650, CompletionTokens: 15},
+			}, nil
+		},
+	}
+
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockLLM, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	out, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "standard", Prompt: "调出高质感胶片风",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRunSync: %v", err)
+	}
+	if out.Run.Status != "committed" {
+		t.Fatalf("expected committed, got %s", out.Run.Status)
+	}
+	if len(callHasImg) != 3 {
+		t.Fatalf("expected 3 calls (Vision#1 -> TextRepair -> Vision#2 VisualVerify), got %d: %v", len(callHasImg), callHasImg)
+	}
+	if !callHasImg[0] || callHasImg[1] || !callHasImg[2] {
+		t.Fatalf("expected image pattern [true, false, true], got %v", callHasImg)
 	}
 }

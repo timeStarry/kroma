@@ -1,25 +1,23 @@
 /**
  * Kroma Single-Context WebGL2 Darkroom Engine (`web/src/engine/webgl.ts`)
  *
- * Implements the exact 14-stage isomorphic pipeline specified in `docs/CONTRACTS.md`:
- *   Stage 1  Linearize (IEC 61966-2-1 sRGB EOTF)
- *   Stage 2  Geometry (inv_geometry: crop, flip, angle, rotate_90)
- *   Stage 3  WB (relative 5500K Mired) + Exposure
+ * Strictly bit-for-bit aligned with Rust `engine/src/pipeline.rs`, `regions.rs`, and `lut.rs`:
+ *   Stage 1  Linearize via hardware `SRGB8_ALPHA8` EOTF prior to bilinear filtering
+ *   Stage 2  Geometry (`inv_geometry`: crop, flip, angle, rotate_90)
+ *   Stage 3  Mired Bradford WB (ref 5500K, Rec.709 luma-normalized) + Exposure
  *   Stage 4  Global Tone (HL/SH/WH/BL smoothstep) + 0.18-pivot Contrast
- *   Stage 5  Presence (Fixed 256px Gaussian Pyramid: Dehaze + Clarity)
- *   Stage 6  Tone Curve (256-entry Fritsch-Carlson LUT in sRGB + >1.0 slope extrapolation)
- *   Stage 7  3-Way Color Grading Wheels (Shadows/Midtones/Highlights + Balance/Blending)
- *   Stage 8  8-Band OKLab HSL (safe cbrt + neutral gray chromaGate + gamut projection)
- *   Stage 9  Global Color (skin-protected OKLab Vibrance + Linear Saturation)
- *   Stage 10 Local Adjustments (BEFORE 3D LUT: 7 R8 semantic masks via inv_geometry + radial/linear/luma/color, reuses 256px low_rgb)
- *   Stage 11 3D LUT Creative Look (RGBA16F TEXTURE_3D + GL_NEAREST + texelFetch 6-simplex tetrahedral interp in sRGB preserving HDR ratio)
- *   Stage 12 Detail (Edge-masked USM + lightweight denoise) + PCG32 uint hash 2048px virtual grid Film Grain
- *   Stage 13 C1 Highlight Roll-off soft shoulder [0.985, 1.015] -> [0.985, 1.0]
+ *   Stage 5  Presence (2-stage 2x2 box downsample -> fixed 256px 13-tap Gaussian `GAUSS_13_WEIGHTS`: Dehaze + Clarity)
+ *   Stage 6  Tone Curve (256-entry Fritsch-Carlson LUT in sRGB + HDR >1.0 slope extrapolation)
+ *   Stage 7  3-Way Color Grading Wheels (ok_hue_unit_rgb Jacobian + balance/blending)
+ *   Stage 8  8-Band OKLab HSL (perceptual gamma-2.2 hue + safe_cbrt + constant-L gamut projection)
+ *   Stage 9  Global Color (skin-protected OKLab Vibrance + OKLab Saturation)
+ *   Stage 10 Local Adjustments (BEFORE 3D LUT! 5-tap cross spatial feathering `offset=feather*0.012` matching regions.rs,
+ *            fixed `subIdx` sentinel, radial `feather==0` hard edge, single reused 256px low_rgb)
+ *   Stage 11 3D LUT Creative Look (`RGBA16F TEXTURE_3D + GL_NEAREST + texelFetch`, `DOMAIN_MIN/MAX`, 6-simplex tetrahedral interp preserving HDR peak)
+ *   Stage 12a Dedicated Bilateral Denoise Passes: separable YCrCb 5/7-tap chroma denoise + 2-pass a-trous luma denoise
+ *   Stage 12b Post-Denoise 3x3 Luma Edge-Masked USM + PCG32 `uint` hash virtual 2048px Film Grain
+ *   Stage 13 C1 Highlight Roll-off soft shoulder `[0.985, 1.015] -> [0.985, 1.0]`
  *   Stage 14 Gamut Encode (sRGB OETF)
- *
- * Single WebGL2 Context Invariant:
- *   - Main display viewport, 2-Up/3-Up Variant compare, arbitrary Revision Split Before,
- *     128x128 histogram telemetry FBO, and offscreen Variant 2D Canvas blits ALL share this ONE context.
  */
 
 import {
@@ -54,17 +52,17 @@ export type MaskOverlayStyle = 0 | 1 | 2; // 0=ruby, 1=emerald, 2=white contour
 
 export interface DisplayOptions {
   splitMode: SplitMode;
-  splitPos: number; // 0..1
+  splitPos: number; // 0..1 screen-normalized coordinate
   splitSwap: boolean;
   showOriginalHold: boolean;
   showZebra: boolean;
   overlayRegion: RegionKind | null;
   overlayStyle: MaskOverlayStyle;
   zoom: number; // 1 = fit, >1 zoomed
-  panX: number; // normalized canvas units
+  panX: number; // pixel canvas units
   panY: number;
   stageBgRgb: [number, number, number]; // 0..1 neutral stage background
-  cropPreviewMode: boolean; // when true in crop mode, show uncropped rotated image
+  cropPreviewMode: boolean;
 }
 
 interface FboTarget {
@@ -86,18 +84,18 @@ const REGION_TO_INDEX: Record<RegionKind, number> = {
 };
 
 // ============================================================================
-// Shared GLSL ES 3.00 Snippets (Strict highp float & highp int)
+// Shared GLSL ES 3.00 Snippets (Strict highp float, highp int, highp sampler3D!)
 // ============================================================================
 
 const GLSL_HEADER = `#version 300 es
 precision highp float;
 precision highp int;
+precision highp sampler3D;
 `;
 
 const FULLSCREEN_VS = `${GLSL_HEADER}
 out vec2 v_uv;
 void main() {
-  // Fullscreen triangle (no VBO needed)
   vec2 pos = vec2(
     (gl_VertexID == 1) ? 3.0 : -1.0,
     (gl_VertexID == 2) ? 3.0 : -1.0
@@ -134,7 +132,6 @@ vec3 srgb_oetf(vec3 c) {
   return vec3(srgb_oetf_ch(c.r), srgb_oetf_ch(c.g), srgb_oetf_ch(c.b));
 }
 
-// Safe cube root to eliminate NaN on negative LMS intermediates in GLSL ES 3.00
 float safe_cbrt(float x) {
   return sign(x) * pow(max(abs(x), 0.0), 1.0 / 3.0);
 }
@@ -143,9 +140,9 @@ vec3 linear_srgb_to_oklab(vec3 c) {
   float l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
   float m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
   float s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
-  float l_ = safe_cbrt(l);
-  float m_ = safe_cbrt(m);
-  float s_ = safe_cbrt(s);
+  float l_ = safe_cbrt(max(l, 0.0));
+  float m_ = safe_cbrt(max(m, 0.0));
+  float s_ = safe_cbrt(max(s, 0.0));
   return vec3(
     0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
     1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
@@ -180,7 +177,6 @@ vec3 oklab_to_linear_srgb_safe(vec3 lab) {
 }
 
 // Perceptual gamma-2.2 hue [0..360), HSV saturation [0..1], and normalized max component
-// Matches engine/src/pipeline.rs::linear_rgb_to_perceptual_hs
 vec3 linear_rgb_to_perceptual_hs(vec3 c) {
   float peak = max(max(c.r, c.g), max(c.b, 1.0));
   float inv_g = 1.0 / 2.2;
@@ -203,22 +199,6 @@ vec3 linear_rgb_to_perceptual_hs(vec3 c) {
   return vec3(mod(h_raw * 60.0 + 360.0, 360.0), sat, cmax);
 }
 
-vec3 local_wb_gains(float temp_norm, float tint_norm) {
-  if (abs(temp_norm) < 1e-4 && abs(tint_norm) < 1e-4) {
-    return vec3(1.0);
-  }
-  float warm = temp_norm * 0.65;
-  float tn = tint_norm * 0.65;
-  vec3 g_raw = vec3(
-    exp2(warm * 0.52 + tn * 0.22),
-    exp2(-tn * 0.34),
-    exp2(-warm * 0.58 + tn * 0.22)
-  );
-  return g_raw / max(luma709(g_raw), 1e-4);
-}
-
-// Inverse Geometry (Stage 2 & Stage 10 semantic mask sampling)
-// uv_out is top-down [0, 1] x [0, 1] (y=0 top, y=1 bottom)
 vec2 inv_geometry(
   vec2 uv_out,
   vec4 crop_rect,
@@ -227,24 +207,19 @@ vec2 inv_geometry(
   vec2 flip_hv,
   float src_aspect
 ) {
-  // 1. Apply crop window
   vec2 uv = crop_rect.xy + uv_out * crop_rect.zw;
-  // 2. Apply flip
   if (flip_hv.x > 0.5) uv.x = 1.0 - uv.x;
   if (flip_hv.y > 0.5) uv.y = 1.0 - uv.y;
-  // 3. Apply straighten angle around (0.5, 0.5) in aspect-corrected space
   float rotated_aspect = (rot90 == 90 || rot90 == 270) ? (1.0 / max(src_aspect, 1e-4)) : src_aspect;
   if (abs(angle_rad) > 1e-5) {
     vec2 d = uv - vec2(0.5);
     d.x *= rotated_aspect;
     float c = cos(-angle_rad);
     float s = sin(-angle_rad);
-    // Slight auto-scale to keep corners inside frame when straightening
     vec2 r = vec2(d.x * c - d.y * s, d.x * s + d.y * c);
     r.x /= rotated_aspect;
     uv = r + vec2(0.5);
   }
-  // 4. Inverse 90-degree rotation
   if (rot90 == 90) {
     uv = vec2(uv.y, 1.0 - uv.x);
   } else if (rot90 == 180) {
@@ -263,15 +238,29 @@ vec3 wb_gains(float temp_k, float tint_v) {
     exp2(-tn * 0.34),
     exp2(-warm * 0.58 + tn * 0.22)
   );
-  return g_raw / max(luma709(g_raw), 1e-6);
+  return g_raw / max(luma709(g_raw), 1e-4);
+}
+
+vec3 local_wb_gains(float temp_norm, float tint_norm) {
+  if (abs(temp_norm) < 1e-4 && abs(tint_norm) < 1e-4) {
+    return vec3(1.0);
+  }
+  float warm = temp_norm * 0.65;
+  float tn = tint_norm * 0.65;
+  vec3 g_raw = vec3(
+    exp2(warm * 0.52 + tn * 0.22),
+    exp2(-tn * 0.34),
+    exp2(-warm * 0.58 + tn * 0.22)
+  );
+  return g_raw / max(luma709(g_raw), 1e-4);
 }
 `;
 
-// ---- Pass 1: Stages 1, 2, 3, 4 (Geometry, Linearize, WB+Exp, Global Tone+Contrast) ----
+// ---- Pass 1: Stages 1 (SRGB8_ALPHA8 hardware EOTF), 2, 3, 4 ----
 const PASS1_FS = `${GLSL_HEADER}
 ${GLSL_COMMON}
 
-uniform sampler2D u_source;
+uniform sampler2D u_source; // SRGB8_ALPHA8 -> hardware linearize BEFORE bilinear filtering!
 uniform vec4 u_crop;
 uniform float u_angle_rad;
 uniform int u_rot90;
@@ -292,7 +281,6 @@ in vec2 v_uv;
 out vec4 fragColor;
 
 void main() {
-  // Convert GL bottom-up v_uv to top-down optical UV
   vec2 uv_out = vec2(v_uv.x, 1.0 - v_uv.y);
   vec2 uv_src = inv_geometry(uv_out, u_crop, u_angle_rad, u_rot90, u_flip_hv, u_src_aspect);
 
@@ -301,11 +289,8 @@ void main() {
     return;
   }
 
-  // Texture uploaded with UNPACK_FLIP_Y = 0 -> top-down matches GL v=0 at top!
-  vec3 srgb = texture(u_source, uv_src).rgb;
-
-  // Stage 1: Linearize
-  vec3 c = srgb_eotf(srgb);
+  // Stage 1: Hardware SRGB8_ALPHA8 linear fetch (no duplicate srgb_eotf!)
+  vec3 c = max(texture(u_source, uv_src).rgb, vec3(0.0));
 
   // Stage 3: WB + Exposure
   vec3 g = wb_gains(u_temp, u_tint);
@@ -325,7 +310,6 @@ void main() {
     (u_blacks / 100.0) * 0.45 * bl_w;
   c = c * exp2(ev_adj);
 
-  // Contrast anchored at 0.18 linear mid-gray (preserves > 1.0 HDR)
   if (abs(u_contrast) > 1e-4) {
     float k = 1.0 + (u_contrast / 100.0) * 0.55;
     c = 0.18 * pow(max(c / 0.18, vec3(0.0)), vec3(k));
@@ -335,15 +319,32 @@ void main() {
 }
 `;
 
-// ---- Pass 2: Fixed 256px 13-tap Separable Gaussian Blur (matches GAUSS_13_WEIGHTS in pipeline.rs) ----
-const BLUR_FS = `${GLSL_HEADER}
+// ---- 2x2 Box Downsample Pass (prevents 8:1 aliasing into fixed 256px pyramid) ----
+const BOX_DOWN_FS = `${GLSL_HEADER}
 uniform sampler2D u_tex;
-uniform vec2 u_dir; // (1/w, 0) or (0, 1/h)
+uniform vec2 u_src_texel;
 in vec2 v_uv;
 out vec4 fragColor;
 
 void main() {
-  // Exact 13-tap Gaussian (r=6, sigma=3.5) matching engine/src/pipeline.rs::GAUSS_13_WEIGHTS
+  vec2 h = u_src_texel * 0.5;
+  vec3 s =
+    texture(u_tex, clamp(v_uv + vec2(-h.x, -h.y), vec2(0.0), vec2(1.0))).rgb +
+    texture(u_tex, clamp(v_uv + vec2( h.x, -h.y), vec2(0.0), vec2(1.0))).rgb +
+    texture(u_tex, clamp(v_uv + vec2(-h.x,  h.y), vec2(0.0), vec2(1.0))).rgb +
+    texture(u_tex, clamp(v_uv + vec2( h.x,  h.y), vec2(0.0), vec2(1.0))).rgb;
+  fragColor = vec4(s * 0.25, 1.0);
+}
+`;
+
+// ---- Pass 2: Fixed 256px 13-tap Separable Gaussian Blur (GAUSS_13_WEIGHTS) ----
+const BLUR_FS = `${GLSL_HEADER}
+uniform sampler2D u_tex;
+uniform vec2 u_dir;
+in vec2 v_uv;
+out vec4 fragColor;
+
+void main() {
   const float weights[7] = float[7](
     0.1195836, 0.1147977, 0.1015473, 0.0827767,
     0.0621668, 0.0430252, 0.0274363
@@ -359,26 +360,24 @@ void main() {
 }
 `;
 
-// ---- Pass 3: Stages 5, 6, 7, 8, 9 (Presence, Curve, 3-Way Wheels, 8-Band HSL, Vibrance/Sat) ----
+// ---- Pass 3: Stages 5, 6, 7, 8, 9 ----
 const PASS3_MID_FS = `${GLSL_HEADER}
 ${GLSL_COMMON}
 
 uniform sampler2D u_tex;
 uniform sampler2D u_low_tex;
-uniform sampler2D u_curve_tex; // 256x1 RGBA32F (R=master, G=red, B=green, A=blue)
+uniform sampler2D u_curve_tex;
 
 uniform float u_dehaze;
 uniform float u_clarity;
 uniform int u_has_curve;
 
-// 3-Way Color Grading: vec3(hue_deg, sat, luma)
 uniform vec3 u_cg_sh;
 uniform vec3 u_cg_mid;
 uniform vec3 u_cg_hi;
 uniform float u_cg_balance;
 uniform float u_cg_blending;
 
-// 8-Band OKLab HSL: vec3(h, s, l) for 8 bands
 uniform vec3 u_hsl[8];
 uniform int u_has_hsl;
 
@@ -401,14 +400,12 @@ float eval_curve_channel(float u, int ch) {
     float v1 = texelFetch(u_curve_tex, ivec2(i1, 0), 0)[ch];
     return mix(v0, v1, frac);
   }
-  // Exact slope extrapolation for > 1.0 HDR values (matches sample_curve_ext in pipeline.rs)
   float y255 = texelFetch(u_curve_tex, ivec2(255, 0), 0)[ch];
   float y251 = texelFetch(u_curve_tex, ivec2(251, 0), 0)[ch];
   float slope = max((y255 - y251) / (4.0 / 255.0), 0.0);
   return max(y255 + slope * (u - 1.0), 0.0);
 }
 
-// Zero-luminance unit RGB chroma offset vector matching engine/src/pipeline.rs::ok_hue_unit_rgb
 vec3 ok_hue_unit_rgb(float hue_deg) {
   float rad = radians(hue_deg);
   float a = cos(rad);
@@ -428,7 +425,7 @@ vec3 ok_hue_unit_rgb(float hue_deg) {
 void main() {
   vec3 c = texture(u_tex, v_uv).rgb;
 
-  // Stage 5: Presence (Dehaze + Clarity using fixed 256px low_rgb)
+  // Stage 5: Presence
   if (abs(u_dehaze) > 1e-4 || abs(u_clarity) > 1e-4) {
     vec3 low_rgb = texture(u_low_tex, v_uv).rgb;
     if (abs(u_dehaze) > 1e-4) {
@@ -456,7 +453,7 @@ void main() {
     }
   }
 
-  // Stage 6: Tone Curve (sRGB domain + > 1.0 slope extrapolation)
+  // Stage 6: Tone Curve
   if (u_has_curve != 0) {
     vec3 u = srgb_oetf(max(c, vec3(0.0)));
     u.r = eval_curve_channel(eval_curve_channel(u.r, 0), 1);
@@ -465,7 +462,7 @@ void main() {
     c = srgb_eotf(max(u, vec3(0.0)));
   }
 
-  // Stage 7: 3-Way Color Grading Wheels (matches apply_color_grading in pipeline.rs)
+  // Stage 7: 3-Way Color Grading Wheels
   if (
     u_cg_sh.y > 1e-4 || abs(u_cg_sh.z) > 1e-4 ||
     u_cg_mid.y > 1e-4 || abs(u_cg_mid.z) > 1e-4 ||
@@ -492,7 +489,7 @@ void main() {
     c = max((c + tint_sum) * exp2(l_ev), vec3(0.0));
   }
 
-  // Stage 8: 8-Band OKLab HSL (matches apply_hsl_mixer in pipeline.rs)
+  // Stage 8: 8-Band OKLab HSL
   if (u_has_hsl != 0) {
     vec3 hs = linear_rgb_to_perceptual_hs(c);
     float chroma_gate = smoothstep(0.02, 0.10, hs.y) * smoothstep(0.005, 0.03, hs.z);
@@ -537,7 +534,7 @@ void main() {
     }
   }
 
-  // Stage 9: Global Color (OKLab skin-protected Vibrance + Saturation matching pipeline.rs)
+  // Stage 9: Global Color
   if (abs(u_vibrance) > 1e-4 || abs(u_saturation) > 1e-4) {
     float vib = u_vibrance / 100.0;
     float sat = u_saturation / 100.0;
@@ -560,7 +557,7 @@ void main() {
 }
 `;
 
-// ---- Pass 4: Stage 10 Local Adjustments (BEFORE 3D LUT!) + Stage 11 3D LUT ----
+// ---- Pass 4: Stage 10 Local Adjustments (5-tap spatial feather + fixed subIdx) + Stage 11 3D LUT ----
 const PASS4_LOCAL_LUT_FS = `${GLSL_HEADER}
 ${GLSL_COMMON}
 
@@ -576,7 +573,6 @@ uniform sampler2D u_mask_5;
 uniform sampler2D u_mask_6;
 uniform int u_mask_present[7];
 
-// Inverse geometry for semantic mask lookup
 uniform vec4 u_crop;
 uniform float u_angle_rad;
 uniform int u_rot90;
@@ -584,30 +580,23 @@ uniform vec2 u_flip_hv;
 uniform float u_src_aspect;
 uniform float u_out_aspect;
 
-// Up to 8 local adjustment layers
 uniform int u_local_count;
-// meta: x=kind (0=region,1=radial,2=linear,3=luma,4=color), y=opacity(0..1), z=invert(0|1), w=feather
 uniform vec4 u_loc_meta[8];
-// paramA: region=(regIdx, subIdx, 0, 0), radial=(cx, cy, rx, ry), linear=(x0, y0, x1, y1), luma=(min, max, 0, 0), color=(hue, width, min_sat, 0)
 uniform vec4 u_loc_paramA[8];
-// paramB: radial=(rot_rad, 0, 0, 0)
 uniform vec4 u_loc_paramB[8];
-// adjA: (exposure, contrast, highlights, shadows)
 uniform vec4 u_loc_adjA[8];
-// adjB: (temp, tint, saturation, clarity)
 uniform vec4 u_loc_adjB[8];
 
-// Stage 11: 3D LUT
 uniform int u_lut_active;
 uniform int u_lut_size;
 uniform float u_lut_strength;
+uniform vec3 u_lut_domain_min;
+uniform vec3 u_lut_domain_max;
 
 in vec2 v_uv;
 out vec4 fragColor;
 
-float sample_region_mask(int idx, vec2 uv_src) {
-  if (idx < 0 || idx > 6 || u_mask_present[idx] == 0) return 0.0;
-  if (uv_src.x < 0.0 || uv_src.x > 1.0 || uv_src.y < 0.0 || uv_src.y > 1.0) return 0.0;
+float sample_region_mask_raw(int idx, vec2 uv_src) {
   if (idx == 0) return texture(u_mask_0, uv_src).r;
   if (idx == 1) return texture(u_mask_1, uv_src).r;
   if (idx == 2) return texture(u_mask_2, uv_src).r;
@@ -617,15 +606,32 @@ float sample_region_mask(int idx, vec2 uv_src) {
   return texture(u_mask_6, uv_src).r;
 }
 
+// Exact 5-tap cross spatial feathering matching engine/src/regions.rs::sample_feathered
+float sample_region_mask_feathered(int idx, vec2 uv_src, float feather) {
+  if (idx < 0 || idx > 6 || u_mask_present[idx] == 0) return 0.0;
+  if (uv_src.x < 0.0 || uv_src.x > 1.0 || uv_src.y < 0.0 || uv_src.y > 1.0) return 0.0;
+  float f = clamp(feather, 0.0, 1.0);
+  float center = sample_region_mask_raw(idx, uv_src);
+  if (f < 1e-4) return center;
+  float d = f * 0.012;
+  float l  = sample_region_mask_raw(idx, vec2(clamp(uv_src.x - d, 0.0, 1.0), uv_src.y));
+  float r  = sample_region_mask_raw(idx, vec2(clamp(uv_src.x + d, 0.0, 1.0), uv_src.y));
+  float up = sample_region_mask_raw(idx, vec2(uv_src.x, clamp(uv_src.y - d, 0.0, 1.0)));
+  float dn = sample_region_mask_raw(idx, vec2(uv_src.x, clamp(uv_src.y + d, 0.0, 1.0)));
+  return (center * 2.0 + l + r + up + dn) * (1.0 / 6.0);
+}
+
 float hue_dist(float a, float b) {
   float d = abs(a - b);
   return min(d, 360.0 - d);
 }
 
-// Exact 6-simplex Tetrahedral Interpolation using texelFetch on RGBA16F TEXTURE_3D
+// Exact 6-simplex Tetrahedral Interpolation with DOMAIN_MIN/MAX normalization matching lut.rs
 vec3 eval_lut_tetrahedral(vec3 srgb_in, int N) {
+  vec3 span = max(u_lut_domain_max - u_lut_domain_min, vec3(1e-6));
+  vec3 norm_in = clamp((srgb_in - u_lut_domain_min) / span, 0.0, 1.0);
   float maxIdx = float(N - 1);
-  vec3 scaled = clamp(srgb_in, 0.0, 1.0) * maxIdx;
+  vec3 scaled = norm_in * maxIdx;
   ivec3 i0 = ivec3(floor(scaled));
   ivec3 i1 = min(i0 + ivec3(1), ivec3(N - 1));
   vec3 f = scaled - vec3(i0);
@@ -635,34 +641,28 @@ vec3 eval_lut_tetrahedral(vec3 srgb_in, int N) {
 
   if (f.r >= f.g) {
     if (f.g >= f.b) {
-      // r >= g >= b
       vec3 c100 = texelFetch(u_lut_tex, ivec3(i1.r, i0.g, i0.b), 0).rgb;
       vec3 c110 = texelFetch(u_lut_tex, ivec3(i1.r, i1.g, i0.b), 0).rgb;
       return c000 + (c100 - c000) * f.r + (c110 - c100) * f.g + (c111 - c110) * f.b;
     } else if (f.r >= f.b) {
-      // r >= b > g
       vec3 c100 = texelFetch(u_lut_tex, ivec3(i1.r, i0.g, i0.b), 0).rgb;
       vec3 c101 = texelFetch(u_lut_tex, ivec3(i1.r, i0.g, i1.b), 0).rgb;
       return c000 + (c100 - c000) * f.r + (c111 - c101) * f.g + (c101 - c100) * f.b;
     } else {
-      // b > r >= g
       vec3 c001 = texelFetch(u_lut_tex, ivec3(i0.r, i0.g, i1.b), 0).rgb;
       vec3 c101 = texelFetch(u_lut_tex, ivec3(i1.r, i0.g, i1.b), 0).rgb;
       return c000 + (c101 - c001) * f.r + (c111 - c101) * f.g + (c001 - c000) * f.b;
     }
   } else {
     if (f.b >= f.g) {
-      // b >= g > r
       vec3 c001 = texelFetch(u_lut_tex, ivec3(i0.r, i0.g, i1.b), 0).rgb;
       vec3 c011 = texelFetch(u_lut_tex, ivec3(i0.r, i1.g, i1.b), 0).rgb;
       return c000 + (c111 - c011) * f.r + (c011 - c001) * f.g + (c001 - c000) * f.b;
     } else if (f.b >= f.r) {
-      // g > b >= r
       vec3 c010 = texelFetch(u_lut_tex, ivec3(i0.r, i1.g, i0.b), 0).rgb;
       vec3 c011 = texelFetch(u_lut_tex, ivec3(i0.r, i1.g, i1.b), 0).rgb;
       return c000 + (c111 - c011) * f.r + (c010 - c000) * f.g + (c011 - c010) * f.b;
     } else {
-      // g > r > b
       vec3 c010 = texelFetch(u_lut_tex, ivec3(i0.r, i1.g, i0.b), 0).rgb;
       vec3 c110 = texelFetch(u_lut_tex, ivec3(i1.r, i1.g, i0.b), 0).rgb;
       return c000 + (c110 - c010) * f.r + (c010 - c000) * f.g + (c111 - c110) * f.b;
@@ -691,45 +691,40 @@ void main() {
 
       float alpha = 0.0;
       if (kind == 0) {
-        // Semantic region mask sampled via inv_geometry
         int regIdx = int(pA.x + 0.5);
-        int subIdx = int(pA.y + 0.5);
-        float a1 = sample_region_mask(regIdx, uv_src);
-        float a2 = subIdx >= 0 ? sample_region_mask(subIdx, uv_src) : 0.0;
+        // Critical fix: negative sentinel -1.0 must stay -1, never round to 0 (sky)!
+        int subIdx = pA.y < -0.5 ? -1 : int(pA.y + 0.5);
+        float a1 = sample_region_mask_feathered(regIdx, uv_src, feather);
+        float a2 = subIdx >= 0 ? sample_region_mask_feathered(subIdx, uv_src, feather) : 0.0;
         alpha = clamp(a1 - a2, 0.0, 1.0);
-        if (feather > 0.001) {
-          float lo = max(0.0, 0.25 * (1.0 - feather));
-          float hi = min(1.0, 1.0 - 0.25 * (1.0 - feather));
-          alpha = smoothstep(lo, max(hi, lo + 0.01), alpha);
-        }
       } else if (kind == 1) {
-        // Radial elliptical mask in aspect-corrected uv_out
         vec2 d = uv_out - pA.xy;
         d.x *= u_out_aspect;
         float cr = cos(-pB.x);
         float sr = sin(-pB.x);
         vec2 rot = vec2(d.x * cr - d.y * sr, d.x * sr + d.y * cr);
-        vec2 rad = vec2(max(pA.z * u_out_aspect, 0.01), max(pA.w, 0.01));
+        vec2 rad = vec2(max(pA.z * u_out_aspect, 1e-4), max(pA.w, 1e-4));
         float dist = length(rot / rad);
-        float inner = clamp(1.0 - feather / 100.0, 0.0, 0.99);
-        alpha = 1.0 - smoothstep(inner, 1.0, dist);
+        float inner = clamp(1.0 - feather / 100.0, 0.0, 1.0);
+        if (inner >= 0.999) {
+          alpha = dist <= 1.0 ? 1.0 : 0.0;
+        } else {
+          alpha = 1.0 - smoothstep(inner, 1.0, dist);
+        }
       } else if (kind == 2) {
-        // Linear gradient from (x0,y0) to (x1,y1)
         vec2 p0 = vec2(pA.x * u_out_aspect, pA.y);
         vec2 p1 = vec2(pA.z * u_out_aspect, pA.w);
         vec2 cur = vec2(uv_out.x * u_out_aspect, uv_out.y);
         vec2 dir = p1 - p0;
-        float len2 = max(dot(dir, dir), 1e-5);
+        float len2 = max(dot(dir, dir), 1e-6);
         float proj = dot(cur - p0, dir) / len2;
         alpha = 1.0 - smoothstep(0.0, 1.0, proj);
       } else if (kind == 3) {
-        // Luminance range matching eval_local_op_alpha in pipeline.rs
         float lp = pow(clamp(luma709(c), 0.0, 1.0), 0.45);
         float lo = pA.x <= 0.001 ? 1.0 : smoothstep(max(pA.x - feather, 0.0), pA.x + 1e-4, lp);
         float hi = pA.y >= 0.999 ? 1.0 : (1.0 - smoothstep(pA.y - 1e-4, min(pA.y + feather, 1.0), lp));
         alpha = clamp(lo * hi, 0.0, 1.0);
       } else if (kind == 4) {
-        // Perceptual gamma-2.2 ColorRange matching eval_local_op_alpha in pipeline.rs
         vec3 hs = linear_rgb_to_perceptual_hs(c);
         float d_hue = hue_dist(hs.x, pA.x);
         float hw = pA.y;
@@ -741,15 +736,14 @@ void main() {
       }
 
       if (invert) alpha = 1.0 - alpha;
-      alpha *= opacity;
+      alpha = clamp(alpha * opacity, 0.0, 1.0);
 
       if (alpha > 1e-4) {
-        vec4 adjA = u_loc_adjA[i]; // exp, contrast, hl, sh
-        vec4 adjB = u_loc_adjB[i]; // temp, tint, sat, clarity
+        vec4 adjA = u_loc_adjA[i];
+        vec4 adjB = u_loc_adjB[i];
         float exp_gain = exp2(adjA.x);
         vec3 lc = c * local_wb_gains(adjB.x / 100.0, adjB.y / 100.0) * exp_gain;
 
-        // Local highlights & shadows
         if (abs(adjA.z) > 1e-4 || abs(adjA.w) > 1e-4) {
           float ly = max(luma709(lc), 0.0);
           float lp = pow(clamp(ly, 0.0, 2.0), 0.45);
@@ -758,12 +752,10 @@ void main() {
           float ev = (adjA.z / 100.0) * 0.85 * hlw + (adjA.w / 100.0) * 0.95 * shw;
           lc *= exp2(ev);
         }
-        // Local contrast
         if (abs(adjA.y) > 1e-4) {
           float k = 1.0 + (adjA.y / 100.0) * 0.55;
           lc = 0.18 * pow(max(lc / 0.18, vec3(0.0)), vec3(k));
         }
-        // Local clarity reusing single 256px low_rgb buffer (scaled by exp_gain like pipeline.rs)
         if (abs(adjB.w) > 1e-4) {
           float lcl = adjB.w / 100.0;
           float ly = max(luma709(lc), 0.0);
@@ -773,7 +765,6 @@ void main() {
           float dl = ly - ll;
           lc *= max(1.0 + lcl * 0.55 * mw * clamp(dl / max(ly, 0.04), -0.8, 0.8), 0.0);
         }
-        // Local saturation in OKLab (matches pipeline.rs)
         if (abs(adjB.z) > 1e-4) {
           vec3 lab = linear_srgb_to_oklab(max(lc, vec3(0.0)));
           float s_scale = clamp(1.0 + adjB.z / 100.0, 0.0, 2.5);
@@ -786,7 +777,7 @@ void main() {
     }
   }
 
-  // Stage 11: 3D LUT Creative Look (sRGB domain + tetrahedral interpolation + HDR peak ratio)
+  // Stage 11: 3D LUT Creative Look
   if (u_lut_active != 0 && u_lut_strength > 1e-4 && u_lut_size >= 2) {
     float peak = max(max(c.r, c.g), max(c.b, 1.0));
     vec3 c_norm = clamp(c / peak, 0.0, 1.0);
@@ -800,7 +791,169 @@ void main() {
 }
 `;
 
-// ---- Pass 5: Stage 12 Detail & PCG32 Grain + Stage 13 C1 Roll-off + Stage 14 sRGB Encode ----
+// ---- Stage 12a-1: Separable YCrCb Bilateral Chroma Denoise (matches pipeline.rs:1260-1339) ----
+const CHROMA_DENOISE_H_FS = `${GLSL_HEADER}
+${GLSL_COMMON}
+
+uniform sampler2D u_tex;
+uniform vec2 u_texel_size;
+uniform float u_strength;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+void main() {
+  vec3 c = texture(u_tex, v_uv).rgb;
+  float yc = luma709(c);
+  int radius = u_strength > 0.5 ? 3 : 2;
+  float sigma_y = 0.04 + 0.14 * u_strength;
+  float inv_2s2 = 1.0 / (2.0 * sigma_y * sigma_y);
+
+  float wsum = 0.0;
+  float cr_acc = 0.0;
+  float cb_acc = 0.0;
+  for (int dx = -3; dx <= 3; dx++) {
+    if (dx < -radius || dx > radius) continue;
+    vec2 uv = clamp(v_uv + vec2(float(dx) * u_texel_size.x, 0.0), vec2(0.0), vec2(1.0));
+    vec3 sc = texture(u_tex, uv).rgb;
+    float sy = luma709(sc);
+    float dy = sy - yc;
+    float w = exp(-dy * dy * inv_2s2);
+    wsum += w;
+    cr_acc += (sc.r - sy) * w;
+    cb_acc += (sc.b - sy) * w;
+  }
+  float inv = 1.0 / max(wsum, 1e-6);
+  // Pack (yc, cr_tmp, cb_tmp, original_cr) into RGBA16F? Even better: V pass reads both u_orig & u_tmp!
+  fragColor = vec4(yc, cr_acc * inv, cb_acc * inv, 1.0);
+}
+`;
+
+const CHROMA_DENOISE_V_FS = `${GLSL_HEADER}
+${GLSL_COMMON}
+
+uniform sampler2D u_orig;
+uniform sampler2D u_tmp; // (yc, cr_tmp, cb_tmp)
+uniform vec2 u_texel_size;
+uniform float u_strength;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+void main() {
+  vec3 orig = texture(u_orig, v_uv).rgb;
+  float yc = luma709(orig);
+  float cr_orig = orig.r - yc;
+  float cb_orig = orig.b - yc;
+
+  int radius = u_strength > 0.5 ? 3 : 2;
+  float sigma_y = 0.04 + 0.14 * u_strength;
+  float inv_2s2 = 1.0 / (2.0 * sigma_y * sigma_y);
+
+  float wsum = 0.0;
+  float cr_acc = 0.0;
+  float cb_acc = 0.0;
+  for (int dy_i = -3; dy_i <= 3; dy_i++) {
+    if (dy_i < -radius || dy_i > radius) continue;
+    vec2 uv = clamp(v_uv + vec2(0.0, float(dy_i) * u_texel_size.y), vec2(0.0), vec2(1.0));
+    vec3 t = texture(u_tmp, uv).rgb;
+    float dy = t.x - yc;
+    float w = exp(-dy * dy * inv_2s2);
+    wsum += w;
+    cr_acc += t.y * w;
+    cb_acc += t.z * w;
+  }
+  float inv = 1.0 / max(wsum, 1e-6);
+  float cr_f = mix(cr_orig, cr_acc * inv, u_strength);
+  float cb_f = mix(cb_orig, cb_acc * inv, u_strength);
+  float r = max(yc + cr_f, 0.0);
+  float b = max(yc + cb_f, 0.0);
+  float g = max((yc - 0.2126 * r - 0.0722 * b) / 0.7152, 0.0);
+  fragColor = vec4(r, g, b, 1.0);
+}
+`;
+
+// ---- Stage 12a-2: 2-Pass A-Trous Bilateral Luma Denoise (matches pipeline.rs:1341-1394) ----
+const LUMA_DENOISE_STEP1_FS = `${GLSL_HEADER}
+${GLSL_COMMON}
+
+uniform sampler2D u_tex;
+uniform vec2 u_texel_size;
+uniform float u_strength;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+void main() {
+  vec3 c = texture(u_tex, v_uv).rgb;
+  float yc = max(luma709(c), 0.0);
+  float sigma = 0.014 + 0.080 * u_strength;
+  float inv_2s2 = 1.0 / max(2.0 * sigma * sigma, 1e-7);
+
+  float wsum = 0.0;
+  float acc = 0.0;
+  for (int oy = -1; oy <= 1; oy++) {
+    float wy = (oy == 0) ? 0.5 : 0.25;
+    for (int ox = -1; ox <= 1; ox++) {
+      float wx = (ox == 0) ? 0.5 : 0.25;
+      vec2 uv = clamp(v_uv + vec2(float(ox), float(oy)) * u_texel_size, vec2(0.0), vec2(1.0));
+      float v = max(luma709(texture(u_tex, uv).rgb), 0.0);
+      float diff = v - yc;
+      float w = wx * wy * exp(-diff * diff * inv_2s2);
+      wsum += w;
+      acc += v * w;
+    }
+  }
+  float y_step1 = acc / max(wsum, 1e-6);
+  // Preserve exact original RGB in .rgb and carry step-1 filtered luma in .a!
+  fragColor = vec4(c, y_step1);
+}
+`;
+
+const LUMA_DENOISE_STEP2_FS = `${GLSL_HEADER}
+${GLSL_COMMON}
+
+uniform sampler2D u_tex; // .rgb = orig RGB, .a = y_step1
+uniform vec2 u_texel_size;
+uniform float u_strength;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+void main() {
+  vec4 center = texture(u_tex, v_uv);
+  vec3 orig = center.rgb;
+  float orig_y = max(luma709(orig), 0.0);
+  if (orig_y < 1e-6) {
+    fragColor = vec4(orig, 1.0);
+    return;
+  }
+  float yc = center.a;
+  float sigma = 0.014 + 0.080 * u_strength;
+  float inv_2s2 = 1.0 / max(2.0 * sigma * sigma, 1e-7);
+
+  float wsum = 0.0;
+  float acc = 0.0;
+  for (int oy = -1; oy <= 1; oy++) {
+    float wy = (oy == 0) ? 0.5 : 0.25;
+    for (int ox = -1; ox <= 1; ox++) {
+      float wx = (ox == 0) ? 0.5 : 0.25;
+      vec2 uv = clamp(v_uv + vec2(float(ox * 2), float(oy * 2)) * u_texel_size, vec2(0.0), vec2(1.0));
+      float v = texture(u_tex, uv).a;
+      float diff = v - yc;
+      float w = wx * wy * exp(-diff * diff * inv_2s2);
+      wsum += w;
+      acc += v * w;
+    }
+  }
+  float y_step2 = acc / max(wsum, 1e-6);
+  float target_y = mix(orig_y, y_step2, u_strength);
+  float ratio = clamp(target_y / orig_y, 0.25, 4.0);
+  fragColor = vec4(max(orig * ratio, vec3(0.0)), 1.0);
+}
+`;
+
+// ---- Pass 5: Stage 12b Post-Denoise USM + PCG32 Grain + Stage 13 C1 Roll-off + Stage 14 sRGB ----
 const PASS5_DETAIL_FINAL_FS = `${GLSL_HEADER}
 ${GLSL_COMMON}
 
@@ -810,8 +963,6 @@ uniform float u_aspect;
 
 uniform float u_sharpness;
 uniform float u_sharpness_mask;
-uniform float u_denoise_luma;
-uniform float u_denoise_chroma;
 
 uniform float u_grain_amount;
 uniform float u_grain_size;
@@ -820,7 +971,6 @@ uniform float u_grain_roughness;
 in vec2 v_uv;
 out vec4 fragColor;
 
-// Exact PCG32 uint hash bit-for-bit identical to engine/src/pipeline.rs::pcg_hash_2d
 float pcg_hash_2d(uint ix, uint iy, uint seed) {
   uint state = ix * 747796405u + iy * 2891336453u + seed * 1664525u + 2891336453u;
   uint shift = (state >> 28u) + 4u;
@@ -847,7 +997,6 @@ float value_noise_2d(float gx, float gy, uint seed) {
   return (top + (bot - top) * ty) - 0.5;
 }
 
-// Stage 13: Exact C1 quadratic soft shoulder [0.985, 1.015] -> [0.985, 1.0]
 float soft_rolloff_ch(float x) {
   if (x <= 0.985) return max(x, 0.0);
   if (x >= 1.015) return 1.0;
@@ -858,48 +1007,32 @@ float soft_rolloff_ch(float x) {
 void main() {
   vec3 c = texture(u_tex, v_uv).rgb;
 
-  // Stage 12a: Lightweight Denoise + Luma Edge-Masked USM (matches apply_unsharp_mask in pipeline.rs)
-  if (u_sharpness > 1e-4 || u_denoise_luma > 1e-4 || u_denoise_chroma > 1e-4) {
+  // Stage 12b: Post-Denoise Luma Edge-Masked 3x3 USM (matches apply_unsharp_mask in pipeline.rs)
+  if (u_sharpness > 1e-4) {
     vec2 dx = vec2(u_texel_size.x, 0.0);
     vec2 dy = vec2(0.0, u_texel_size.y);
-
-    vec3 tl = texture(u_tex, v_uv - dx + dy).rgb;
-    vec3 tc = texture(u_tex, v_uv + dy).rgb;
-    vec3 tr = texture(u_tex, v_uv + dx + dy).rgb;
-    vec3 ml = texture(u_tex, v_uv - dx).rgb;
-    vec3 mr = texture(u_tex, v_uv + dx).rgb;
-    vec3 bl = texture(u_tex, v_uv - dx - dy).rgb;
-    vec3 bc = texture(u_tex, v_uv - dy).rgb;
-    vec3 br = texture(u_tex, v_uv + dx - dy).rgb;
-
-    vec3 blur = (c * 4.0 + (tc + bc + ml + mr) * 2.0 + (tl + tr + bl + br)) * (1.0 / 16.0);
-
-    if (u_denoise_luma > 1e-4 || u_denoise_chroma > 1e-4) {
-      float edge = abs(luma709(c) - luma709(blur));
-      float flat_w = 1.0 - smoothstep(0.015, 0.08, edge);
-      vec3 lab_c = linear_srgb_to_oklab(max(c, vec3(0.0)));
-      vec3 lab_b = linear_srgb_to_oklab(max(blur, vec3(0.0)));
-      if (u_denoise_luma > 1e-4) {
-        lab_c.x = mix(lab_c.x, lab_b.x, (u_denoise_luma / 100.0) * 0.55 * flat_w);
-      }
-      if (u_denoise_chroma > 1e-4) {
-        lab_c.yz = mix(lab_c.yz, lab_b.yz, (u_denoise_chroma / 100.0) * 0.72 * flat_w);
-      }
-      c = oklab_to_linear_srgb_safe(lab_c);
-    }
-
-    if (u_sharpness > 1e-4) {
-      float hp = luma709(c) - luma709(blur);
-      float mask_thresh = (u_sharpness_mask / 100.0) * 0.08;
-      float edge_w = mask_thresh > 1e-6
-        ? smoothstep(mask_thresh * 0.5, mask_thresh * 2.0, abs(hp))
-        : 1.0;
-      float delta = hp * (u_sharpness / 100.0) * 0.9 * edge_w;
-      c = max(c + vec3(delta), vec3(0.0));
-    }
+    float yc = luma709(c);
+    float y_blur = (
+      luma709(texture(u_tex, clamp(v_uv - dx + dy, vec2(0.0), vec2(1.0))).rgb) +
+      2.0 * luma709(texture(u_tex, clamp(v_uv + dy, vec2(0.0), vec2(1.0))).rgb) +
+      luma709(texture(u_tex, clamp(v_uv + dx + dy, vec2(0.0), vec2(1.0))).rgb) +
+      2.0 * luma709(texture(u_tex, clamp(v_uv - dx, vec2(0.0), vec2(1.0))).rgb) +
+      4.0 * yc +
+      2.0 * luma709(texture(u_tex, clamp(v_uv + dx, vec2(0.0), vec2(1.0))).rgb) +
+      luma709(texture(u_tex, clamp(v_uv - dx - dy, vec2(0.0), vec2(1.0))).rgb) +
+      2.0 * luma709(texture(u_tex, clamp(v_uv - dy, vec2(0.0), vec2(1.0))).rgb) +
+      luma709(texture(u_tex, clamp(v_uv + dx - dy, vec2(0.0), vec2(1.0))).rgb)
+    ) * (1.0 / 16.0);
+    float hp = yc - y_blur;
+    float mask_thresh = (u_sharpness_mask / 100.0) * 0.08;
+    float edge_w = mask_thresh > 1e-6
+      ? smoothstep(mask_thresh * 0.5, mask_thresh * 2.0, abs(hp))
+      : 1.0;
+    float delta = hp * (u_sharpness / 100.0) * 0.9 * edge_w;
+    c = max(c + vec3(delta), vec3(0.0));
   }
 
-  // Stage 12b: PCG32 uint hash Organic Film Grain matching eval_film_grain_noise in pipeline.rs
+  // Stage 12c: PCG32 uint hash Organic Film Grain matching eval_film_grain_noise in pipeline.rs
   if (u_grain_amount > 1e-4) {
     vec2 uv_top = vec2(v_uv.x, 1.0 - v_uv.y);
     float grid = 2048.0 / max(u_grain_size * 0.08, 1.0);
@@ -926,7 +1059,7 @@ void main() {
 }
 `;
 
-// ---- Pass 6: Display Stage Presentation (Pan/Zoom, Split Wipe, Zebra, Mask Overlay) ----
+// ---- Pass 6: Display Stage Presentation (Screen-Space Split Seam, Zebra, Mask Overlay) ----
 const DISPLAY_FS = `${GLSL_HEADER}
 ${GLSL_COMMON}
 
@@ -934,7 +1067,7 @@ uniform sampler2D u_after_tex;
 uniform sampler2D u_before_tex;
 uniform sampler2D u_overlay_mask;
 uniform int u_has_overlay_mask;
-uniform int u_overlay_style; // 0=ruby, 1=emerald, 2=white contour
+uniform int u_overlay_style;
 
 uniform vec2 u_canvas_size;
 uniform vec2 u_img_size;
@@ -948,7 +1081,6 @@ uniform int u_split_swap;
 uniform int u_show_original;
 uniform int u_show_zebra;
 
-// Inverse geometry for overlay mask alignment
 uniform vec4 u_crop;
 uniform float u_angle_rad;
 uniform int u_rot90;
@@ -959,7 +1091,6 @@ in vec2 v_uv;
 out vec4 fragColor;
 
 void main() {
-  // Fit image inside canvas with 12px optical margin
   vec2 avail = max(u_canvas_size - vec2(24.0), vec2(1.0));
   float scale = min(avail.x / max(u_img_size.x, 1.0), avail.y / max(u_img_size.y, 1.0)) * u_zoom;
   vec2 disp_size = u_img_size * scale;
@@ -968,7 +1099,6 @@ void main() {
   vec2 center = u_canvas_size * 0.5 + u_pan;
   vec2 img_uv = (frag_px - (center - disp_size * 0.5)) / disp_size;
 
-  // Outside image bounds: render crisp neutral stage darkroom surface + 1px hairline frame
   vec2 border_px = abs(frag_px - center) - disp_size * 0.5;
   if (img_uv.x < 0.0 || img_uv.x > 1.0 || img_uv.y < 0.0 || img_uv.y > 1.0) {
     float edge_dist = max(border_px.x, border_px.y);
@@ -985,14 +1115,14 @@ void main() {
 
   bool use_before = (u_show_original != 0);
   if (!use_before && u_split_mode != 0) {
-    float axis = (u_split_mode == 1) ? img_uv.x : (1.0 - img_uv.y);
+    // Screen-normalized coordinates match DOM split handle 1:1 across any aspect ratio or zoom/pan!
+    float axis = (u_split_mode == 1) ? v_uv.x : (1.0 - v_uv.y);
     bool left_side = axis < u_split_pos;
     use_before = (u_split_swap != 0) ? !left_side : left_side;
   }
 
   vec3 col = use_before ? before_col : after_col;
 
-  // Highlight / Shadow clipping zebra overlay (matches Critic v2 thresholds: >= 0.992 / luma < 0.02)
   if (u_show_zebra != 0) {
     float stripe = step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y) * 0.125));
     float hi = max(col.r, max(col.g, col.b));
@@ -1004,7 +1134,6 @@ void main() {
     }
   }
 
-  // Semantic mask overlay (3 styles: ruby / emerald / white contour)
   if (u_has_overlay_mask != 0) {
     vec2 uv_top = vec2(img_uv.x, 1.0 - img_uv.y);
     vec2 uv_src = inv_geometry(uv_top, u_crop, u_angle_rad, u_rot90, u_flip_hv, u_src_aspect);
@@ -1015,7 +1144,6 @@ void main() {
       } else if (u_overlay_style == 1) {
         col = mix(col, vec3(0.267, 0.776, 0.502), m * 0.40);
       } else {
-        // White contour outline via local gradient
         vec2 ts = vec2(1.0 / 256.0);
         float gx = texture(u_overlay_mask, uv_src + vec2(ts.x, 0.0)).r -
                    texture(u_overlay_mask, uv_src - vec2(ts.x, 0.0)).r;
@@ -1031,13 +1159,32 @@ void main() {
 }
 `;
 
-// ---- Simple passthrough blit for 128x128 telemetry & multi-up ----
+// ---- Passthrough & Aspect-Preserving Center-Cover Blit ----
 const BLIT_FS = `${GLSL_HEADER}
 uniform sampler2D u_tex;
 in vec2 v_uv;
 out vec4 fragColor;
 void main() {
   fragColor = texture(u_tex, v_uv);
+}
+`;
+
+const COVER_BLIT_FS = `${GLSL_HEADER}
+uniform sampler2D u_tex;
+uniform float u_src_aspect;
+uniform float u_dst_aspect;
+in vec2 v_uv;
+out vec4 fragColor;
+void main() {
+  vec2 uv = v_uv;
+  if (u_src_aspect > u_dst_aspect) {
+    float scale = u_dst_aspect / max(u_src_aspect, 1e-4);
+    uv.x = (uv.x - 0.5) * scale + 0.5;
+  } else {
+    float scale = u_src_aspect / max(u_dst_aspect, 1e-4);
+    uv.y = (uv.y - 0.5) * scale + 0.5;
+  }
+  fragColor = texture(u_tex, clamp(uv, vec2(0.0), vec2(1.0)));
 }
 `;
 
@@ -1052,20 +1199,29 @@ export class DarkroomWebGLEngine {
 
   private readonly emptyVao: WebGLVertexArrayObject;
   private readonly progPass1: WebGLProgram;
+  private readonly progBoxDown: WebGLProgram;
   private readonly progBlur: WebGLProgram;
   private readonly progPass3: WebGLProgram;
   private readonly progPass4: WebGLProgram;
+  private readonly progChromaH: WebGLProgram;
+  private readonly progChromaV: WebGLProgram;
+  private readonly progLuma1: WebGLProgram;
+  private readonly progLuma2: WebGLProgram;
   private readonly progPass5: WebGLProgram;
   private readonly progDisplay: WebGLProgram;
   private readonly progBlit: WebGLProgram;
+  private readonly progCoverBlit: WebGLProgram;
 
   private sourceTex: WebGLTexture | null = null;
   private sourceWidth = 0;
   private sourceHeight = 0;
+  private assetRevision = 0;
 
   private curveTex: WebGLTexture;
   private lutTex: WebGLTexture;
   private lutSize = 0;
+  private lutDomainMin: [number, number, number] = [0, 0, 0];
+  private lutDomainMax: [number, number, number] = [1, 1, 1];
   private loadedLookId: string | null = null;
   private customLuts = new Map<string, Lut3DData>();
 
@@ -1074,8 +1230,10 @@ export class DarkroomWebGLEngine {
 
   private fboA: FboTarget | null = null;
   private fboB: FboTarget | null = null;
+  private fboC: FboTarget | null = null; // 3rd ping-pong slot for clean chroma denoise V pass
   private finalFbo: FboTarget | null = null;
   private beforeFbo: FboTarget | null = null;
+  private pyrMid: FboTarget | null = null;
   private pyrA: FboTarget | null = null;
   private pyrB: FboTarget | null = null;
   private histFbo: FboTarget | null = null;
@@ -1123,12 +1281,18 @@ export class DarkroomWebGLEngine {
     this.emptyVao = vao;
 
     this.progPass1 = this.compileProgram(FULLSCREEN_VS, PASS1_FS, "Pass1");
+    this.progBoxDown = this.compileProgram(FULLSCREEN_VS, BOX_DOWN_FS, "BoxDown");
     this.progBlur = this.compileProgram(FULLSCREEN_VS, BLUR_FS, "Blur256");
     this.progPass3 = this.compileProgram(FULLSCREEN_VS, PASS3_MID_FS, "Pass3Mid");
     this.progPass4 = this.compileProgram(FULLSCREEN_VS, PASS4_LOCAL_LUT_FS, "Pass4LocalLut");
+    this.progChromaH = this.compileProgram(FULLSCREEN_VS, CHROMA_DENOISE_H_FS, "ChromaDenoiseH");
+    this.progChromaV = this.compileProgram(FULLSCREEN_VS, CHROMA_DENOISE_V_FS, "ChromaDenoiseV");
+    this.progLuma1 = this.compileProgram(FULLSCREEN_VS, LUMA_DENOISE_STEP1_FS, "LumaDenoise1");
+    this.progLuma2 = this.compileProgram(FULLSCREEN_VS, LUMA_DENOISE_STEP2_FS, "LumaDenoise2");
     this.progPass5 = this.compileProgram(FULLSCREEN_VS, PASS5_DETAIL_FINAL_FS, "Pass5Detail");
     this.progDisplay = this.compileProgram(FULLSCREEN_VS, DISPLAY_FS, "Display");
     this.progBlit = this.compileProgram(FULLSCREEN_VS, BLIT_FS, "Blit");
+    this.progCoverBlit = this.compileProgram(FULLSCREEN_VS, COVER_BLIT_FS, "CoverBlit");
 
     // Initialize 256x1 RGBA32F curve texture
     this.curveTex = gl.createTexture()!;
@@ -1198,13 +1362,9 @@ export class DarkroomWebGLEngine {
     const useFloat = wantFloat && this.capabilities.colorBufferFloat;
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    const filter = useFloat
-      ? this.capabilities.textureFloatLinear
-        ? gl.LINEAR
-        : gl.NEAREST
-      : gl.LINEAR;
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    // WebGL2 core guarantees GL_LINEAR filtering on RGBA16F textures (no OES_texture_float_linear needed)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
@@ -1234,27 +1394,34 @@ export class DarkroomWebGLEngine {
 
     this.destroyFbo(this.fboA);
     this.destroyFbo(this.fboB);
+    this.destroyFbo(this.fboC);
     this.destroyFbo(this.finalFbo);
     this.destroyFbo(this.beforeFbo);
+    this.destroyFbo(this.pyrMid);
     this.destroyFbo(this.pyrA);
     this.destroyFbo(this.pyrB);
 
     this.fboA = this.createFbo(w, h, true);
     this.fboB = this.createFbo(w, h, true);
+    this.fboC = this.createFbo(w, h, true);
     this.finalFbo = this.createFbo(w, h, false);
     this.beforeFbo = this.createFbo(w, h, false);
 
-    // Fixed 256px longest-edge pyramid (matching CONTRACTS.md Stage 5)
-    const scale = 256 / Math.max(w, h);
-    const pw = Math.max(8, Math.round(w * scale));
-    const ph = Math.max(8, Math.round(h * scale));
+    // Intermediate <=512px FBO for 2-stage box downsampling into fixed 256px pyramid
+    const scale256 = 256 / Math.max(w, h);
+    const pw = Math.max(8, Math.round(w * scale256));
+    const ph = Math.max(8, Math.round(h * scale256));
+    const mw = Math.max(pw, Math.round(w * Math.min(1, 512 / Math.max(w, h))));
+    const mh = Math.max(ph, Math.round(h * Math.min(1, 512 / Math.max(w, h))));
+    this.pyrMid = this.createFbo(mw, mh, true);
     this.pyrA = this.createFbo(pw, ph, true);
     this.pyrB = this.createFbo(pw, ph, true);
     this.beforeRecipeSignature = "";
   }
 
   /**
-   * Upload source image with UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE.
+   * Upload source image as SRGB8_ALPHA8 (hardware EOTF prior to bilinear filtering!)
+   * with UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE.
    */
   public setSourceImage(
     source: HTMLImageElement | HTMLCanvasElement | ImageBitmap,
@@ -1274,10 +1441,11 @@ export class DarkroomWebGLEngine {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, source);
 
     this.sourceWidth = width;
     this.sourceHeight = height;
+    this.assetRevision++;
     this.beforeRecipeSignature = "";
     this.ensureWorkFbos(width, height);
     return { width, height };
@@ -1287,9 +1455,6 @@ export class DarkroomWebGLEngine {
     return this.sourceTex !== null && this.sourceWidth > 0 && this.sourceHeight > 0;
   }
 
-  /**
-   * Upload a single-channel R8 semantic mask texture.
-   */
   public setRegionMaskRaw(
     region: RegionKind,
     width: number,
@@ -1312,11 +1477,9 @@ export class DarkroomWebGLEngine {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+    this.assetRevision++;
   }
 
-  /**
-   * Upload a semantic mask PNG decoded as ImageBitmap / HTMLImageElement (reads red channel).
-   */
   public setRegionMaskImage(
     region: RegionKind,
     source: ImageBitmap | HTMLImageElement | HTMLCanvasElement,
@@ -1336,6 +1499,7 @@ export class DarkroomWebGLEngine {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gl.RED, gl.UNSIGNED_BYTE, source);
+    this.assetRevision++;
   }
 
   public clearRegionMasks(): void {
@@ -1343,16 +1507,15 @@ export class DarkroomWebGLEngine {
       this.gl.deleteTexture(tex);
     }
     this.maskTextures.clear();
+    this.assetRevision++;
   }
 
-  /**
-   * Register a server-supplied or user-imported 3D LUT binary buffer (`rgba32f_flat`).
-   */
   public registerLookLut(lookId: string, lut: Lut3DData): void {
     this.customLuts.set(lookId, lut);
     if (this.loadedLookId === lookId) {
-      this.loadedLookId = null; // Force re-upload on next render
+      this.loadedLookId = null;
     }
+    this.assetRevision++;
   }
 
   private ensureLookTexture(lookId: string | null): boolean {
@@ -1377,6 +1540,8 @@ export class DarkroomWebGLEngine {
       lut.data,
     );
     this.lutSize = lut.size;
+    this.lutDomainMin = lut.domainMin;
+    this.lutDomainMax = lut.domainMax;
     this.loadedLookId = lookId;
     return true;
   }
@@ -1427,19 +1592,42 @@ export class DarkroomWebGLEngine {
 
   private runPyramidBlur(sourceFbo: FboTarget): void {
     const gl = this.gl;
+    const pMid = this.pyrMid!;
     const pA = this.pyrA!;
     const pB = this.pyrB!;
 
-    // Downsample sourceFbo -> pA via blit
+    // 2-stage 2x2 box downsample to eliminate 8:1 aliasing on 2048px work images
+    let curSrc = sourceFbo;
+    if (Math.max(sourceFbo.width, sourceFbo.height) > 512) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, pMid.fbo);
+      gl.viewport(0, 0, pMid.width, pMid.height);
+      gl.useProgram(this.progBoxDown);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, curSrc.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progBoxDown, "u_tex"), 0);
+      gl.uniform2f(
+        gl.getUniformLocation(this.progBoxDown, "u_src_texel"),
+        1.0 / curSrc.width,
+        1.0 / curSrc.height,
+      );
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      curSrc = pMid;
+    }
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, pA.fbo);
     gl.viewport(0, 0, pA.width, pA.height);
-    gl.useProgram(this.progBlit);
+    gl.useProgram(this.progBoxDown);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, sourceFbo.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progBlit, "u_tex"), 0);
+    gl.bindTexture(gl.TEXTURE_2D, curSrc.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progBoxDown, "u_tex"), 0);
+    gl.uniform2f(
+      gl.getUniformLocation(this.progBoxDown, "u_src_texel"),
+      1.0 / curSrc.width,
+      1.0 / curSrc.height,
+    );
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // Horizontal Gaussian blur pA -> pB
+    // Horizontal 13-tap Gaussian blur pA -> pB
     gl.bindFramebuffer(gl.FRAMEBUFFER, pB.fbo);
     gl.viewport(0, 0, pB.width, pB.height);
     gl.useProgram(this.progBlur);
@@ -1449,7 +1637,7 @@ export class DarkroomWebGLEngine {
     gl.uniform2f(gl.getUniformLocation(this.progBlur, "u_dir"), 1.0 / pA.width, 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // Vertical Gaussian blur pB -> pA
+    // Vertical 13-tap Gaussian blur pB -> pA
     gl.bindFramebuffer(gl.FRAMEBUFFER, pA.fbo);
     gl.viewport(0, 0, pA.width, pA.height);
     gl.activeTexture(gl.TEXTURE0);
@@ -1458,25 +1646,21 @@ export class DarkroomWebGLEngine {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  /**
-   * Execute full 14-stage pipeline for `recipe` into `targetFbo`.
-   */
   private executePipeline(recipe: EditRecipe, targetFbo: FboTarget, ignoreCrop = false): void {
     const gl = this.gl;
     const fA = this.fboA!;
     const fB = this.fboB!;
+    const fC = this.fboC!;
     const w = fA.width;
     const h = fA.height;
     const srcAspect = this.sourceWidth / Math.max(this.sourceHeight, 1);
     const outAspect = w / Math.max(h, 1);
-    const crop = ignoreCrop
-      ? { x: 0, y: 0, width: 1, height: 1 }
-      : recipe.geometry.crop;
+    const crop = ignoreCrop ? { x: 0, y: 0, width: 1, height: 1 } : recipe.geometry.crop;
     const angleRad = (recipe.geometry.angle * Math.PI) / 180;
 
     gl.bindVertexArray(this.emptyVao);
 
-    // ---- Pass 1: Stages 1, 2, 3, 4 -> fboA ----
+    // ---- Pass 1: Stages 1..4 -> fA ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, fA.fbo);
     gl.viewport(0, 0, w, h);
     gl.useProgram(this.progPass1);
@@ -1498,7 +1682,6 @@ export class DarkroomWebGLEngine {
       recipe.geometry.flip_v ? 1.0 : 0.0,
     );
     gl.uniform1f(gl.getUniformLocation(this.progPass1, "u_src_aspect"), srcAspect);
-
     gl.uniform1f(gl.getUniformLocation(this.progPass1, "u_temp"), recipe.wb.temp);
     gl.uniform1f(gl.getUniformLocation(this.progPass1, "u_tint"), recipe.wb.tint);
     gl.uniform1f(gl.getUniformLocation(this.progPass1, "u_exposure"), recipe.tone.exposure);
@@ -1510,13 +1693,11 @@ export class DarkroomWebGLEngine {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // ---- Pass 2: Fixed 256px Pyramid (Stage 5) ----
-    const needStage5Pyramid =
-      Math.abs(recipe.presence.clarity) > 1e-4 || Math.abs(recipe.presence.dehaze) > 1e-4;
-    if (needStage5Pyramid) {
+    if (Math.abs(recipe.presence.clarity) > 1e-4 || Math.abs(recipe.presence.dehaze) > 1e-4) {
       this.runPyramidBlur(fA);
     }
 
-    // ---- Pass 3: Stages 5, 6, 7, 8, 9 -> fboB ----
+    // ---- Pass 3: Stages 5..9 -> fB ----
     const hasCurve = this.ensureCurveTexture(recipe);
     const hslFlat = new Float32Array(24);
     const bandKeys = [
@@ -1535,9 +1716,7 @@ export class DarkroomWebGLEngine {
       hslFlat[i * 3] = b.h;
       hslFlat[i * 3 + 1] = b.s;
       hslFlat[i * 3 + 2] = b.l;
-      if (Math.abs(b.h) > 1e-4 || Math.abs(b.s) > 1e-4 || Math.abs(b.l) > 1e-4) {
-        hasHsl = true;
-      }
+      if (Math.abs(b.h) > 1e-4 || Math.abs(b.s) > 1e-4 || Math.abs(b.l) > 1e-4) hasHsl = true;
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, fB.fbo);
@@ -1580,18 +1759,15 @@ export class DarkroomWebGLEngine {
       gl.getUniformLocation(this.progPass3, "u_cg_blending"),
       recipe.color_grading.blending,
     );
-
     gl.uniform3fv(gl.getUniformLocation(this.progPass3, "u_hsl"), hslFlat);
     gl.uniform1i(gl.getUniformLocation(this.progPass3, "u_has_hsl"), hasHsl ? 1 : 0);
     gl.uniform1f(gl.getUniformLocation(this.progPass3, "u_vibrance"), recipe.color.vibrance);
     gl.uniform1f(gl.getUniformLocation(this.progPass3, "u_saturation"), recipe.color.saturation);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // ---- Pass 4: Stage 10 Local Adjustments (BEFORE 3D LUT) + Stage 11 3D LUT -> fboA ----
+    // ---- Pass 4: Stage 10 Local Adjustments + Stage 11 3D LUT -> fA ----
     const activeLocals = recipe.local_ops.filter((op) => op.enabled && op.opacity > 0).slice(0, 8);
-    const needLocalPyramid = activeLocals.some((op) => Math.abs(op.adjust.clarity) > 1e-4);
-    if (needLocalPyramid) {
-      // Single pre-Stage-10 low-frequency buffer shared across all local layers (zero pass explosion)
+    if (activeLocals.some((op) => Math.abs(op.adjust.clarity) > 1e-4)) {
       this.runPyramidBlur(fB);
     }
 
@@ -1604,11 +1780,9 @@ export class DarkroomWebGLEngine {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, fB.tex);
     gl.uniform1i(gl.getUniformLocation(this.progPass4, "u_tex"), 0);
-
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.pyrA!.tex);
     gl.uniform1i(gl.getUniformLocation(this.progPass4, "u_low_tex"), 1);
-
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
     gl.uniform1i(gl.getUniformLocation(this.progPass4, "u_lut_tex"), 2);
@@ -1711,14 +1885,84 @@ export class DarkroomWebGLEngine {
     gl.uniform1i(gl.getUniformLocation(this.progPass4, "u_lut_active"), lutReady ? 1 : 0);
     gl.uniform1i(gl.getUniformLocation(this.progPass4, "u_lut_size"), this.lutSize);
     gl.uniform1f(gl.getUniformLocation(this.progPass4, "u_lut_strength"), recipe.look.strength);
+    gl.uniform3f(
+      gl.getUniformLocation(this.progPass4, "u_lut_domain_min"),
+      this.lutDomainMin[0],
+      this.lutDomainMin[1],
+      this.lutDomainMin[2],
+    );
+    gl.uniform3f(
+      gl.getUniformLocation(this.progPass4, "u_lut_domain_max"),
+      this.lutDomainMax[0],
+      this.lutDomainMax[1],
+      this.lutDomainMax[2],
+    );
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // ---- Pass 5: Stage 12 Detail & Grain + Stage 13 Roll-off + Stage 14 sRGB Encode -> targetFbo ----
+    // ---- Stage 12a: Dedicated Separable Chroma Denoise + 2-Pass A-Trous Luma Denoise ----
+    // Result always ends cleanly in `curFbo` before Stage 12b USM!
+    let curFbo = fA;
+    const chromaNr = recipe.detail.denoise_chroma / 100;
+    if (chromaNr > 1e-4 && w >= 3 && h >= 3) {
+      // H pass: curFbo -> fB
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fB.fbo);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.progChromaH);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, curFbo.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progChromaH, "u_tex"), 0);
+      gl.uniform2f(gl.getUniformLocation(this.progChromaH, "u_texel_size"), 1.0 / w, 1.0 / h);
+      gl.uniform1f(gl.getUniformLocation(this.progChromaH, "u_strength"), chromaNr);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // V pass: (curFbo orig, fB tmp) -> fC
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fC.fbo);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.progChromaV);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, curFbo.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progChromaV, "u_orig"), 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, fB.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progChromaV, "u_tmp"), 1);
+      gl.uniform2f(gl.getUniformLocation(this.progChromaV, "u_texel_size"), 1.0 / w, 1.0 / h);
+      gl.uniform1f(gl.getUniformLocation(this.progChromaV, "u_strength"), chromaNr);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      curFbo = fC;
+    }
+
+    const lumaNr = recipe.detail.denoise_luma / 100;
+    if (lumaNr > 1e-4 && w >= 3 && h >= 3) {
+      // Step 1 (a-trous step=1): curFbo -> fB
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fB.fbo);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.progLuma1);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, curFbo.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progLuma1, "u_tex"), 0);
+      gl.uniform2f(gl.getUniformLocation(this.progLuma1, "u_texel_size"), 1.0 / w, 1.0 / h);
+      gl.uniform1f(gl.getUniformLocation(this.progLuma1, "u_strength"), lumaNr);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // Step 2 (a-trous step=2): fB -> fA
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fA.fbo);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.progLuma2);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, fB.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progLuma2, "u_tex"), 0);
+      gl.uniform2f(gl.getUniformLocation(this.progLuma2, "u_texel_size"), 1.0 / w, 1.0 / h);
+      gl.uniform1f(gl.getUniformLocation(this.progLuma2, "u_strength"), lumaNr);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      curFbo = fA;
+    }
+
+    // ---- Pass 5: Stage 12b Post-Denoise USM + Grain + Stage 13 Roll-off + Stage 14 sRGB ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo.fbo);
     gl.viewport(0, 0, targetFbo.width, targetFbo.height);
     gl.useProgram(this.progPass5);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, fA.tex);
+    gl.bindTexture(gl.TEXTURE_2D, curFbo.tex);
     gl.uniform1i(gl.getUniformLocation(this.progPass5, "u_tex"), 0);
     gl.uniform2f(gl.getUniformLocation(this.progPass5, "u_texel_size"), 1.0 / w, 1.0 / h);
     gl.uniform1f(gl.getUniformLocation(this.progPass5, "u_aspect"), outAspect);
@@ -1726,14 +1970,6 @@ export class DarkroomWebGLEngine {
     gl.uniform1f(
       gl.getUniformLocation(this.progPass5, "u_sharpness_mask"),
       recipe.detail.sharpness_mask,
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.progPass5, "u_denoise_luma"),
-      recipe.detail.denoise_luma,
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.progPass5, "u_denoise_chroma"),
-      recipe.detail.denoise_chroma,
     );
     gl.uniform1f(gl.getUniformLocation(this.progPass5, "u_grain_amount"), recipe.grain.amount);
     gl.uniform1f(gl.getUniformLocation(this.progPass5, "u_grain_size"), recipe.grain.size);
@@ -1744,9 +1980,6 @@ export class DarkroomWebGLEngine {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  /**
-   * Render main stage view + optionally sample throttled 128x128 FBO telemetry.
-   */
   public render(
     recipe: EditRecipe,
     beforeRecipe: EditRecipe,
@@ -1758,17 +1991,14 @@ export class DarkroomWebGLEngine {
     const dims = this.computeOutputDims(recipe, display.cropPreviewMode);
     this.ensureWorkFbos(dims.w, dims.h);
 
-    // Render Before baseline FBO (cached by recipe signature so dragging After is 1x cost!)
-    const beforeSig = `${dims.w}x${dims.h}:${display.cropPreviewMode}:${JSON.stringify(beforeRecipe)}`;
+    const beforeSig = `${this.assetRevision}:${dims.w}x${dims.h}:${display.cropPreviewMode}:${JSON.stringify(beforeRecipe)}`;
     if (beforeSig !== this.beforeRecipeSignature) {
       this.executePipeline(beforeRecipe, this.beforeFbo!, display.cropPreviewMode);
       this.beforeRecipeSignature = beforeSig;
     }
 
-    // Render active After FBO
     this.executePipeline(recipe, this.finalFbo!, display.cropPreviewMode);
 
-    // Present onto display canvas
     const gl = this.gl;
     const cw = Math.max(1, this.canvas.width);
     const ch = Math.max(1, this.canvas.height);
@@ -1846,7 +2076,6 @@ export class DarkroomWebGLEngine {
     );
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // Throttled 128x128 telemetry readback
     const now = performance.now();
     if (forceTelemetry || now - this.lastTelemetryTime >= 65) {
       this.lastTelemetryTime = now;
@@ -1855,9 +2084,6 @@ export class DarkroomWebGLEngine {
     return null;
   }
 
-  /**
-   * Render 2-Up or 3-Up side-by-side Variant comparison inside the SAME single WebGL2 context!
-   */
   public renderMultiUp(
     recipes: readonly EditRecipe[],
     stageBgRgb: [number, number, number],
@@ -1915,14 +2141,15 @@ export class DarkroomWebGLEngine {
   }
 
   /**
-   * Single-context offscreen blit: renders `recipe` into our single WebGL2 context
-   * and writes pixels to an ordinary 2D Canvas for Variant cards (ZERO second WebGL2 context!).
+   * Single-context offscreen blit with aspect-ratio-preserving center cover crop
+   * (portrait photos never stretch inside landscape Variant cards!).
    */
   public renderThumbnailTo2DCanvas(
     recipe: EditRecipe,
     targetCanvas: HTMLCanvasElement,
     width = 240,
     height = 160,
+    coverCrop = true,
   ): void {
     if (this.disposed || !this.hasSource()) return;
     const gl = this.gl;
@@ -1931,14 +2158,28 @@ export class DarkroomWebGLEngine {
     this.ensureWorkFbos(dims.w, dims.h);
     this.executePipeline(recipe, this.finalFbo!, false);
 
-    // Blit finalFbo into temporary 2D-sized FBO and readPixels
     const thumbFbo = this.createFbo(width, height, false);
     gl.bindFramebuffer(gl.FRAMEBUFFER, thumbFbo.fbo);
     gl.viewport(0, 0, width, height);
-    gl.useProgram(this.progBlit);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.finalFbo!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progBlit, "u_tex"), 0);
+    if (coverCrop) {
+      gl.useProgram(this.progCoverBlit);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.finalFbo!.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progCoverBlit, "u_tex"), 0);
+      gl.uniform1f(
+        gl.getUniformLocation(this.progCoverBlit, "u_src_aspect"),
+        dims.w / Math.max(dims.h, 1),
+      );
+      gl.uniform1f(
+        gl.getUniformLocation(this.progCoverBlit, "u_dst_aspect"),
+        width / Math.max(height, 1),
+      );
+    } else {
+      gl.useProgram(this.progBlit);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.finalFbo!.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progBlit, "u_tex"), 0);
+    }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     const pixels = new Uint8Array(width * height * 4);
@@ -1951,7 +2192,6 @@ export class DarkroomWebGLEngine {
     const ctx = targetCanvas.getContext("2d");
     if (!ctx) return;
     const imgData = ctx.createImageData(width, height);
-    // Flip Y from GL bottom-up to 2D top-down
     const rowBytes = width * 4;
     for (let y = 0; y < height; y++) {
       const srcOff = (height - 1 - y) * rowBytes;
@@ -1961,9 +2201,6 @@ export class DarkroomWebGLEngine {
     ctx.putImageData(imgData, 0, 0);
   }
 
-  /**
-   * Export current graded image via single WebGL2 context to Blob (client fallback export).
-   */
   public async exportToBlob(
     recipe: EditRecipe,
     format: "jpeg" | "png",
@@ -1983,7 +2220,7 @@ export class DarkroomWebGLEngine {
     }
 
     const canvas = document.createElement("canvas");
-    this.renderThumbnailTo2DCanvas(recipe, canvas, outW, outH);
+    this.renderThumbnailTo2DCanvas(recipe, canvas, outW, outH, false);
     const mime = format === "png" ? "image/png" : "image/jpeg";
     return await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
@@ -2025,13 +2262,11 @@ export class DarkroomWebGLEngine {
       g[gv]++;
       b[bv]++;
       luma[y]++;
-      // Matches Critic v2 thresholds: >= 0.992 (253/255) & sRGB luma < 0.02 (5/255)
       if (rv >= 253 || gv >= 253 || bv >= 253) hiClip++;
       if (y < 5) shCrush++;
     }
 
     let maxBin = 1;
-    // Ignore extreme bins 0 and 255 for smooth histogram visual scaling
     for (let i = 1; i < 255; i++) {
       if (r[i] > maxBin) maxBin = r[i];
       if (g[i] > maxBin) maxBin = g[i];
@@ -2056,8 +2291,10 @@ export class DarkroomWebGLEngine {
     const gl = this.gl;
     this.destroyFbo(this.fboA);
     this.destroyFbo(this.fboB);
+    this.destroyFbo(this.fboC);
     this.destroyFbo(this.finalFbo);
     this.destroyFbo(this.beforeFbo);
+    this.destroyFbo(this.pyrMid);
     this.destroyFbo(this.pyrA);
     this.destroyFbo(this.pyrB);
     this.destroyFbo(this.histFbo);
@@ -2068,11 +2305,17 @@ export class DarkroomWebGLEngine {
     this.clearRegionMasks();
     gl.deleteVertexArray(this.emptyVao);
     gl.deleteProgram(this.progPass1);
+    gl.deleteProgram(this.progBoxDown);
     gl.deleteProgram(this.progBlur);
     gl.deleteProgram(this.progPass3);
     gl.deleteProgram(this.progPass4);
+    gl.deleteProgram(this.progChromaH);
+    gl.deleteProgram(this.progChromaV);
+    gl.deleteProgram(this.progLuma1);
+    gl.deleteProgram(this.progLuma2);
     gl.deleteProgram(this.progPass5);
     gl.deleteProgram(this.progDisplay);
     gl.deleteProgram(this.progBlit);
+    gl.deleteProgram(this.progCoverBlit);
   }
 }

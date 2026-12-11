@@ -163,7 +163,13 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
 
             // 3. Skin locus weight (from semantic skin mask if available, else OKLab detector on Before)
             let sw = if let Some(sm) = skin_mask {
-                let (su, sv) = inv_geometry_uv(u_out, v_out, input.src_w, input.src_h, &input.recipe.geometry);
+                let (su, sv) = inv_geometry_uv(
+                    u_out,
+                    v_out,
+                    input.src_w,
+                    input.src_h,
+                    &input.recipe.geometry,
+                );
                 f64::from(sm.sample_bilinear(su, sv))
             } else {
                 let [bl, ba, bb_ok] = linear_rgb_to_oklab(
@@ -222,7 +228,9 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
         (
             "FAIL",
             format!("高光溢出严重：{a_hi_pct:.2}%（原片 {b_hi_pct:.2}%，增量 {d_hi:+.2}%）"),
-            Some("降低 tone.highlights (-20..-40) 或调低 tone.exposure (-0.25..-0.5 EV)".to_owned()),
+            Some(
+                "降低 tone.highlights (-20..-40) 或调低 tone.exposure (-0.25..-0.5 EV)".to_owned(),
+            ),
         )
     } else if d_hi > 1.8 {
         score -= 12.0;
@@ -232,7 +240,11 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
             Some("轻压 tone.highlights (-12..-20) 或收紧 tone.whites".to_owned()),
         )
     } else {
-        ("PASS", format!("高光受控：{a_hi_pct:.2}%（增量 {d_hi:+.2}%）"), None)
+        (
+            "PASS",
+            format!("高光受控：{a_hi_pct:.2}%（增量 {d_hi:+.2}%）"),
+            None,
+        )
     };
     checks.push(CriticCheck {
         id: "highlight_clip".to_owned(),
@@ -266,7 +278,11 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
             Some("适度抬升 tone.shadows (+10..+20) 保留暗部细节".to_owned()),
         )
     } else {
-        ("PASS", format!("暗部层次健康：{a_sh_pct:.2}%（增量 {d_sh:+.2}%）"), None)
+        (
+            "PASS",
+            format!("暗部层次健康：{a_sh_pct:.2}%（增量 {d_sh:+.2}%）"),
+            None,
+        )
     };
     checks.push(CriticCheck {
         id: "shadow_crush".to_owned(),
@@ -281,8 +297,16 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
 
     // --- Check 3: skin_locus (vector-weighted circular OKLab mean hue) ---
     let skin_area_pct = (skin_w_sum / denom) * 100.0;
-    let before_skin_chroma = if skin_w_sum > 1e-6 { skin_b_chroma / skin_w_sum } else { 0.0 };
-    let after_skin_chroma = if skin_w_sum > 1e-6 { skin_a_chroma / skin_w_sum } else { 0.0 };
+    let before_skin_chroma = if skin_w_sum > 1e-6 {
+        skin_b_chroma / skin_w_sum
+    } else {
+        0.0
+    };
+    let after_skin_chroma = if skin_w_sum > 1e-6 {
+        skin_a_chroma / skin_w_sum
+    } else {
+        0.0
+    };
     let before_skin_hue = if skin_w_sum > 1e-6 {
         (skin_b_b / skin_w_sum)
             .atan2(skin_b_a / skin_w_sum)
@@ -306,7 +330,9 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
     } else if skin_area_pct < 1.5 || after_skin_chroma < 0.025 {
         (
             "PASS",
-            format!("肤色占比 {skin_area_pct:.2}% 或色度 {after_skin_chroma:.3} 低于检测门槛，跳过"),
+            format!(
+                "肤色占比 {skin_area_pct:.2}% 或色度 {after_skin_chroma:.3} 低于检测门槛，跳过"
+            ),
             None,
         )
     } else if !(8.0..=72.0).contains(&after_skin_hue) || after_skin_chroma > 0.135 {
@@ -393,7 +419,8 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
         .filter(|op| op.is_render_active())
         .map(|op| op.adjust.exposure.max(0.0))
         .fold(0.0_f64, f64::max);
-    let has_denoise = input.recipe.detail.denoise_luma >= 12.0 || input.recipe.detail.denoise_chroma >= 12.0;
+    let has_denoise =
+        input.recipe.detail.denoise_luma >= 12.0 || input.recipe.detail.denoise_chroma >= 12.0;
 
     let noise_check = if let Some(iso) = input.exif.and_then(|e| e.iso).filter(|&v| v > 0.0) {
         let boost_stops = input.recipe.tone.exposure.max(0.0)
@@ -410,7 +437,10 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
                 delta: (eff_iso - iso).round(),
                 threshold: "WARN effective_iso > 6400 without denoise".to_owned(),
                 message: format!("提亮后等效 ISO 达 {eff_iso:.0} 且未开启降噪，暗部易出噪点"),
-                suggestion: Some("增加 detail.denoise_chroma (18..35) 与 detail.denoise_luma (12..25)".to_owned()),
+                suggestion: Some(
+                    "增加 detail.denoise_chroma (18..35) 与 detail.denoise_luma (12..25)"
+                        .to_owned(),
+                ),
             }
         } else {
             CriticCheck {
@@ -426,8 +456,13 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
         }
     } else {
         // No EXIF ISO -> fallback to shadow flat-region HH1 MAD noise amplification check
-        let (before_sig, after_sig) = shadow_flat_hh1_sigma(input.before_srgb, input.after_srgb, w, h);
-        let ratio = if before_sig > 1e-4 { after_sig / before_sig } else { 1.0 };
+        let (before_sig, after_sig) =
+            shadow_flat_hh1_sigma(input.before_srgb, input.after_srgb, w, h);
+        let ratio = if before_sig > 1e-4 {
+            after_sig / before_sig
+        } else {
+            1.0
+        };
         if after_sig > 0.018 && ratio > 1.65 && !has_denoise {
             score -= 9.0;
             CriticCheck {
@@ -438,7 +473,10 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
                 delta: round3(after_sig - before_sig),
                 threshold: "WARN shadow HH1 MAD > 0.018 & > 1.65x before".to_owned(),
                 message: format!("暗部平坦区噪点增幅显著（MAD {before_sig:.4} -> {after_sig:.4}）"),
-                suggestion: Some("适当开启 detail.denoise_luma (15..28) 与 detail.denoise_chroma (20..35)".to_owned()),
+                suggestion: Some(
+                    "适当开启 detail.denoise_luma (15..28) 与 detail.denoise_chroma (20..35)"
+                        .to_owned(),
+                ),
             }
         } else {
             CriticCheck {
@@ -484,8 +522,12 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> CriticReport {
                 before_value: round3(b_grad),
                 delta: round3(excess_delta),
                 threshold: "WARN transition gradient jump > +0.045 & > 1.50x".to_owned(),
-                message: format!("局部蒙版过渡带出现明显亮度跳变光晕（梯度 {b_grad:.3} -> {a_grad:.3}）"),
-                suggestion: Some("增大局部层 feather 或减弱局部 exposure / clarity 跨度".to_owned()),
+                message: format!(
+                    "局部蒙版过渡带出现明显亮度跳变光晕（梯度 {b_grad:.3} -> {a_grad:.3}）"
+                ),
+                suggestion: Some(
+                    "增大局部层 feather 或减弱局部 exposure / clarity 跨度".to_owned(),
+                ),
             }
         } else {
             CriticCheck {
@@ -558,8 +600,12 @@ fn shadow_flat_hh1_sigma(before: &[f32], after: &[f32], w: usize, h: usize) -> (
             // Select dark, relatively flat shadow blocks (ignore high-contrast edges)
             if bm < 0.28 && b_span < 0.14 {
                 is_shadow_block[by * hw + bx] = true;
-                let bh = ((b_y[r0 + x0] - b_y[r0 + x0 + 1] - b_y[r1 + x0] + b_y[r1 + x0 + 1]) * 0.5).abs();
-                let ah = ((a_y[r0 + x0] - a_y[r0 + x0 + 1] - a_y[r1 + x0] + a_y[r1 + x0 + 1]) * 0.5).abs();
+                let bh = ((b_y[r0 + x0] - b_y[r0 + x0 + 1] - b_y[r1 + x0] + b_y[r1 + x0 + 1])
+                    * 0.5)
+                    .abs();
+                let ah = ((a_y[r0 + x0] - a_y[r0 + x0 + 1] - a_y[r1 + x0] + a_y[r1 + x0 + 1])
+                    * 0.5)
+                    .abs();
                 b_coeffs.push(bh);
                 a_coeffs.push(ah);
             }
@@ -567,12 +613,18 @@ fn shadow_flat_hh1_sigma(before: &[f32], after: &[f32], w: usize, h: usize) -> (
     }
 
     if b_coeffs.len() < 16 {
-        return (haar_hh1_mad_sigma(&b_y, sw, sh), haar_hh1_mad_sigma(&a_y, sw, sh));
+        return (
+            haar_hh1_mad_sigma(&b_y, sw, sh),
+            haar_hh1_mad_sigma(&a_y, sw, sh),
+        );
     }
     let mid = b_coeffs.len() / 2;
     b_coeffs.select_nth_unstable_by(mid, |x, y| x.total_cmp(y));
     a_coeffs.select_nth_unstable_by(mid, |x, y| x.total_cmp(y));
-    (f64::from(b_coeffs[mid]) / 0.6745, f64::from(a_coeffs[mid]) / 0.6745)
+    (
+        f64::from(b_coeffs[mid]) / 0.6745,
+        f64::from(a_coeffs[mid]) / 0.6745,
+    )
 }
 
 fn measure_mask_transition_halo(

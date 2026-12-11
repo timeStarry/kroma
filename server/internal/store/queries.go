@@ -253,31 +253,44 @@ func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, keyID string) error 
 
 // --- Atomic Quota Reservation & Settlement (Zero TOCTOU) ---
 
-// ReserveQuota atomically checks available tenant quota and reserves maxUnits inside a single
-// BEGIN IMMEDIATE transaction before an agent run starts.
+// ReserveQuota atomically checks available tenant quota (auto-rolling expired quota_reset_at)
+// and reserves maxUnits inside a single BEGIN IMMEDIATE transaction before an agent run starts.
 func (s *Store) ReserveQuota(ctx context.Context, tenantID, runID string, maxUnits int64) (QuotaReservation, error) {
 	if maxUnits < 0 {
 		maxUnits = 0
 	}
+	now := time.Now().UTC()
 	res := QuotaReservation{
 		ID:            newID("qres"),
 		TenantID:      tenantID,
 		RunID:         runID,
 		ReservedUnits: maxUnits,
 		Status:        "reserved",
-		CreatedAt:     time.Now().UTC(),
+		CreatedAt:     now,
 	}
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		var monthly, used, reserved int64
+		var resetAtStr string
 		err := conn.QueryRowContext(ctx,
-			`SELECT monthly_quota_units, used_quota_units, reserved_quota_units FROM tenants WHERE id = ?`,
+			`SELECT monthly_quota_units, used_quota_units, reserved_quota_units, quota_reset_at FROM tenants WHERE id = ?`,
 			tenantID,
-		).Scan(&monthly, &used, &reserved)
+		).Scan(&monthly, &used, &reserved, &resetAtStr)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
+		}
+		// Monthly quota auto-rollover when quota_reset_at has elapsed
+		if resetAt := parseTS(resetAtStr); !resetAt.IsZero() && now.After(resetAt) {
+			used = 0
+			nextReset := now.AddDate(0, 1, 0)
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE tenants SET used_quota_units = 0, quota_reset_at = ? WHERE id = ?`,
+				ts(nextReset), tenantID,
+			); err != nil {
+				return err
+			}
 		}
 		if used+reserved+maxUnits > monthly {
 			return ErrQuotaExceeded
@@ -426,9 +439,6 @@ func (s *Store) CreateAssetWithInitialRevision(ctx context.Context, a Asset, ini
 	if initialRev.LockedFieldsJSON == "" {
 		initialRev.LockedFieldsJSON = "[]"
 	}
-	if initialRev.CriticJSON == "" {
-		initialRev.CriticJSON = "{}"
-	}
 	if initialRev.IntentTagsJSON == "" {
 		initialRev.IntentTagsJSON = "[]"
 	}
@@ -453,6 +463,9 @@ func (s *Store) CreateAssetWithInitialRevision(ctx context.Context, a Asset, ini
 	if a.ColorSpace == "" {
 		a.ColorSpace = "srgb"
 	}
+	if a.AssetRole == "" {
+		a.AssetRole = "photo"
+	}
 	if a.Status == "" {
 		a.Status = "work_ready"
 	}
@@ -474,13 +487,13 @@ func (s *Store) CreateAssetWithInitialRevision(ctx context.Context, a Asset, ini
 		if _, err := conn.ExecContext(ctx,
 			`INSERT INTO assets(
 				id, tenant_id, project_id, filename, mime_type, bytes, width, height,
-				work_width, work_height, color_space, status,
+				work_width, work_height, color_space, asset_role, status,
 				src_key, work_key, thumb_key, ai_proxy_key,
 				exif_json, analysis_json, regions_json, head_revision_id, locked_fields_json,
 				created_at, updated_at
-			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			a.ID, a.TenantID, a.ProjectID, a.Filename, a.MimeType, a.Bytes, a.Width, a.Height,
-			a.WorkWidth, a.WorkHeight, a.ColorSpace, a.Status,
+			a.WorkWidth, a.WorkHeight, a.ColorSpace, a.AssetRole, a.Status,
 			a.SrcKey, a.WorkKey, a.ThumbKey, a.AIProxyKey,
 			a.ExifJSON, a.AnalysisJSON, a.RegionsJSON, a.HeadRevisionID, a.LockedFieldsJSON,
 			ts(a.CreatedAt), ts(a.UpdatedAt),
@@ -508,14 +521,14 @@ func (s *Store) GetAsset(ctx context.Context, tenantID, assetID string) (Asset, 
 	var createdAt, updatedAt string
 	err := s.readDB.QueryRowContext(ctx,
 		`SELECT id, tenant_id, project_id, filename, mime_type, bytes, width, height,
-		        work_width, work_height, color_space, status,
+		        work_width, work_height, color_space, asset_role, status,
 		        src_key, work_key, thumb_key, ai_proxy_key,
 		        exif_json, analysis_json, regions_json, head_revision_id, locked_fields_json,
 		        created_at, updated_at
 		 FROM assets WHERE tenant_id = ? AND id = ?`, tenantID, assetID,
 	).Scan(
 		&a.ID, &a.TenantID, &a.ProjectID, &a.Filename, &a.MimeType, &a.Bytes, &a.Width, &a.Height,
-		&a.WorkWidth, &a.WorkHeight, &a.ColorSpace, &a.Status,
+		&a.WorkWidth, &a.WorkHeight, &a.ColorSpace, &a.AssetRole, &a.Status,
 		&a.SrcKey, &a.WorkKey, &a.ThumbKey, &a.AIProxyKey,
 		&a.ExifJSON, &a.AnalysisJSON, &a.RegionsJSON, &a.HeadRevisionID, &a.LockedFieldsJSON,
 		&createdAt, &updatedAt,
@@ -531,14 +544,17 @@ func (s *Store) GetAsset(ctx context.Context, tenantID, assetID string) (Asset, 
 	return a, nil
 }
 
+// ListAssetsByProject returns primary photographic assets in the project (filtering out reference uploads).
 func (s *Store) ListAssetsByProject(ctx context.Context, tenantID, projectID string) ([]Asset, error) {
 	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT id, tenant_id, project_id, filename, mime_type, bytes, width, height,
-		        work_width, work_height, color_space, status,
+		        work_width, work_height, color_space, asset_role, status,
 		        src_key, work_key, thumb_key, ai_proxy_key,
 		        exif_json, analysis_json, regions_json, head_revision_id, locked_fields_json,
 		        created_at, updated_at
-		 FROM assets WHERE tenant_id = ? AND project_id = ? ORDER BY created_at DESC`,
+		 FROM assets
+		 WHERE tenant_id = ? AND project_id = ? AND asset_role != 'reference'
+		 ORDER BY created_at DESC`,
 		tenantID, projectID,
 	)
 	if err != nil {
@@ -551,7 +567,7 @@ func (s *Store) ListAssetsByProject(ctx context.Context, tenantID, projectID str
 		var createdAt, updatedAt string
 		if err := rows.Scan(
 			&a.ID, &a.TenantID, &a.ProjectID, &a.Filename, &a.MimeType, &a.Bytes, &a.Width, &a.Height,
-			&a.WorkWidth, &a.WorkHeight, &a.ColorSpace, &a.Status,
+			&a.WorkWidth, &a.WorkHeight, &a.ColorSpace, &a.AssetRole, &a.Status,
 			&a.SrcKey, &a.WorkKey, &a.ThumbKey, &a.AIProxyKey,
 			&a.ExifJSON, &a.AnalysisJSON, &a.RegionsJSON, &a.HeadRevisionID, &a.LockedFieldsJSON,
 			&createdAt, &updatedAt,
@@ -638,9 +654,6 @@ func (s *Store) CommitRevision(ctx context.Context, rev Revision, expectedHeadID
 	if rev.LockedFieldsJSON == "" {
 		rev.LockedFieldsJSON = "[]"
 	}
-	if rev.CriticJSON == "" {
-		rev.CriticJSON = "{}"
-	}
 	if rev.IntentTagsJSON == "" {
 		rev.IntentTagsJSON = "[]"
 	}
@@ -699,9 +712,6 @@ func (s *Store) CreateBranchRevision(ctx context.Context, rev Revision) (Revisio
 	}
 	if rev.LockedFieldsJSON == "" {
 		rev.LockedFieldsJSON = "[]"
-	}
-	if rev.CriticJSON == "" {
-		rev.CriticJSON = "{}"
 	}
 	if rev.IntentTagsJSON == "" {
 		rev.IntentTagsJSON = "[]"
@@ -782,6 +792,8 @@ func (s *Store) GetRevision(ctx context.Context, tenantID, revisionID string) (R
 	return r, nil
 }
 
+// ListRevisions returns revisions in chronological order (oldest -> newest) so the Revision DAG
+// renders naturally from v0 original to current head.
 func (s *Store) ListRevisions(ctx context.Context, tenantID, assetID string, limit int) ([]Revision, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -791,7 +803,7 @@ func (s *Store) ListRevisions(ctx context.Context, tenantID, assetID string, lim
 		        recipe_json, layer_meta_json, locked_fields_json, critic_json,
 		        summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
 		 FROM revisions WHERE tenant_id = ? AND asset_id = ?
-		 ORDER BY created_at DESC LIMIT ?`, tenantID, assetID, limit,
+		 ORDER BY created_at ASC, rowid ASC LIMIT ?`, tenantID, assetID, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -811,6 +823,48 @@ func (s *Store) ListRevisions(ctx context.Context, tenantID, assetID string, lim
 		}
 		r.IsBranchConflict = conflict != 0
 		r.CreatedAt = parseTS(createdAt)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListRecentAgentRuns returns the latest N completed/committed runs for an asset (chronological oldest->newest)
+// so PRE_PERCEIVE can inject a compact multi-turn text ledger (user prompt + AI diff_chips).
+func (s *Store) ListRecentAgentRuns(ctx context.Context, tenantID, assetID string, limit int) ([]AgentRun, error) {
+	if limit <= 0 || limit > 20 {
+		limit = 5
+	}
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, asset_id, batch_id, base_revision_id, mode, route,
+		        prompt, ref_asset_id, status, result_revision_id, usage_json, error_msg,
+		        created_at, updated_at
+		 FROM (
+			SELECT id, tenant_id, asset_id, batch_id, base_revision_id, mode, route,
+			       prompt, ref_asset_id, status, result_revision_id, usage_json, error_msg,
+			       created_at, updated_at, rowid
+			FROM agent_runs
+			WHERE tenant_id = ? AND asset_id = ? AND status IN ('committed', 'conflict', 'awaiting_selection')
+			ORDER BY created_at DESC, rowid DESC LIMIT ?
+		 ) ORDER BY created_at ASC, rowid ASC`,
+		tenantID, assetID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AgentRun, 0)
+	for rows.Next() {
+		var r AgentRun
+		var createdAt, updatedAt string
+		if err := rows.Scan(
+			&r.ID, &r.TenantID, &r.AssetID, &r.BatchID, &r.BaseRevisionID, &r.Mode, &r.Route,
+			&r.Prompt, &r.RefAssetID, &r.Status, &r.ResultRevisionID, &r.UsageJSON, &r.ErrorMsg,
+			&createdAt, &updatedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = parseTS(createdAt)
+		r.UpdatedAt = parseTS(updatedAt)
 		out = append(out, r)
 	}
 	return out, rows.Err()

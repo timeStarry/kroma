@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"kroma/server/internal/config"
@@ -32,16 +33,18 @@ const (
 // Server serves Kroma's public B/S API, Fetch SSE, stateless HMAC media, and static Web UI.
 // It NEVER mounts /metrics (internal ops port only).
 type Server struct {
-	cfg     config.Config
-	store   *store.Store
-	storage storage.ObjectStore
-	engine  engine.Engine
-	orch    *harness.Orchestrator
-	signer  *security.MediaSigner
-	limiter *security.TenantRateLimiter
-	metrics *metrics.Registry
-	logger  *slog.Logger
-	mux     *http.ServeMux
+	cfg       config.Config
+	store     *store.Store
+	storage   storage.ObjectStore
+	engine    engine.Engine
+	orch      *harness.Orchestrator
+	signer    *security.MediaSigner
+	limiter   *security.TenantRateLimiter
+	metrics   *metrics.Registry
+	logger    *slog.Logger
+	mux       *http.ServeMux
+	exportSem chan struct{}
+	exportWG  sync.WaitGroup
 }
 
 type authPrincipal struct {
@@ -67,19 +70,33 @@ func NewServer(
 		logger = slog.Default()
 	}
 	s := &Server{
-		cfg:     cfg,
-		store:   st,
-		storage: objStore,
-		engine:  eng,
-		orch:    orch,
-		signer:  signer,
-		limiter: security.NewTenantRateLimiter(30, 60),
-		metrics: reg,
-		logger:  logger,
-		mux:     http.NewServeMux(),
+		cfg:       cfg,
+		store:     st,
+		storage:   objStore,
+		engine:    eng,
+		orch:      orch,
+		signer:    signer,
+		limiter:   security.NewTenantRateLimiter(30, 60),
+		metrics:   reg,
+		logger:    logger,
+		mux:       http.NewServeMux(),
+		exportSem: make(chan struct{}, 2), // bounded batch export concurrency
 	}
 	s.registerRoutes()
 	return s
+}
+
+// WaitExports waits for in-flight background batch export jobs to finish during graceful shutdown.
+func (s *Server) WaitExports(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		s.exportWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -129,6 +146,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/batches/{id}", s.requireAuth(s.handleGetBatch))
 	s.mux.Handle("PATCH /api/v1/batches/{id}/clusters", s.requireAuth(s.handlePatchBatchClusters))
 	s.mux.Handle("POST /api/v1/batches/{id}/propagate", s.requireAuth(s.handlePropagateBatch))
+	s.mux.Handle("POST /api/v1/batches/{id}/audit", s.requireAuth(s.handleAuditBatch))
 	s.mux.Handle("POST /api/v1/batches/{id}/export", s.requireAuth(s.handleExportBatch))
 	s.mux.Handle("GET /api/v1/exports/{job_id}", s.requireAuth(s.handleGetExportJob))
 
@@ -174,12 +192,13 @@ func (s *Server) instrument(next http.Handler) http.Handler {
 			}
 		}()
 
-		// CORS headers for local dev Vite proxy or browser studio
+		// CORS & security headers emitted on ALL responses (not only OPTIONS)
 		sr.Header().Set("X-Content-Type-Options", "nosniff")
+		sr.Header().Set("Access-Control-Allow-Origin", "*")
+		sr.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		sr.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
+		sr.Header().Set("Access-Control-Expose-Headers", "X-Kroma-LUT-Size, X-Kroma-LUT-Format, X-Kroma-Domain-Min, X-Kroma-Domain-Max")
 		if r.Method == http.MethodOptions {
-			sr.Header().Set("Access-Control-Allow-Origin", "*")
-			sr.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			sr.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
 			sr.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -305,6 +324,10 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":      rawTok,
 		"expires_at": sess.ExpiresAt,
+		"user_id":    usr.ID,
+		"tenant_id":  ten.ID,
+		"email":      usr.Email,
+		"name":       usr.DisplayName,
 		"tenant":     ten,
 		"user":       usr,
 	})
@@ -380,8 +403,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tenant": ten,
-		"user":   usr,
+		"user_id":   usr.ID,
+		"tenant_id": ten.ID,
+		"email":     usr.Email,
+		"name":      usr.DisplayName,
+		"tenant":    ten,
+		"user":      usr,
 	})
 }
 
@@ -515,19 +542,30 @@ func (s *Server) handleStreamAgentRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// If run already finished before subscribe and had no done event replayed, emit synthetic done.
-	if isTerminalRunStatus(run.Status) {
-		freshRun, _ := s.store.GetAgentRun(r.Context(), p.TenantID, runID)
-		if isTerminalRunStatus(freshRun.Status) {
-			more, _ := s.store.ListAgentEventsAfter(r.Context(), p.TenantID, runID, lastID)
-			for _, ev := range more {
-				if sendEvent(ev) {
-					return
-				}
+	// P1-6 Race Fix: ALWAYS re-query GetAgentRun AFTER Subscribe + backlog replay.
+	// If the run reached a terminal state between initial lookup and subscribe, replay any
+	// stragglers and terminate immediately so clients NEVER hang on reconnect!
+	freshRun, ferr := s.store.GetAgentRun(r.Context(), p.TenantID, runID)
+	if ferr == nil && isTerminalRunStatus(freshRun.Status) {
+		more, _ := s.store.ListAgentEventsAfter(r.Context(), p.TenantID, runID, lastID)
+		for _, ev := range more {
+			if sendEvent(ev) {
+				return
 			}
-			return
 		}
+		// Synthesize terminal done event if somehow absent after Last-Event-ID
+		donePayload, _ := json.Marshal(map[string]any{
+			"run_id":             freshRun.ID,
+			"status":             freshRun.Status,
+			"route":              freshRun.Route,
+			"result_revision_id": freshRun.ResultRevisionID,
+			"error":              freshRun.ErrorMsg,
+		})
+		fmt.Fprintf(w, "event: done\ndata: %s\n\n", string(donePayload))
+		flusher.Flush()
+		return
 	}
+	_ = run
 
 	// 2. Stream live events with keepalive
 	keepalive := time.NewTicker(15 * time.Second)
@@ -635,13 +673,21 @@ func (s *Server) handleStaticWebUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cleanRel := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), string(filepath.Separator))
-	candidate := filepath.Join(distDir, cleanRel)
-	if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
-		http.ServeFile(w, r, candidate)
+	absDist, err := filepath.Abs(distDir)
+	if err != nil {
+		http.NotFound(w, r)
 		return
 	}
-	indexPath := filepath.Join(distDir, "index.html")
+	cleanDistPrefix := filepath.Clean(absDist) + string(os.PathSeparator)
+	cleanRel := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), string(filepath.Separator))
+	candidate := filepath.Clean(filepath.Join(absDist, cleanRel))
+	if strings.HasPrefix(candidate, cleanDistPrefix) {
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			http.ServeFile(w, r, candidate)
+			return
+		}
+	}
+	indexPath := filepath.Join(absDist, "index.html")
 	if _, err := os.Stat(indexPath); err == nil {
 		http.ServeFile(w, r, indexPath)
 		return

@@ -151,7 +151,12 @@ func (f *FakeEngine) ExportLookTexture(ctx context.Context, p ExportLookTextureP
 	if err := os.WriteFile(p.OutBinPath, buf.Bytes(), 0o600); err != nil {
 		return nil, err
 	}
-	return &ExportLookTextureResult{Size: size, Format: "rgba32f_flat"}, nil
+	return &ExportLookTextureResult{
+		Size:      size,
+		Format:    "rgba32f_flat",
+		DomainMin: [3]float32{0, 0, 0},
+		DomainMax: [3]float32{1, 1, 1},
+	}, nil
 }
 
 func (f *FakeEngine) ExtractStyleRef(ctx context.Context, p ExtractStyleRefParams) (*ExtractStyleRefResult, error) {

@@ -224,7 +224,10 @@ type lanePool struct {
 	slots   chan *workerSlot
 	metrics *metrics.Registry
 	logger  *slog.Logger
-	closed  atomic.Bool
+
+	mu     sync.Mutex
+	closed bool
+	active map[*workerSlot]struct{}
 }
 
 func newLanePool(lane, binPath string, args []string, size int, m *metrics.Registry, logger *slog.Logger) *lanePool {
@@ -235,6 +238,7 @@ func newLanePool(lane, binPath string, args []string, size int, m *metrics.Regis
 		slots:   make(chan *workerSlot, size),
 		metrics: m,
 		logger:  logger,
+		active:  make(map[*workerSlot]struct{}, size),
 	}
 	for i := 0; i < size; i++ {
 		lp.slots <- &workerSlot{}
@@ -243,14 +247,31 @@ func newLanePool(lane, binPath string, args []string, size int, m *metrics.Regis
 }
 
 func (lp *lanePool) close() {
-	if lp.closed.Swap(true) {
+	lp.mu.Lock()
+	if lp.closed {
+		lp.mu.Unlock()
 		return
 	}
-	for i := 0; i < cap(lp.slots); i++ {
+	lp.closed = true
+	// Terminate any currently checked-out in-flight workers so they unblock cleanly.
+	inFlight := make([]*workerProc, 0, len(lp.active))
+	for slot := range lp.active {
+		if slot.proc != nil {
+			inFlight = append(inFlight, slot.proc)
+		}
+	}
+	lp.mu.Unlock()
+
+	for _, proc := range inFlight {
+		proc.terminate()
+	}
+
+	// Drain & kill+reap all idle slots currently sitting in the pool channel.
+	for {
 		select {
 		case slot := <-lp.slots:
 			if slot.proc != nil {
-				slot.proc.kill()
+				slot.proc.killAndReap()
 				slot.proc = nil
 			}
 		default:
@@ -260,9 +281,13 @@ func (lp *lanePool) close() {
 }
 
 func (lp *lanePool) call(ctx context.Context, method string, params any, resultDst any) error {
-	if lp.closed.Load() {
+	lp.mu.Lock()
+	isClosed := lp.closed
+	lp.mu.Unlock()
+	if isClosed {
 		return errors.New("engine lane pool closed")
 	}
+
 	start := time.Now()
 	defer func() {
 		if lp.metrics != nil {
@@ -277,28 +302,72 @@ func (lp *lanePool) call(ctx context.Context, method string, params any, resultD
 		return ctx.Err()
 	}
 
+	lp.mu.Lock()
+	if lp.closed {
+		lp.mu.Unlock()
+		if slot.proc != nil {
+			slot.proc.killAndReap()
+			slot.proc = nil
+		}
+		return errors.New("engine lane pool closed")
+	}
+	lp.active[slot] = struct{}{}
+	lp.mu.Unlock()
+
 	dirty := false
 	defer func() {
-		if dirty || lp.closed.Load() {
+		lp.mu.Lock()
+		delete(lp.active, slot)
+		closedNow := lp.closed
+		lp.mu.Unlock()
+
+		if dirty || closedNow {
 			if slot.proc != nil {
-				slot.proc.kill()
+				slot.proc.killAndReap()
 				slot.proc = nil
 			}
 		}
-		if !lp.closed.Load() {
+		if !closedNow {
 			lp.slots <- slot
 		}
 	}()
 
+	wasReused := slot.proc != nil
 	if slot.proc == nil {
 		proc, err := spawnWorker(lp.binPath, lp.args, lp.lane, lp.logger)
 		if err != nil {
 			return fmt.Errorf("spawn %s worker: %w", lp.lane, err)
 		}
+		lp.mu.Lock()
+		if lp.closed {
+			lp.mu.Unlock()
+			proc.killAndReap()
+			return errors.New("engine lane pool closed")
+		}
 		slot.proc = proc
+		lp.mu.Unlock()
 	}
 
 	err, mustKill := slot.proc.call(ctx, method, params, resultDst)
+	if mustKill && wasReused && ctx.Err() == nil {
+		// Transparent one-time self-heal if a cached idle worker exited externally (EOF / broken pipe).
+		slot.proc.killAndReap()
+		slot.proc = nil
+		proc, spawnErr := spawnWorker(lp.binPath, lp.args, lp.lane, lp.logger)
+		if spawnErr == nil {
+			lp.mu.Lock()
+			closedNow := lp.closed
+			if !closedNow {
+				slot.proc = proc
+			}
+			lp.mu.Unlock()
+			if closedNow {
+				proc.killAndReap()
+				return errors.New("engine lane pool closed")
+			}
+			err, mustKill = slot.proc.call(ctx, method, params, resultDst)
+		}
+	}
 	if mustKill {
 		dirty = true
 	}
@@ -319,16 +388,17 @@ type rpcResponse struct {
 }
 
 type workerProc struct {
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    *bufio.Reader
-	stderrMu  sync.Mutex
-	stderrBuf bytes.Buffer
-	stderrWg  sync.WaitGroup
-	reqID     int64
-	lane      string
-	logger    *slog.Logger
-	killed    atomic.Bool
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdout     *bufio.Reader
+	stderrMu   sync.Mutex
+	stderrBuf  bytes.Buffer
+	stderrWg   sync.WaitGroup
+	reqID      int64
+	lane       string
+	logger     *slog.Logger
+	terminated atomic.Bool
+	reapOnce   sync.Once
 }
 
 func spawnWorker(binPath string, args []string, lane string, logger *slog.Logger) (*workerProc, error) {
@@ -388,16 +458,30 @@ func (w *workerProc) lastStderr() string {
 	return w.stderrBuf.String()
 }
 
-func (w *workerProc) kill() {
-	if w.killed.Swap(true) {
+// terminate kills the subprocess and closes stdin without waiting on cmd.Wait(),
+// allowing any concurrent stdout reader goroutine to hit EOF cleanly before pipes close.
+func (w *workerProc) terminate() {
+	if w.terminated.Swap(true) {
 		return
 	}
 	_ = w.stdin.Close()
 	if w.cmd.Process != nil {
 		_ = w.cmd.Process.Kill()
 	}
-	_ = w.cmd.Wait()
-	w.stderrWg.Wait()
+}
+
+// reap waits for the subprocess and stderr drain goroutine to exit.
+// MUST ONLY be called after all stdout readers have finished to prevent pipe-close races.
+func (w *workerProc) reap() {
+	w.reapOnce.Do(func() {
+		_ = w.cmd.Wait()
+		w.stderrWg.Wait()
+	})
+}
+
+func (w *workerProc) killAndReap() {
+	w.terminate()
+	w.reap()
 }
 
 func (w *workerProc) call(ctx context.Context, method string, params any, resultDst any) (err error, mustKill bool) {
@@ -434,9 +518,11 @@ func (w *workerProc) call(ctx context.Context, method string, params any, result
 	var res ioResult
 	select {
 	case <-ctx.Done():
-		// MUST KILL dirty worker immediately so its goroutine unblocks and dirty output never leaks!
-		w.kill()
+		// Strict order: terminate() -> drain stdout reader goroutine -> reap()
+		// Prevents cmd.Wait() from racing with active stdout reads!
+		w.terminate()
 		<-resCh
+		w.reap()
 		return ctx.Err(), true
 	case res = <-resCh:
 	}

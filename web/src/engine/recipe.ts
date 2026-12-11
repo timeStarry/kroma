@@ -261,6 +261,8 @@ export interface DiffChip {
   impact: number;
   region?: RegionKind;
   localOpId?: string;
+  wheelZone?: "shadows" | "midtones" | "highlights";
+  hslBand?: HslBandKey;
 }
 
 export interface LookCatalogItem {
@@ -488,11 +490,14 @@ function sanitizeCurvePoints(raw: unknown): CurvePoint[] {
     }
   }
   if (pts.length < 2) return [];
+  // Stable sort by X; when duplicate X exists, keep the latest Y (matches Rust recipe.rs)
   pts.sort((a, b) => a[0] - b[0]);
   const dedup: CurvePoint[] = [pts[0]];
-  for (let i = 1; i < pts.length && dedup.length < 16; i++) {
+  for (let i = 1; i < pts.length; i++) {
     if (pts[i][0] > dedup[dedup.length - 1][0] + 1e-4) {
-      dedup.push(pts[i]);
+      if (dedup.length < 16) dedup.push(pts[i]);
+    } else {
+      dedup[dedup.length - 1] = pts[i];
     }
   }
   if (dedup.length < 2) return [];
@@ -781,7 +786,7 @@ export function buildMonotoneCurveLut(points: readonly CurvePoint[]): Float32Arr
     return lut;
   }
 
-  // Sort and strictly-increasing filter
+  // Sort and deduplicate strictly increasing X (keeping latest Y, matching Rust recipe.rs)
   const sorted = [...points]
     .map(([x, y]): CurvePoint => [clamp(x, 0, 1), clamp(y, 0, 1)])
     .sort((a, b) => a[0] - b[0]);
@@ -790,6 +795,8 @@ export function buildMonotoneCurveLut(points: readonly CurvePoint[]): Float32Arr
   for (let i = 1; i < sorted.length; i++) {
     if (sorted[i][0] > pts[pts.length - 1][0] + 1e-5) {
       pts.push(sorted[i]);
+    } else {
+      pts[pts.length - 1] = sorted[i];
     }
   }
   const n = pts.length;
@@ -1046,6 +1053,7 @@ export function diffRecipes(
         afterText: `H${Math.round(aw.hue)}° S${Math.round(aw.sat)} L${Math.round(aw.luma)}`,
         deltaText: `S${Math.round(aw.sat)}`,
         impact: Math.abs(aw.sat - bw.sat) * 0.9 + Math.abs(aw.luma - bw.luma) * 0.6 + 10,
+        wheelZone: wk,
       });
     }
   }
@@ -1066,6 +1074,7 @@ export function diffRecipes(
         afterText: `H${Math.round(a.h)} S${Math.round(a.s)} L${Math.round(a.l)}`,
         deltaText: `${band.label}色微调`,
         impact: diffMag * 0.55,
+        hslBand: band.key,
       });
     }
   }
@@ -1245,8 +1254,10 @@ export class RecipeHistory {
 
 export function formatLockLabel(lockKey: string, localOps: readonly LocalOp[] = []): string {
   if (lockKey in LOCK_GROUP_LABELS) return LOCK_GROUP_LABELS[lockKey];
-  if (lockKey.startsWith("local:")) {
-    const id = lockKey.slice("local:".length);
+  if (lockKey.startsWith("local_ops:") || lockKey.startsWith("local:")) {
+    const id = lockKey.startsWith("local_ops:")
+      ? lockKey.slice("local_ops:".length)
+      : lockKey.slice("local:".length);
     const op = localOps.find((o) => o.id === id);
     return op ? `局部·${op.name}` : `局部层 ${id}`;
   }
@@ -1263,8 +1274,169 @@ export function toggleFieldLock(locks: readonly string[], key: string): string[]
 }
 
 /**
+ * Real-time AI Grading Blend interpolation (`amount` in `0.0..1.5`, i.e. 0%..150%).
+ * Zero latency, zero tokens: linearly blends/extrapolates continuous grading parameters
+ * between `base` (pre-AI recipe) and `target` (AI-committed recipe), strictly canonicalized.
+ */
+export function blendRecipes(base: EditRecipe, target: EditRecipe, amount: number): EditRecipe {
+  const t = clamp(amount, 0, 1.5);
+  if (t <= 1e-4) return cloneRecipe(base);
+  if (Math.abs(t - 1) <= 1e-4) return cloneRecipe(target);
+
+  const lerp = (a: number, b: number) => a + (b - a) * t;
+  const lerpHue = (a: number, b: number) => {
+    const diff = ((b - a + 540) % 360) - 180;
+    return (((a + diff * t) % 360) + 360) % 360;
+  };
+
+  const out = cloneRecipe(target);
+
+  out.wb = {
+    mode: t < 0.05 ? base.wb.mode : target.wb.mode,
+    temp: lerp(base.wb.temp, target.wb.temp),
+    tint: lerp(base.wb.tint, target.wb.tint),
+  };
+
+  out.tone = {
+    exposure: lerp(base.tone.exposure, target.tone.exposure),
+    contrast: lerp(base.tone.contrast, target.tone.contrast),
+    highlights: lerp(base.tone.highlights, target.tone.highlights),
+    shadows: lerp(base.tone.shadows, target.tone.shadows),
+    whites: lerp(base.tone.whites, target.tone.whites),
+    blacks: lerp(base.tone.blacks, target.tone.blacks),
+  };
+
+  out.presence = {
+    dehaze: lerp(base.presence.dehaze, target.presence.dehaze),
+    clarity: lerp(base.presence.clarity, target.presence.clarity),
+  };
+
+  const blendCurveChannel = (
+    bPts: readonly CurvePoint[],
+    tPts: readonly CurvePoint[],
+  ): CurvePoint[] => {
+    if (bPts.length < 2 && tPts.length < 2) return [];
+    const bLut = buildMonotoneCurveLut(bPts);
+    const tLut = buildMonotoneCurveLut(tPts);
+    const xs = new Set<number>([0, 0.25, 0.5, 0.75, 1]);
+    for (const [x] of bPts) xs.add(Number(x.toFixed(3)));
+    for (const [x] of tPts) xs.add(Number(x.toFixed(3)));
+    const sortedX = [...xs].sort((a, b) => a - b).slice(0, 16);
+    const evalLut = (lut: Float32Array, x: number) => {
+      const f = clamp(x, 0, 1) * 255;
+      const i0 = Math.floor(f);
+      const i1 = Math.min(255, i0 + 1);
+      return lut[i0] + (lut[i1] - lut[i0]) * (f - i0);
+    };
+    return sortedX.map((x) => [x, clamp(lerp(evalLut(bLut, x), evalLut(tLut, x)), 0, 1)]);
+  };
+
+  out.curve = {
+    rgb: blendCurveChannel(base.curve.rgb, target.curve.rgb),
+    red: blendCurveChannel(base.curve.red, target.curve.red),
+    green: blendCurveChannel(base.curve.green, target.curve.green),
+    blue: blendCurveChannel(base.curve.blue, target.curve.blue),
+  };
+
+  const blendWheel = (bw: ColorWheelValue, tw: ColorWheelValue): ColorWheelValue => ({
+    hue: bw.sat < 0.5 ? tw.hue : tw.sat < 0.5 ? bw.hue : lerpHue(bw.hue, tw.hue),
+    sat: lerp(bw.sat, tw.sat),
+    luma: lerp(bw.luma, tw.luma),
+  });
+
+  out.color_grading = {
+    shadows: blendWheel(base.color_grading.shadows, target.color_grading.shadows),
+    midtones: blendWheel(base.color_grading.midtones, target.color_grading.midtones),
+    highlights: blendWheel(base.color_grading.highlights, target.color_grading.highlights),
+    balance: lerp(base.color_grading.balance, target.color_grading.balance),
+    blending: lerp(base.color_grading.blending, target.color_grading.blending),
+  };
+
+  for (const band of HSL_BANDS) {
+    const b = base.hsl[band.key];
+    const tg = target.hsl[band.key];
+    out.hsl[band.key] = {
+      h: lerp(b.h, tg.h),
+      s: lerp(b.s, tg.s),
+      l: lerp(b.l, tg.l),
+    };
+  }
+
+  out.color = {
+    vibrance: lerp(base.color.vibrance, target.color.vibrance),
+    saturation: lerp(base.color.saturation, target.color.saturation),
+  };
+
+  if (target.look.look_id === base.look.look_id) {
+    out.look = {
+      look_id: target.look.look_id,
+      strength: lerp(base.look.strength, target.look.strength),
+    };
+  } else if (target.look.look_id) {
+    out.look = {
+      look_id: target.look.look_id,
+      strength: clamp(target.look.strength * t, 0, 100),
+    };
+  } else {
+    out.look = {
+      look_id: t < 0.99 ? base.look.look_id : null,
+      strength: clamp(base.look.strength * (1 - t), 0, 100),
+    };
+  }
+
+  out.local_ops = target.local_ops.map((op) => {
+    const prev = base.local_ops.find((p) => p.id === op.id);
+    if (!prev) {
+      return {
+        ...structuredClone(op),
+        opacity: clamp(op.opacity * Math.min(t, 1), 0, 100),
+        adjust: {
+          exposure: op.adjust.exposure * t,
+          contrast: op.adjust.contrast * t,
+          highlights: op.adjust.highlights * t,
+          shadows: op.adjust.shadows * t,
+          temp: op.adjust.temp * t,
+          tint: op.adjust.tint * t,
+          saturation: op.adjust.saturation * t,
+          clarity: op.adjust.clarity * t,
+        },
+      };
+    }
+    return {
+      ...structuredClone(op),
+      opacity: lerp(prev.opacity, op.opacity),
+      adjust: {
+        exposure: lerp(prev.adjust.exposure, op.adjust.exposure),
+        contrast: lerp(prev.adjust.contrast, op.adjust.contrast),
+        highlights: lerp(prev.adjust.highlights, op.adjust.highlights),
+        shadows: lerp(prev.adjust.shadows, op.adjust.shadows),
+        temp: lerp(prev.adjust.temp, op.adjust.temp),
+        tint: lerp(prev.adjust.tint, op.adjust.tint),
+        saturation: lerp(prev.adjust.saturation, op.adjust.saturation),
+        clarity: lerp(prev.adjust.clarity, op.adjust.clarity),
+      },
+    };
+  });
+
+  out.detail = {
+    sharpness: lerp(base.detail.sharpness, target.detail.sharpness),
+    sharpness_mask: lerp(base.detail.sharpness_mask, target.detail.sharpness_mask),
+    denoise_luma: lerp(base.detail.denoise_luma, target.detail.denoise_luma),
+    denoise_chroma: lerp(base.detail.denoise_chroma, target.detail.denoise_chroma),
+  };
+
+  out.grain = {
+    amount: lerp(base.grain.amount, target.grain.amount),
+    size: lerp(base.grain.size, target.grain.size),
+    roughness: lerp(base.grain.roughness, target.grain.roughness),
+  };
+
+  return canonicalizeRecipe(out);
+}
+
+/**
  * Filter a candidate recipe against active anti-AI locks, preserving locked sections from `base`.
- * Mirrors server-side Lock Gate semantics for offline/preview safety.
+ * Supports canonical `local_ops:<id>` prefix (matching Go server) and legacy `local:<id>`.
  */
 export function enforceFieldLocks(
   base: EditRecipe,
@@ -1296,10 +1468,13 @@ export function enforceFieldLocks(
   checkGroup("grain");
   checkGroup("local_ops");
 
-  // Individual local layer locks: "local:<id>"
+  // Individual local layer locks: canonical "local_ops:<id>" (plus legacy "local:<id>")
   for (const lockKey of lockedFields) {
-    if (!lockKey.startsWith("local:")) continue;
-    const id = lockKey.slice("local:".length);
+    let id = "";
+    if (lockKey.startsWith("local_ops:")) id = lockKey.slice("local_ops:".length);
+    else if (lockKey.startsWith("local:")) id = lockKey.slice("local:".length);
+    else continue;
+
     const baseOp = base.local_ops.find((op) => op.id === id);
     if (!baseOp) continue;
     const idx = out.local_ops.findIndex((op) => op.id === id);

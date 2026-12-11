@@ -145,6 +145,7 @@ func main() {
 	defer shutCancel()
 	_ = pubHTTP.Shutdown(shutCtx)
 	_ = opsHTTP.Shutdown(shutCtx)
+	apiServer.WaitExports(shutCtx)
 	logger.Info("kromad stopped cleanly")
 }
 

@@ -1,11 +1,9 @@
 /**
- * Center Darkroom Stage (`DESIGN.md` Sections 2 & 3)
- * - Hero protagonist WebGL2 single-context canvas (zero floating overlap clutter)
- * - Empty state with drag-drop upload + 3 built-in one-click studio sample photos
- * - Top 2px amber Agent progress hairline
- * - Draggable Split Compare wipe line + 2-Up/3-Up Variant overlay labels + Crop/Straighten mode (`C`)
- * - 36px Stage Bottom Control Bar OUTSIDE canvas (Zoom, Split H/V/Swap, Original, Zebra, Mask, Crop, 3-state gray backdrop, Revision breadcrumb, Tray toggle)
- * - Collapsible 84px Bottom Tray: [版本树 (M) | 胶片带 (N)] with geometric node differentiation & "设为分屏基准"
+ * Center Darkroom Stage (`DESIGN.md` Sections 2 & 3 · R2 Hardened)
+ * - Persistent hidden upload <input> outside empty-state <Show> so filmstrip "+ 导入" always works!
+ * - Multi-Up overlay includes explicit "退出并排对比" button
+ * - Revision DAG displays `↳ vN` parent-branch badge on forked/conflict branches
+ * - Supports hold-`R` Reference Image flash comparison overlay
  */
 import { createSignal, For, Show } from "solid-js";
 import type { AssetSummary, RevisionNode, VariantCandidate } from "../api/client";
@@ -16,6 +14,7 @@ import { GradingSlider } from "./GradingSlider";
 import {
   BackArrowIcon,
   BranchIcon,
+  CloseIcon,
   CropIcon,
   EyeIcon,
   FilmstripIcon,
@@ -43,10 +42,12 @@ export interface DarkroomStageProps {
   activeAssetId: string | null;
   revisions: readonly RevisionNode[];
   headRevisionId: string | null;
-  beforeRevisionId: string | null; // null = original photo
+  beforeRevisionId: string | null;
   isLocallyModified: boolean;
   agentRunning: boolean;
   showBatchReturn: boolean;
+  refOverlayUrl: string | null;
+  showRefHold: boolean;
   // Viewport state
   zoom: number;
   panX: number;
@@ -90,6 +91,7 @@ export interface DarkroomStageProps {
   onChangeGeometry: (geo: GeometryRecipe) => void;
   onCommitGeometry: () => void;
   onSelectMultiUpVariant: (index: number) => void;
+  onExitMultiUp: () => void;
   onAdoptVariant: (variant: VariantCandidate) => void;
   onToggleTray: () => void;
   onSetTrayTab: (tab: BottomTrayTab) => void;
@@ -106,7 +108,7 @@ const ASPECT_PRESETS: { key: string | null; label: string; ratio: number | null 
 export function DarkroomStage(props: DarkroomStageProps) {
   const [dragOver, setDragOver] = createSignal(false);
   let stageViewportRef: HTMLDivElement | undefined;
-  let emptyUploadRef: HTMLInputElement | undefined;
+  let stageUploadInputRef: HTMLInputElement | undefined;
   let draggingPan = false;
   let draggingWipe = false;
   let panStartX = 0;
@@ -137,11 +139,19 @@ export function DarkroomStage(props: DarkroomStageProps) {
     return props.isLocallyModified ? `${base} · 微调中` : base;
   };
 
+  const parentBranchTag = (rev: RevisionNode, idx: number): string | null => {
+    if (!rev.parent_id || idx === 0) return null;
+    const prev = props.revisions[idx - 1];
+    if (prev && prev.id === rev.parent_id && !rev.is_branch_conflict) return null;
+    const pIdx = props.revisions.findIndex((r) => r.id === rev.parent_id);
+    if (pIdx >= 0) return `↳ v${pIdx + 1}`;
+    return rev.is_branch_conflict ? "↳ 分支" : null;
+  };
+
   const applyAspectPreset = (presetKey: string | null, ratio: number | null) => {
     const g = structuredClone(props.geometry);
     g.aspect_preset = presetKey;
     if (ratio !== null) {
-      // Fit centered crop window inside [0,1]x[0,1]
       const w = ratio >= 1 ? 0.9 : 0.9 * ratio;
       const h = ratio >= 1 ? 0.9 / ratio : 0.9;
       g.crop = {
@@ -184,6 +194,21 @@ export function DarkroomStage(props: DarkroomStageProps) {
       }}
       aria-label="暗房预览舞台"
     >
+      {/* Persistent hidden file input (ALWAYS mounted so filmstrip '+ 导入' never fails!) */}
+      <input
+        ref={stageUploadInputRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp,image/tiff"
+        multiple
+        class="kr-sr-only"
+        onChange={(e) => {
+          if (e.currentTarget.files && e.currentTarget.files.length > 0) {
+            props.onUploadFiles(e.currentTarget.files);
+            e.currentTarget.value = "";
+          }
+        }}
+      />
+
       {/* Top 2px Amber Progress Hairline during Agent Tier 1/2 Execution */}
       <Show when={props.agentRunning}>
         <div class="kr-stage-progress" role="progressbar" aria-label="AI 调色运行中">
@@ -275,6 +300,14 @@ export function DarkroomStage(props: DarkroomStageProps) {
           aria-label="Kroma WebGL2 实时校色画布"
         />
 
+        {/* Hold-R Reference Style Photo Flash Overlay */}
+        <Show when={props.showRefHold && props.refOverlayUrl}>
+          <div class="kr-ref-flash-overlay">
+            <img src={props.refOverlayUrl!} alt="参考图对比" class="kr-ref-flash-img" />
+            <div class="kr-stage-status-pill">参考图对比中（松开 R 返回）</div>
+          </div>
+        </Show>
+
         {/* Empty State with 3 One-Click Studio Samples */}
         <Show when={!props.hasAsset}>
           <div class="kr-empty-stage">
@@ -283,23 +316,10 @@ export function DarkroomStage(props: DarkroomStageProps) {
               <p class="kr-empty-desc">
                 拖入照片文件或直接载入内置校准样片，体验 60fps WebGL2 14 阶线性光管线与语义蒙版精修。
               </p>
-              <input
-                ref={emptyUploadRef}
-                type="file"
-                accept="image/jpeg,image/png,image/webp,image/tiff"
-                multiple
-                class="kr-sr-only"
-                onChange={(e) => {
-                  if (e.currentTarget.files && e.currentTarget.files.length > 0) {
-                    props.onUploadFiles(e.currentTarget.files);
-                    e.currentTarget.value = "";
-                  }
-                }}
-              />
               <button
                 type="button"
                 class="kr-primary-btn"
-                onClick={() => emptyUploadRef?.click()}
+                onClick={() => stageUploadInputRef?.click()}
               >
                 <UploadIcon size={14} />
                 <span>从本地导入照片</span>
@@ -325,8 +345,15 @@ export function DarkroomStage(props: DarkroomStageProps) {
           </div>
         </Show>
 
-        {/* Split Compare Wipe Handle Overlay */}
-        <Show when={props.hasAsset && props.splitMode !== "off" && props.multiUpMode === "off" && !props.cropMode}>
+        {/* Split Compare Wipe Handle Overlay (1:1 screen-aligned with DISPLAY_FS) */}
+        <Show
+          when={
+            props.hasAsset &&
+            props.splitMode !== "off" &&
+            props.multiUpMode === "off" &&
+            !props.cropMode
+          }
+        >
           <div
             class="kr-wipe-line"
             classList={{
@@ -371,17 +398,28 @@ export function DarkroomStage(props: DarkroomStageProps) {
         </Show>
 
         {/* Hold Original / Mask Active Micro Badge */}
-        <Show when={props.hasAsset && props.showOriginalHold}>
+        <Show when={props.hasAsset && props.showOriginalHold && !props.showRefHold}>
           <div class="kr-stage-status-pill">原片基准预览（松开 \ 返回）</div>
         </Show>
-        <Show when={props.hasAsset && props.activeMaskRegion && !props.showOriginalHold}>
+        <Show
+          when={
+            props.hasAsset &&
+            props.activeMaskRegion &&
+            !props.showOriginalHold &&
+            !props.showRefHold
+          }
+        >
           <div class="kr-stage-status-pill">
             语义蒙版：{REGION_LABELS[props.activeMaskRegion!]} ·{" "}
-            {props.maskOverlayStyle === 0 ? "宝石红" : props.maskOverlayStyle === 1 ? "翠绿" : "轮廓线"}
+            {props.maskOverlayStyle === 0
+              ? "宝石红"
+              : props.maskOverlayStyle === 1
+                ? "翠绿"
+                : "轮廓线"}
           </div>
         </Show>
 
-        {/* 2-Up / 3-Up Multi-Variant Overlay Badges */}
+        {/* 2-Up / 3-Up Multi-Variant Overlay Badges + Explicit Exit Button */}
         <Show when={props.hasAsset && multiUpTiles().length > 0}>
           <div class="kr-multiup-overlay">
             <For each={multiUpTiles()}>
@@ -402,6 +440,15 @@ export function DarkroomStage(props: DarkroomStageProps) {
                 </div>
               )}
             </For>
+            <button
+              type="button"
+              class="kr-multiup-exit-btn"
+              onClick={props.onExitMultiUp}
+              title="退出并排对比返回单图舞台"
+            >
+              <CloseIcon size={12} />
+              <span>退出并排对比</span>
+            </button>
           </div>
         </Show>
 
@@ -499,7 +546,11 @@ export function DarkroomStage(props: DarkroomStageProps) {
                   onCommit={props.onCommitGeometry}
                 />
               </div>
-              <button type="button" class="kr-primary-btn kr-btn-sm" onClick={props.onToggleCropMode}>
+              <button
+                type="button"
+                class="kr-primary-btn kr-btn-sm"
+                onClick={props.onToggleCropMode}
+              >
                 完成裁剪
               </button>
             </div>
@@ -510,7 +561,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
       {/* 36px Stage Bottom Control Bar (STRICTLY OUTSIDE Canvas) */}
       <div class="kr-stage-bar" role="toolbar" aria-label="暗房舞台视口控制">
         <div class="kr-stage-bar-left">
-          {/* Zoom Fit / 100% */}
           <button
             type="button"
             class="kr-stage-tool-btn kr-num"
@@ -518,9 +568,7 @@ export function DarkroomStage(props: DarkroomStageProps) {
             disabled={!props.hasAsset}
             title="切换适应窗口 / 100% 检视 (Z)"
             onClick={() =>
-              props.zoom > 1.01
-                ? props.onSetZoomPan(1, 0, 0)
-                : props.onSetZoomPan(2, 0, 0)
+              props.zoom > 1.01 ? props.onSetZoomPan(1, 0, 0) : props.onSetZoomPan(2, 0, 0)
             }
           >
             <ZoomIcon size={13} />
@@ -529,7 +577,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
 
           <div class="kr-divider-v" />
 
-          {/* Split Compare Controls */}
           <button
             type="button"
             class="kr-stage-tool-btn"
@@ -576,7 +623,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
             </button>
           </Show>
 
-          {/* Hold Original (\) */}
           <button
             type="button"
             class="kr-stage-tool-btn"
@@ -593,7 +639,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
             <span>原图</span>
           </button>
 
-          {/* Clipping Zebra (J) */}
           <button
             type="button"
             class="kr-stage-tool-btn"
@@ -607,7 +652,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
             <span>溢出</span>
           </button>
 
-          {/* Semantic Mask Overlay (O / Shift+O) */}
           <button
             type="button"
             class="kr-stage-tool-btn"
@@ -624,7 +668,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
             <span>蒙版</span>
           </button>
 
-          {/* Crop Mode (C) */}
           <button
             type="button"
             class="kr-stage-tool-btn"
@@ -640,7 +683,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
 
           <div class="kr-divider-v" />
 
-          {/* 3-State Calibrated Neutral Stage Backdrop */}
           <div class="kr-backdrop-swatches" role="radiogroup" aria-label="校色灰阶背景">
             {(
               [
@@ -663,7 +705,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
           </div>
         </div>
 
-        {/* Right: Current Revision Breadcrumb + Tray Toggle */}
         <div class="kr-stage-bar-right">
           <span class="kr-rev-breadcrumb kr-num">{currentBreadcrumb()}</span>
           <button
@@ -731,7 +772,7 @@ export function DarkroomStage(props: DarkroomStageProps) {
                   <button
                     type="button"
                     class="kr-film-add"
-                    onClick={() => emptyUploadRef?.click()}
+                    onClick={() => stageUploadInputRef?.click()}
                     title="导入更多照片"
                   >
                     <PlusIcon size={16} />
@@ -740,7 +781,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
                 </div>
               }
             >
-              {/* Revision DAG Nodes with Strict Geometric Coding */}
               <div class="kr-rev-strip">
                 <Show
                   when={props.revisions.length > 0}
@@ -750,6 +790,7 @@ export function DarkroomStage(props: DarkroomStageProps) {
                     {(rev, idx) => {
                       const isHead = () => rev.id === props.headRevisionId;
                       const isBefore = () => rev.id === props.beforeRevisionId;
+                      const forkTag = () => parentBranchTag(rev, idx());
                       return (
                         <div class="kr-rev-node-wrap">
                           <Show when={idx() > 0}>
@@ -765,7 +806,6 @@ export function DarkroomStage(props: DarkroomStageProps) {
                               onClick={() => props.onSwitchRevision(rev.id)}
                               title={`切换至 v${idx() + 1}: ${rev.summary}`}
                             >
-                              {/* Geometric Node Differentiation: Auto=Diamond, Agent=Ring+Dot, User=Solid Square */}
                               <span
                                 class="kr-rev-geom"
                                 classList={{
@@ -779,7 +819,17 @@ export function DarkroomStage(props: DarkroomStageProps) {
                               />
                               <div class="kr-rev-meta">
                                 <div class="kr-rev-id kr-num">
-                                  v{idx() + 1} · {rev.author_type === "agent" ? "Agent" : rev.author_type === "auto" ? "Auto" : "User"}
+                                  <span>
+                                    v{idx() + 1} ·{" "}
+                                    {rev.author_type === "agent"
+                                      ? "Agent"
+                                      : rev.author_type === "auto"
+                                        ? "Auto"
+                                        : "User"}
+                                  </span>
+                                  <Show when={forkTag()}>
+                                    <span class="kr-rev-fork-tag">{forkTag()}</span>
+                                  </Show>
                                 </div>
                                 <div class="kr-rev-summary kr-truncate">{rev.summary}</div>
                               </div>

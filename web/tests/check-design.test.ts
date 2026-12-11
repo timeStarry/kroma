@@ -58,14 +58,14 @@ describe("Kroma 8-Gate Design System Linter (`check-design.mjs`)", () => {
       },
     );
 
-    // Gate 3: non-neutral gray (R !== G !== B) in tokens.css --kr-bg-* / --kr-text-*
+    // Gate 3: non-neutral gray (R !== G !== B) in tokens.css --kr-bg-* / --kr-text-* (6-digit, 3-digit, rgb/rgba)
     withTempFixture(
       {
-        "src/design/tokens.css": `:root { --kr-bg-panel: #161820; --kr-text-primary: #f0f2f8; }\n`,
+        "src/design/tokens.css": `:root { --kr-bg-panel: #161820; --kr-bg-hover: #123; --kr-text-primary: rgb(240, 242, 248); }\n`,
       },
       (dir) => {
         const res = runDesignChecks(dir);
-        expect(res.violations.filter((v: { gate: number }) => v.gate === 3).length).toBe(2);
+        expect(res.violations.filter((v: { gate: number }) => v.gate === 3).length).toBe(3);
       },
     );
 
@@ -105,11 +105,11 @@ describe("Kroma 8-Gate Design System Linter (`check-design.mjs`)", () => {
       },
     );
 
-    // Gate 7: heavy box-shadow (blur > 20px)
+    // Gate 7: heavy box-shadow (blur > 20px), including multi-line shadow lists
     withTempFixture(
       {
         "src/design/tokens.css": `:root { --kr-bg-stage: #0d0d0d; --kr-shadow-huge: 0 12px 36px rgba(0,0,0,0.5); }\n`,
-        "src/styles/view.css": `.card { box-shadow: 0 8px 28px var(--kr-backdrop); }\n`,
+        "src/styles/view.css": `.card {\n  box-shadow:\n    0 2px 6px var(--kr-backdrop),\n    0 8px 28px var(--kr-backdrop);\n}\n`,
       },
       (dir) => {
         const res = runDesignChecks(dir);
@@ -117,11 +117,11 @@ describe("Kroma 8-Gate Design System Linter (`check-design.mjs`)", () => {
       },
     );
 
-    // Gate 8: clickable <div onClick> / <span onClick>
+    // Gate 8: clickable <div onClick> / <span onClick>, including arrow callbacks before onClick
     withTempFixture(
       {
         "src/design/tokens.css": baseTokens,
-        "src/components/Bad.tsx": `export const Bad = () => <div class="x" onClick={() => {}}><span onClick={() => {}}>hi</span></div>;\n`,
+        "src/components/Bad.tsx": `export const Bad = () => <div class="x" onMouseEnter={() => { if (1 > 0) {} }} onClick={() => {}}><span onClick={() => {}}>hi</span></div>;\n`,
       },
       (dir) => {
         const res = runDesignChecks(dir);

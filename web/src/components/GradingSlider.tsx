@@ -1,12 +1,11 @@
 /**
- * Precision Darkroom Grading Slider (`DESIGN.md` Section 4)
- * - 36px total height, built on native <input type="range">
- * - Top row: Chinese label (12px) + single-click inline numeric editor (double-click resets)
- * - Bottom row: 2px optical track + bidirectional center tick + 10px solid thumb
- * - Resting fill uses achromatic silver-gray (--kr-slider-fill-rest); amber ONLY when dragging/focused/pulsing
- * - Shift + drag enters 0.1x fine-tuning mode; 0ms drag latency
+ * Precision Darkroom Grading Slider (`DESIGN.md` Section 4 · R2 Hardened)
+ * - 36px total height on native <input type="range">
+ * - Resolves single-click inline edit vs double-click reset conflict cleanly
+ * - Supports Shift+drag AND Shift+Arrow 0.1x precision, native keyboard stepping + onCommit
+ * - Resting neutral silver-gray fill; amber ONLY while dragging / focused / pulsing
  */
-import { createSignal, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
 import { clamp } from "../engine/recipe";
 
 export interface GradingSliderProps {
@@ -30,10 +29,16 @@ export function GradingSlider(props: GradingSliderProps) {
   const [dragging, setDragging] = createSignal(false);
   const [editing, setEditing] = createSignal(false);
   const [draftText, setDraftText] = createSignal("");
+  const [shiftHeld, setShiftHeld] = createSignal(false);
   let editRef: HTMLInputElement | undefined;
   let lastRawVal: number | null = null;
   let shiftAnchorVal: number | null = null;
   let shiftAnchorRaw: number | null = null;
+  let singleClickTimer: number | undefined;
+
+  onCleanup(() => {
+    window.clearTimeout(singleClickTimer);
+  });
 
   const baseStep = () => props.step ?? 1;
   const digits = () => props.precision ?? (baseStep() < 1 ? 2 : 0);
@@ -47,7 +52,8 @@ export function GradingSlider(props: GradingSliderProps) {
     return `${prefix}${fixed}${props.unit ?? ""}`;
   };
 
-  const pct = (v: number) => ((clamp(v, props.min, props.max) - props.min) / (props.max - props.min)) * 100;
+  const pct = (v: number) =>
+    ((clamp(v, props.min, props.max) - props.min) / (props.max - props.min)) * 100;
 
   const fillStyle = () => {
     const cur = pct(props.value);
@@ -66,19 +72,14 @@ export function GradingSlider(props: GradingSliderProps) {
     const raw = Number.parseFloat(e.currentTarget.value);
     if (!Number.isFinite(raw)) return;
 
-    // Shift key 0.1x precision fine-tuning
     const nativeEv = e as unknown as { shiftKey?: boolean };
-    const shiftDown = Boolean(nativeEv.shiftKey) || shiftKeyHeld;
-    if (shiftDown) {
+    const fineMode = Boolean(nativeEv.shiftKey) || globalShiftKeyHeld || shiftHeld();
+    if (dragging() && fineMode) {
       if (shiftAnchorVal === null || shiftAnchorRaw === null) {
         shiftAnchorVal = lastRawVal ?? props.value;
         shiftAnchorRaw = raw;
       }
-      const fine = clamp(
-        shiftAnchorVal + (raw - shiftAnchorRaw) * 0.1,
-        props.min,
-        props.max,
-      );
+      const fine = clamp(shiftAnchorVal + (raw - shiftAnchorRaw) * 0.1, props.min, props.max);
       const fineStep = baseStep() * 0.1;
       const quantized = Math.round(fine / fineStep) * fineStep;
       props.onChange(Number(quantized.toFixed(Math.max(digits() + 1, 2))));
@@ -90,7 +91,7 @@ export function GradingSlider(props: GradingSliderProps) {
     }
   };
 
-  const beginInlineEdit = () => {
+  const openInlineEditor = () => {
     if (props.disabled) return;
     setDraftText(props.value.toFixed(digits()));
     setEditing(true);
@@ -98,6 +99,14 @@ export function GradingSlider(props: GradingSliderProps) {
       editRef?.focus();
       editRef?.select();
     });
+  };
+
+  const handleReadoutClick = () => {
+    if (props.disabled) return;
+    window.clearTimeout(singleClickTimer);
+    singleClickTimer = window.setTimeout(() => {
+      openInlineEditor();
+    }, 210);
   };
 
   const commitInlineEdit = () => {
@@ -110,7 +119,9 @@ export function GradingSlider(props: GradingSliderProps) {
   };
 
   const resetValue = () => {
+    window.clearTimeout(singleClickTimer);
     if (props.disabled) return;
+    setEditing(false);
     props.onChange(props.defaultValue);
     props.onCommit?.();
   };
@@ -133,7 +144,7 @@ export function GradingSlider(props: GradingSliderProps) {
           type="button"
           class="kr-slider-label"
           onDblClick={resetValue}
-          title="双击复位为默认值，Shift + 拖动进入 0.1× 精调"
+          title="双击复位默认值，Shift + 拖动或方向键进入 0.1× 精调"
           disabled={props.disabled}
         >
           {props.label}
@@ -145,11 +156,11 @@ export function GradingSlider(props: GradingSliderProps) {
             <button
               type="button"
               class="kr-slider-readout"
-              onClick={beginInlineEdit}
+              onClick={handleReadoutClick}
               onDblClick={resetValue}
               title="单击直接输入数值，双击复位"
               disabled={props.disabled}
-              aria-label={`${props.label}当前值 ${formatVal(props.value)}，单击编辑`}
+              aria-label={`${props.label}当前值 ${formatVal(props.value)}，单击编辑，双击复位`}
             >
               {formatVal(props.value)}
             </button>
@@ -165,7 +176,7 @@ export function GradingSlider(props: GradingSliderProps) {
             onInput={(e) => setDraftText(e.currentTarget.value)}
             onBlur={commitInlineEdit}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
+              if (e.key === "Enter" && !e.isComposing) {
                 e.preventDefault();
                 commitInlineEdit();
               } else if (e.key === "Escape") {
@@ -188,7 +199,7 @@ export function GradingSlider(props: GradingSliderProps) {
           class="kr-slider-input"
           min={props.min}
           max={props.max}
-          step={baseStep() * 0.1}
+          step={shiftHeld() || globalShiftKeyHeld ? baseStep() * 0.1 : baseStep()}
           value={props.value}
           disabled={props.disabled}
           aria-label={props.label}
@@ -197,15 +208,31 @@ export function GradingSlider(props: GradingSliderProps) {
           aria-valuenow={props.value}
           aria-valuetext={formatVal(props.value)}
           onInput={handleInput}
+          onChange={() => props.onCommit?.()}
+          onKeyDown={(e) => {
+            if (e.key === "Shift") setShiftHeld(true);
+            if (e.key === "Backspace" || e.key === "Delete") {
+              e.preventDefault();
+              resetValue();
+            }
+          }}
+          onKeyUp={(e) => {
+            if (e.key === "Shift") setShiftHeld(false);
+            if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
+              props.onCommit?.();
+            }
+          }}
           onPointerDown={(e) => {
             setDragging(true);
             lastRawVal = props.value;
-            shiftKeyHeld = e.shiftKey;
+            globalShiftKeyHeld = e.shiftKey;
+            setShiftHeld(e.shiftKey);
             shiftAnchorVal = null;
             shiftAnchorRaw = null;
           }}
           onPointerMove={(e) => {
-            shiftKeyHeld = e.shiftKey;
+            globalShiftKeyHeld = e.shiftKey;
+            if (shiftHeld() !== e.shiftKey) setShiftHeld(e.shiftKey);
           }}
           onPointerUp={() => {
             setDragging(false);
@@ -220,12 +247,12 @@ export function GradingSlider(props: GradingSliderProps) {
   );
 }
 
-let shiftKeyHeld = false;
+let globalShiftKeyHeld = false;
 if (typeof window !== "undefined") {
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Shift") shiftKeyHeld = true;
+    if (e.key === "Shift") globalShiftKeyHeld = true;
   });
   window.addEventListener("keyup", (e) => {
-    if (e.key === "Shift") shiftKeyHeld = false;
+    if (e.key === "Shift") globalShiftKeyHeld = false;
   });
 }

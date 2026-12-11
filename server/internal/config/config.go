@@ -88,16 +88,26 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		}
 		return def
 	}
+	getFirst := func(def string, keys ...string) string {
+		for _, k := range keys {
+			if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return def
+	}
+	getIntFirst := func(def int, keys ...string) int {
+		for _, k := range keys {
+			if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
+				if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+					return n
+				}
+			}
+		}
+		return def
+	}
 	getInt := func(key string, def int) int {
-		v, ok := lookup(key)
-		if !ok || strings.TrimSpace(v) == "" {
-			return def
-		}
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil {
-			return def
-		}
-		return n
+		return getIntFirst(def, key)
 	}
 	getInt64 := func(key string, def int64) int64 {
 		v, ok := lookup(key)
@@ -142,14 +152,14 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		WebDistDir:               get("WEB_DIST_DIR", filepath.Join("..", "web", "dist")),
 		SamplesDir:               get("SAMPLES_DIR", ""),
 		EngineBin:                get("ENGINE_BIN", defaultEngine),
-		EngineInteractiveWorkers: getInt("ENGINE_INTERACTIVE_WORKERS", 2),
+		EngineInteractiveWorkers: getIntFirst(2, "ENGINE_INTERACTIVE_WORKERS", "ENGINE_FAST_WORKERS"),
 		EngineHeavyWorkers:       getInt("ENGINE_HEAVY_WORKERS", 1),
 		OpenAIBaseURL:            strings.TrimRight(get("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
 		OpenAIAPIKey:             get("OPENAI_API_KEY", ""),
 		VLMModel:                 get("VLM_MODEL", "gpt-5.4"),
 		FastModel:                get("FAST_MODEL", "gpt-5.4-mini"),
 		DevAuthEnabled:           getBool("DEV_AUTH_ENABLED", devAuthDefault),
-		HMACSecret:               get("HMAC_SECRET", ""),
+		HMACSecret:               getFirst("", "HMAC_SECRET", "MEDIA_HMAC_SECRET"),
 		HMACKeyID:                get("HMAC_KEY_ID", "k1"),
 		SessionSecret:            get("SESSION_SECRET", ""),
 		DefaultMonthlyQuotaUnits: getInt64("DEFAULT_MONTHLY_QUOTA_UNITS", 10000),

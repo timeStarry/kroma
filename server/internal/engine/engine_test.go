@@ -168,6 +168,26 @@ func TestWorkerPoolDirtyKillOnTimeoutAndDesync(t *testing.T) {
 	}
 }
 
+func TestWorkerPoolCloseMidFlightKillsOrphansCleanly(t *testing.T) {
+	pool := newTestHelperPool(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := pool.Analyze(context.Background(), AnalyzeParams{ImagePath: "slow"})
+		done <- err
+	}()
+	time.Sleep(80 * time.Millisecond)
+	_ = pool.Close()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("expected error when pool closes mid-flight")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("mid-flight call did not unblock after Pool.Close()")
+	}
+}
+
 func TestWithScratchDirCleanup(t *testing.T) {
 	root := t.TempDir()
 	var created string

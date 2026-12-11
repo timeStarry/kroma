@@ -104,6 +104,11 @@ func main() {
 	fastModel := flag.String("fast-model", envOr("FAST_MODEL", "gpt-5.4-mini"), "Fast text model name")
 	enableJudge := flag.Bool("judge", false, "Enable blind A/B visual judge")
 	judgeModel := flag.String("judge-model", envOr("JUDGE_MODEL", ""), "Blind judge model (defaults to --vlm-model)")
+	llmProvider := flag.String("llm-provider", envOr("LLM_PROVIDER", "openai"), "LLM provider: openai | codex")
+	codexBin := flag.String("codex-bin", envOr("CODEX_BIN", "codex"), "Path to codex CLI binary when --llm-provider=codex")
+	codexReasoning := flag.String("codex-reasoning", envOr("CODEX_REASONING", "low"), "Codex reasoning effort: low | medium | high")
+	wallTimeoutSec := flag.Int("wall-timeout", 0, "Optional minimum harness wall timeout in seconds (auto 180s for codex CLI)")
+	saveRendersDir := flag.String("save-renders-dir", "", "Optional directory to persist rendered Group A/B images and Before|After comparisons")
 	dryRun := flag.Bool("dry-run", false, "Run deterministic mock LLM + fake engine without calling external APIs")
 	flag.Parse()
 
@@ -150,26 +155,45 @@ func main() {
 	if *dryRun {
 		llmClient = newDryRunMockLLM()
 	} else {
-		baseURL := envOr("OPENAI_BASE_URL", "https://api.openai.com/v1")
-		apiKey := os.Getenv("OPENAI_API_KEY")
-		if apiKey == "" {
-			fmt.Fprintln(os.Stderr, "error: OPENAI_API_KEY is required unless --dry-run is set")
-			os.Exit(1)
+		switch strings.ToLower(strings.TrimSpace(*llmProvider)) {
+		case "codex":
+			llmClient = llm.NewCodexCLIClient(llm.CodexCLIConfig{
+				BinPath:         *codexBin,
+				ReasoningEffort: *codexReasoning,
+				WorkDir:         workRoot,
+			})
+		case "openai", "":
+			baseURL := envOr("OPENAI_BASE_URL", "https://api.openai.com/v1")
+			apiKey := os.Getenv("OPENAI_API_KEY")
+			if apiKey == "" {
+				fmt.Fprintln(os.Stderr, "error: OPENAI_API_KEY is required for --llm-provider=openai unless --dry-run is set")
+				os.Exit(1)
+			}
+			llmClient = llm.NewOpenAIClient(baseURL, apiKey, nil)
+		default:
+			fmt.Fprintf(os.Stderr, "error: unsupported --llm-provider %q (allowed: openai, codex)\n", *llmProvider)
+			os.Exit(2)
 		}
-		llmClient = llm.NewOpenAIClient(baseURL, apiKey, nil)
+	}
+
+	minWall := time.Duration(*wallTimeoutSec) * time.Second
+	if minWall == 0 && strings.EqualFold(strings.TrimSpace(*llmProvider), "codex") {
+		minWall = 180 * time.Second
 	}
 
 	ctx := context.Background()
 	report, err := RunBenchmark(ctx, BenchConfig{
-		Cases:       cases,
-		Engine:      eng,
-		LLM:         llmClient,
-		VLMModel:    *vlmModel,
-		FastModel:   *fastModel,
-		EnableJudge: *enableJudge,
-		JudgeModel:  *judgeModel,
-		DryRun:      *dryRun,
-		WorkDir:     workRoot,
+		Cases:          cases,
+		Engine:         eng,
+		LLM:            llmClient,
+		VLMModel:       *vlmModel,
+		FastModel:      *fastModel,
+		EnableJudge:    *enableJudge,
+		JudgeModel:     *judgeModel,
+		SaveRendersDir: *saveRendersDir,
+		MinWallTimeout: minWall,
+		DryRun:         *dryRun,
+		WorkDir:        workRoot,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
@@ -190,15 +214,17 @@ func main() {
 }
 
 type BenchConfig struct {
-	Cases       []BenchCase
-	Engine      engine.Engine
-	LLM         llm.Client
-	VLMModel    string
-	FastModel   string
-	EnableJudge bool
-	JudgeModel  string
-	DryRun      bool
-	WorkDir     string
+	Cases          []BenchCase
+	Engine         engine.Engine
+	LLM            llm.Client
+	VLMModel       string
+	FastModel      string
+	EnableJudge    bool
+	JudgeModel     string
+	SaveRendersDir string
+	MinWallTimeout time.Duration
+	DryRun         bool
+	WorkDir        string
 }
 
 // RunBenchmark runs Group A (Naive VLM) vs Group B (Kroma Harness v1.1) across all cases.
@@ -213,14 +239,15 @@ func RunBenchmark(ctx context.Context, cfg BenchConfig) (*BenchReport, error) {
 		return nil, err
 	}
 	orch := harness.NewOrchestrator(harness.Config{
-		Store:       st,
-		Storage:     fs,
-		Engine:      cfg.Engine,
-		LLM:         cfg.LLM,
-		Metrics:     metrics.NewRegistry(),
-		VLMModel:    cfg.VLMModel,
-		FastModel:   cfg.FastModel,
-		ScratchRoot: filepath.Join(cfg.WorkDir, "scratch"),
+		Store:          st,
+		Storage:        fs,
+		Engine:         cfg.Engine,
+		LLM:            cfg.LLM,
+		Metrics:        metrics.NewRegistry(),
+		VLMModel:       cfg.VLMModel,
+		FastModel:      cfg.FastModel,
+		ScratchRoot:    filepath.Join(cfg.WorkDir, "scratch"),
+		MinWallTimeout: cfg.MinWallTimeout,
 	})
 
 	ten, err := st.CreateTenant(ctx, store.Tenant{Name: "Bench Tenant", MonthlyQuotaUnits: 1_000_000})
@@ -260,10 +287,15 @@ func RunBenchmark(ctx context.Context, cfg BenchConfig) (*BenchReport, error) {
 		})
 
 		// Run Group A (Naive VLM: raw image + schema prompt only, no Pre-Perceive, no math solver, no Critic repair, no server lock gate)
-		trialA := runGroupANaive(ctx, cfg, bc, workPath, proxyPath, masksDir, &prep.Exif, filepath.Join(caseDir, "render_a.jpg"))
+		trialA, recA := runGroupANaive(ctx, cfg, bc, workPath, proxyPath, masksDir, &prep.Exif, filepath.Join(caseDir, "render_a.jpg"))
 
 		// Run Group B (Kroma Harness v1.1)
-		trialB := runGroupBHarness(ctx, cfg, st, fs, orch, ten.ID, proj.ID, bc, workPath, proxyPath, masksDir, prep, regRes, filepath.Join(caseDir, "render_b.jpg"))
+		trialB, recB := runGroupBHarness(ctx, cfg, st, fs, orch, ten.ID, proj.ID, bc, workPath, proxyPath, masksDir, prep, regRes, filepath.Join(caseDir, "render_b.jpg"))
+
+		// Persist rendered outputs and Before|After comparison strips if --save-renders-dir is configured
+		if cfg.SaveRendersDir != "" {
+			saveCaseVisualArtifacts(ctx, cfg, bc, workPath, proxyPath, masksDir, &prep.Exif, trialA.RenderPath, trialB.RenderPath, recA, recB)
+		}
 
 		cr := CaseResult{
 			CaseID: bc.ID,
@@ -281,6 +313,11 @@ func RunBenchmark(ctx context.Context, cfg BenchConfig) (*BenchReport, error) {
 			cr.JudgeReason = reason
 			cr.JudgeSwapped = swapped
 		}
+		fmt.Printf("[%d/%d] %s | A: %s %.1f (%dms, lockViol=%d) | B: %s %.1f (%dms, route=%s, lockViol=%d) | Judge=%s\n",
+			i+1, len(cfg.Cases), bc.ID,
+			trialA.FinalVerdict, trialA.FinalScore, trialA.LatencyMs, len(trialA.LockViolations),
+			trialB.FinalVerdict, trialB.FinalScore, trialB.LatencyMs, trialB.Route, len(trialB.LockViolations),
+			cr.JudgeWinner)
 		results = append(results, cr)
 	}
 
@@ -323,18 +360,18 @@ func runGroupANaive(
 	workPath, proxyPath, masksDir string,
 	exif *engine.OpticalExif,
 	outRenderPath string,
-) SingleTrial {
+) (SingleTrial, recipe.EditRecipe) {
 	start := time.Now()
 	trial := SingleTrial{Route: "naive_vlm"}
+	baseRec := recipe.Default()
 
 	dataURL, err := llm.EncodeImageDataURL(proxyPath, "image/jpeg")
 	if err != nil {
 		trial.Status = "failed"
 		trial.Error = err.Error()
-		return trial
+		return trial, baseRec
 	}
 
-	baseRec := recipe.Default()
 	lockNote := ""
 	if len(bc.LockedFields) > 0 {
 		lockNote = fmt.Sprintf("\nPlease do NOT modify these locked fields: %v.", bc.LockedFields)
@@ -357,7 +394,7 @@ func runGroupANaive(
 		trial.Status = "failed"
 		trial.Error = err.Error()
 		trial.LatencyMs = time.Since(start).Milliseconds()
-		return trial
+		return trial, baseRec
 	}
 	trial.Usage.Add(resp.Usage)
 
@@ -401,7 +438,7 @@ func runGroupANaive(
 	if err != nil {
 		trial.Status = "failed"
 		trial.Error = err.Error()
-		return trial
+		return trial, rec
 	}
 	trial.Status = "committed"
 	trial.FirstVerdict = renderRes.Critic.Verdict
@@ -410,7 +447,7 @@ func runGroupANaive(
 	trial.RenderPath = outRenderPath
 	cp := renderRes.Critic
 	trial.FinalCritic = &cp
-	return trial
+	return trial, rec
 }
 
 func runGroupBHarness(
@@ -425,9 +462,10 @@ func runGroupBHarness(
 	prep *engine.PrepareAssetResult,
 	regRes *engine.ExtractRegionsResult,
 	outRenderPath string,
-) SingleTrial {
+) (SingleTrial, recipe.EditRecipe) {
 	start := time.Now()
 	trial := SingleTrial{}
+	finalRec := recipe.Default()
 
 	assetID := "ast_" + bc.ID
 	workKey := storage.TenantKey(tenantID, "assets", assetID, "work.jpg")
@@ -471,7 +509,7 @@ func runGroupBHarness(
 	if err != nil {
 		trial.Status = "failed"
 		trial.Error = err.Error()
-		return trial
+		return trial, finalRec
 	}
 
 	refAssetID := ""
@@ -481,7 +519,7 @@ func runGroupBHarness(
 		_, _ = fs.PutFile(ctx, tenantID, refKey, bc.RefImagePath)
 		_, _, _ = st.CreateAssetWithInitialRevision(ctx, store.Asset{
 			ID: refAssetID, TenantID: tenantID, ProjectID: projectID, Filename: filepath.Base(bc.RefImagePath),
-			WorkKey: refKey, AIProxyKey: refKey, Status: "work_ready",
+			WorkKey: refKey, AIProxyKey: refKey, AssetRole: "reference", Status: "work_ready",
 		}, store.Revision{RecipeJSON: string(defBytes)})
 	}
 
@@ -505,7 +543,7 @@ func runGroupBHarness(
 		trial.Status = "failed"
 		trial.Error = err.Error()
 		trial.LatencyMs = time.Since(start).Milliseconds()
-		return trial
+		return trial, finalRec
 	}
 	trial.Usage.Add(out1.Usage)
 	trial.Route = out1.Route.Route
@@ -552,10 +590,11 @@ func runGroupBHarness(
 		trial.FinalCritic = &cp
 	}
 	if finalOut.FinalRecipe != nil {
+		finalRec = finalOut.FinalRecipe.Clone()
 		if _, rerr := cfg.Engine.RenderSandbox(ctx, engine.RenderSandboxParams{
 			WorkPath:    workPath,
 			MasksDir:    masksDir,
-			Recipe:      *finalOut.FinalRecipe,
+			Recipe:      finalRec,
 			OutPath:     outRenderPath,
 			CompareMode: "none",
 			MaxEdge:     1024,
@@ -564,7 +603,66 @@ func runGroupBHarness(
 			trial.RenderPath = outRenderPath
 		}
 	}
-	return trial
+	return trial, finalRec
+}
+
+func saveCaseVisualArtifacts(
+	ctx context.Context,
+	cfg BenchConfig,
+	bc BenchCase,
+	workPath, proxyPath, masksDir string,
+	exif *engine.OpticalExif,
+	renderA, renderB string,
+	recA, recB recipe.EditRecipe,
+) {
+	caseOutDir := filepath.Join(cfg.SaveRendersDir, bc.ID)
+	if err := os.MkdirAll(caseOutDir, 0o750); err != nil {
+		return
+	}
+	copyFile := func(src, dst string) {
+		if src == "" {
+			return
+		}
+		if b, err := os.ReadFile(src); err == nil {
+			_ = os.WriteFile(dst, b, 0o644)
+		}
+	}
+	copyFile(proxyPath, filepath.Join(caseOutDir, "original.jpg"))
+	copyFile(renderA, filepath.Join(caseOutDir, "group_a_naive.jpg"))
+	copyFile(renderB, filepath.Join(caseOutDir, "group_b_harness.jpg"))
+
+	// Render Before|After comparison strips for both A and B
+	_, _ = cfg.Engine.RenderSandbox(ctx, engine.RenderSandboxParams{
+		WorkPath:    workPath,
+		MasksDir:    masksDir,
+		Recipe:      recA,
+		OutPath:     filepath.Join(caseOutDir, "before_after_a.jpg"),
+		CompareMode: "before_after",
+		MaxEdge:     1024,
+		Exif:        exif,
+	})
+	_, _ = cfg.Engine.RenderSandbox(ctx, engine.RenderSandboxParams{
+		WorkPath:    workPath,
+		MasksDir:    masksDir,
+		Recipe:      recB,
+		OutPath:     filepath.Join(caseOutDir, "before_after_b.jpg"),
+		CompareMode: "before_after",
+		MaxEdge:     1024,
+		Exif:        exif,
+	})
+
+	// Render 3-up Original | Group A | Group B contact sheet
+	if renderA != "" && renderB != "" {
+		_, _ = cfg.Engine.RenderContactSheet(ctx, engine.RenderContactSheetParams{
+			Items: []engine.ContactSheetItem{
+				{Index: 1, Label: "ORIGINAL", ImagePath: proxyPath},
+				{Index: 2, Label: "GROUP_A_NAIVE", ImagePath: renderA},
+				{Index: 3, Label: "GROUP_B_HARNESS", ImagePath: renderB},
+			},
+			TileSize: 512,
+			OutPath:  filepath.Join(caseOutDir, "ab_compare_sheet.jpg"),
+		})
+	}
 }
 
 func runBlindVisualJudge(ctx context.Context, cfg BenchConfig, bc BenchCase, origPath, renderA, renderB string, swapped bool, caseDir string) (string, string) {
