@@ -295,6 +295,25 @@ func cloneCurve(pts [][2]float64) [][2]float64 {
 	return out
 }
 
+// UnmarshalJSON decodes sparse or full EditRecipe v2 payloads on top of Default()
+// so omitted sections (such as identity geometry/crop from Rust RPCs) always retain valid defaults.
+func (r *EditRecipe) UnmarshalJSON(data []byte) error {
+	type editRecipeAlias EditRecipe
+	def := editRecipeAlias(Default())
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
+		*r = EditRecipe(def)
+		return nil
+	}
+	if err := json.Unmarshal(data, &def); err != nil {
+		return err
+	}
+	res := EditRecipe(def)
+	res.NormalizeAndClamp()
+	*r = res
+	return nil
+}
+
 // Parse unmarshals JSON on top of Default() so omitted fields retain identity defaults.
 func Parse(data []byte) (EditRecipe, error) {
 	r := Default()

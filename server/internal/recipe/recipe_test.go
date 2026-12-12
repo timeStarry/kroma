@@ -1,6 +1,7 @@
 package recipe
 
 import (
+	"encoding/json"
 	"math"
 	"slices"
 	"testing"
@@ -227,5 +228,25 @@ func TestComputeDiffChipsRankingAndRegion(t *testing.T) {
 	}
 	if !foundSky {
 		t.Fatalf("expected sky region chip in %+v", chips)
+	}
+}
+
+func TestSparseEditRecipeUnmarshalInsideStruct(t *testing.T) {
+	// Mirrors Rust kroma-engine solve_baseline sparse output (omitting default geometry/crop/grain/look).
+	raw := `{"recipe":{"color":{"saturation":1.0,"vibrance":-5.0},"presence":{"clarity":3.0},"tone":{"blacks":-22.0,"contrast":8.0,"exposure":-0.39},"version":2,"wb":{"mode":"custom","temp":12150.0,"tint":25.0}}}`
+	var env struct {
+		Recipe EditRecipe `json:"recipe"`
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		t.Fatalf("unmarshal sparse recipe inside struct failed: %v", err)
+	}
+	if env.Recipe.Geometry.Crop.Width != 1.0 || env.Recipe.Geometry.Crop.Height != 1.0 {
+		t.Fatalf("expected identity crop 1x1 when omitted, got %+v", env.Recipe.Geometry.Crop)
+	}
+	if env.Recipe.ColorGrading.Blending != 50.0 || env.Recipe.Look.Strength != 100.0 || env.Recipe.Grain.Size != 25.0 {
+		t.Fatalf("expected identity defaults preserved for omitted sections, got %+v", env.Recipe)
+	}
+	if env.Recipe.Tone.Exposure != -0.39 || env.Recipe.WB.Temp != 12150.0 {
+		t.Fatalf("expected explicit sparse fields decoded, got tone=%+v wb=%+v", env.Recipe.Tone, env.Recipe.WB)
 	}
 }

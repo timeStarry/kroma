@@ -288,7 +288,7 @@ func NewOpenAIClient(baseURL, apiKey string, reg *metrics.Registry) *OpenAIClien
 		apiKey:  apiKey,
 		httpClient: &http.Client{
 			Transport: tr,
-			Timeout:   60 * time.Second,
+			Timeout:   90 * time.Second,
 		},
 		metrics: reg,
 	}

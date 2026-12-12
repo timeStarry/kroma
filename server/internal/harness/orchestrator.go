@@ -811,7 +811,11 @@ func (o *Orchestrator) executeBoundedLoop(
 					"diff_chips":            cand.DiffChips,
 					"blocked_locked_fields": blocked,
 				})
+			} else {
+				o.logger.Warn("progressive reference preview evaluation failed", "run_id", run.ID, "err", cerr)
 			}
+		} else {
+			o.logger.Warn("progressive reference transfer failed", "run_id", run.ID, "err", ferr)
 		}
 	} else if decision.Route == RouteStandard && pp.BaseRecipe.IsIdentity() {
 		if baseRes, berr := o.engine.SolveBaseline(ctx, engine.SolveBaselineParams{
@@ -832,7 +836,11 @@ func (o *Orchestrator) executeBoundedLoop(
 					"diff_chips":            cand.DiffChips,
 					"blocked_locked_fields": blocked,
 				})
+			} else {
+				o.logger.Warn("progressive baseline preview evaluation failed", "run_id", run.ID, "err", cerr)
 			}
+		} else {
+			o.logger.Warn("progressive baseline solver failed", "run_id", run.ID, "err", berr)
 		}
 	}
 
@@ -921,6 +929,10 @@ func (o *Orchestrator) executeBoundedLoop(
 			if errors.Is(cerr, context.Canceled) {
 				return "cancelled", "", bestModelPassOrWarn, firstCritic, totalUsage, cerr
 			}
+			if errors.Is(cerr, context.DeadlineExceeded) && bestModelPassOrWarn != nil && isCommittableVerdict(bestModelPassOrWarn.Critic.Verdict) {
+				o.logger.Warn("llm hit wall deadline with valid candidate already ready; finalizing best candidate", "run_id", run.ID, "candidate_id", bestModelPassOrWarn.ID)
+				break
+			}
 			return "failed", "", bestModelPassOrWarn, firstCritic, totalUsage, cerr
 		}
 		llmCalls++
@@ -980,6 +992,7 @@ func (o *Orchestrator) executeBoundedLoop(
 				cand, receipt, serr := o.execSolveBaseline(ctx, run, pp, tc.Function.Arguments, scratchDir, stepCounter)
 				if serr != nil {
 					messages = append(messages, toolMsg(tc, map[string]any{"error": serr.Error()}))
+					o.emit(ctx, run.TenantID, run.ID, "tool_result", map[string]any{"tool": tc.Function.Name, "error": serr.Error()})
 				} else {
 					candidates[cand.ID] = cand
 					latestCand = cand
@@ -2324,7 +2337,7 @@ func buildSystemPrompt(route string) string {
 2. 优先使用命名语义区域（sky, skin, subject, foliage, background, highlights_zone, shadows_zone）做分层光影，注意低置信度（confidence < 0.5）区域要柔和克制。
 3. 肤色优先保护：避免让 skin 区域 OKLab 色相偏绿/偏品红或过饱和。
 4. 尊重用户 locked_fields（服务端会强制拦截任何对锁定字段的修改）。
-5. 调整完成后务必通过 propose_recipe(finalize=true) 提交候选；若需要提供 2-3 套对比方案，调用 generate_variants。`
+5. 优先单轮直出：提示词中已直接提供全部可用 Look 目录及预计算的光学基底首帧 candidate_id（若有），请直接在第 1 轮调用 propose_recipe(finalize=true) 完成整体定调与局部精修，避免先额外浪费一轮仅调用 search_looks 或重复调用 solve_baseline；若需要提供 2-3 套对比方案，直接调用 generate_variants。`
 	if route == RouteFastDelta {
 		return base + "\n当前为 Tier 0b 极速增量模式（无图像输入）：请基于当前配方和区域光学统计，直接用 propose_recipe(mode=\"delta\", finalize=true) 完成精准单维微调。"
 	}
@@ -2388,6 +2401,16 @@ func buildPrePerceiveUserPrompt(run store.AgentRun, pp *prePerceiveData, preview
 
 	if pp.TasteProfile != "" {
 		fmt.Fprintf(&sb, "\n【租户审美偏好卡】\n%s\n", pp.TasteProfile)
+	}
+
+	if len(pp.BuiltinLooks) > 0 || len(pp.CustomLooks) > 0 {
+		fmt.Fprintf(&sb, "\n【可用风格 Look 目录（可直接用于 look.look_id，无需先调用 search_looks）】\n")
+		for _, lk := range pp.BuiltinLooks {
+			fmt.Fprintf(&sb, "- %s (%s): %s\n", lk.ID, lk.Name, lk.Description)
+		}
+		for _, cl := range pp.CustomLooks {
+			fmt.Fprintf(&sb, "- custom:%s (%s): %s\n", cl.ID, cl.Name, cl.Description)
+		}
 	}
 
 	if preview != nil {

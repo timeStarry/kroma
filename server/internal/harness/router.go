@@ -30,17 +30,17 @@ type Budget struct {
 func BudgetForRoute(route string) Budget {
 	switch route {
 	case RouteRuleFast:
-		return Budget{MaxVLMVisionCalls: 0, MaxTotalLLMCalls: 0, MaxToolSteps: 1, WallTimeout: 2 * time.Second, ReserveQuotaUnits: 0}
+		return Budget{MaxVLMVisionCalls: 0, MaxTotalLLMCalls: 0, MaxToolSteps: 1, WallTimeout: 5 * time.Second, ReserveQuotaUnits: 0}
 	case RouteFastDelta:
-		return Budget{MaxVLMVisionCalls: 0, MaxTotalLLMCalls: 2, MaxToolSteps: 3, WallTimeout: 10 * time.Second, ReserveQuotaUnits: 25}
+		return Budget{MaxVLMVisionCalls: 0, MaxTotalLLMCalls: 2, MaxToolSteps: 3, WallTimeout: 35 * time.Second, ReserveQuotaUnits: 25}
 	case RouteVariants:
-		return Budget{MaxVLMVisionCalls: 1, MaxTotalLLMCalls: 2, MaxToolSteps: 3, WallTimeout: 20 * time.Second, ReserveQuotaUnits: 80}
+		return Budget{MaxVLMVisionCalls: 1, MaxTotalLLMCalls: 2, MaxToolSteps: 3, WallTimeout: 75 * time.Second, ReserveQuotaUnits: 80}
 	case RouteReference:
-		return Budget{MaxVLMVisionCalls: 2, MaxTotalLLMCalls: 4, MaxToolSteps: 7, WallTimeout: 30 * time.Second, ReserveQuotaUnits: 120}
+		return Budget{MaxVLMVisionCalls: 2, MaxTotalLLMCalls: 4, MaxToolSteps: 7, WallTimeout: 90 * time.Second, ReserveQuotaUnits: 120}
 	case RouteBatchAudit:
-		return Budget{MaxVLMVisionCalls: 1, MaxTotalLLMCalls: 2, MaxToolSteps: 4, WallTimeout: 30 * time.Second, ReserveQuotaUnits: 100}
+		return Budget{MaxVLMVisionCalls: 1, MaxTotalLLMCalls: 2, MaxToolSteps: 4, WallTimeout: 90 * time.Second, ReserveQuotaUnits: 100}
 	default: // standard
-		return Budget{MaxVLMVisionCalls: 2, MaxTotalLLMCalls: 4, MaxToolSteps: 6, WallTimeout: 25 * time.Second, ReserveQuotaUnits: 100}
+		return Budget{MaxVLMVisionCalls: 2, MaxTotalLLMCalls: 4, MaxToolSteps: 6, WallTimeout: 90 * time.Second, ReserveQuotaUnits: 100}
 	}
 }
 
