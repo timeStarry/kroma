@@ -103,3 +103,25 @@
 - **零补丁 Headless Chrome WebGL2 vs Rust CIEDE2000（18/18 PASS）**：重构 `render_linear_pipeline_owned` 后精度零退化，全 14 阶综合 Mean $\Delta E_{00} = \mathbf{0.0145}$、P95 $= \mathbf{0.0429}$、P99 $= \mathbf{0.4043}$；
 - **真实 Headless Chrome 生产模式端到端验证（`APP_ENV=production`）**：核实 `Content-Security-Policy` 响应头生效、20MP 原图流式上传、未登录拦截与 `LoginDialog` 真实提交、WebGL2 舞台渲染及顶栏配额 HUD 展示全链路 **0 CSP 违例 / 0 Console 错误 / 0 HTTP ≥ 400 错误**；
 - **三端自动化检查**：Rust `cargo fmt` + `clippy -D warnings` + **53/53** 测试通过；Go `go vet` + **12/12** 包测试通过；Web **8/8** AST/CSS 门禁（0 违例）+ **27/27** Vitest + `tsc` + `vite build` 通过。
+
+---
+
+## Round 6：高感降噪/有机颗粒物理升级、3 方案结构化修复与零输入一键精修（2026-12-12）
+
+针对真实用户使用 Nikon Z 30 ISO 2000 暮色实拍片（`DSC_6810.JPG`）反馈的「青橙色调噪点严重像劣质数码噪点」「3 方案模式输入『你看着办就行』安全中止」「缺少免输入默认自动修图选项」三大线上体验问题，完成全链路第一性根因修复：
+
+### 根因诊断与核心闭环
+1. **双端 14 阶感知域保边降噪与有机胶片颗粒升级（Rust `engine/` ↔ WebGL2 `web/`）**：
+   - **修复线性光颗粒暗部爆炸**：将 Stage 12c `value_noise_2d` 升级为三次 Hermite 平滑 + 双采样近高斯微团，并在 sRGB 感知亮度域按暗部/高光安全包络（`smoothstep(0.06, 0.32)` 与高光滚落）以亮度比施加无色偏微颗粒，根除暮色暗部线性加法导致的剧烈雪花噪点；
+   - **升级 Stage 12a 感知域双边降噪**：色度降噪扩展至半径 3（7×7 可分离加权双边）、亮度降噪升级为 3-pass à-trous（`step = 1, 2, 4`），边缘权统一迁至感知亮度域 $\sqrt{Y}$，兼顾高感天空/暗部除噪与建筑锐利边缘；
+   - **修复原分辨率真噪点测量与主动降噪门槛**：`analyze_optical_image` 改为在原片中心 1:1 裁剪区域测量真实传感器 `sigma_luma / sigma_chroma`（不再被 640px 降采样平均抹平）；`solve_baseline` 下调自动降噪触发至 `eff_iso >= 1000`；`Critic v2` 下调高感无降噪告警至 `eff_iso > 2400` 并新增「高感无降噪叠加颗粒」拦截提示；VLM System Prompt 新增第 6 条画质纯净与降噪/颗粒纪律，并过滤全零无效 `local_ops`。
+2. **结构化修复 `3 方案`（`variants`）模式**：
+   - `ToolsForRoute(RouteVariants)` 彻底移除 `propose_recipe`，仅暴露 `generate_variants` 与 `inspect_history`，从工具层杜绝 VLM 在多方案模式下误调单方案提交；
+   - 补充 `RouteVariants` 专属系统提示词与 0 视觉 Token 文本兜底重试（`MaxTotalLLMCalls: 3`, `WallTimeout: 90s`）。
+3. **零提示词默认自动修图体验**：
+   - 后端 `POST /api/v1/assets/{id}/agent/runs` 允许空 `prompt` 并按 `auto` / `variants` / `reference` / `baseline` 自动注入高质量默认目标；新增 `mode = "baseline"` 及「光学自动纠偏」Tier 0a 规则（直通 Rust `solve_baseline`，**0 LLM Token / 0 额度 / `<1s`** 含自动高感降噪）；
+   - 前端主提交按钮不再因空输入禁用，空输入时随模式切换为 **「一键精修」** / **「一键 3 方案」** / **「一键迁移」**；空对话态新增免输入快捷启动区（**「AI 一键自动精修」** + **「光学自动纠偏 · 0 额度」** + **「一键出 3 方案」**），快捷栏置顶一键精修与 0 额度光学纠偏。
+
+### Round 6 回归验收结果
+- **零补丁 Headless Chrome WebGL2 vs Rust CIEDE2000（18/18 PASS）**：新 Stage 12a 感知降噪（`C10_denoise` Mean `0.0105` / P99 `0.3744`）与新 Stage 12c 有机颗粒（`C09_usm_grain` Mean `0.0068` / P99 `0.2996`）双端严格同构，全 14 阶综合 Mean $\Delta E_{00} = \mathbf{0.0144}$、P95 $= \mathbf{0.0476}$、P99 $= \mathbf{0.4013}$；
+- **三端自动化检查**：Rust `cargo fmt` + `clippy -D warnings` + **58/58** 测试通过；Go `go vet` + **12/12** 包测试通过；Web **8/8** AST/CSS 门禁（0 违例）+ **28/28** Vitest + `tsc` + `vite build` 通过。

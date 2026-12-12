@@ -771,8 +771,53 @@ pub fn compute_effective_iso(exif_iso: Option<f64>, exposure_ev: f64, shadows: f
     base * 2.0_f64.powf(total_boost)
 }
 
-/// Unified 640px optical diagnostics on an oriented sRGB `RgbImage`.
+/// Measure true sensor luma & chroma noise sigma via 2D Haar HH1 MAD on a native 1:1
+/// centered crop (up to 768x768) directly from `src`, avoiding the 640px downsampling
+/// averaging bias that otherwise hides ISO 1600-3200 sensor grain on high-res photos.
+fn measure_native_noise_sigmas(src: &RgbImage) -> (f64, f64) {
+    let sw = src.width() as usize;
+    let sh = src.height() as usize;
+    if sw < 4 || sh < 4 {
+        return (0.0, 0.0);
+    }
+    const MAX_NATIVE_CROP: usize = 768;
+    let cw = sw.min(MAX_NATIVE_CROP);
+    let ch = sh.min(MAX_NATIVE_CROP);
+    let x0 = (sw - cw) / 2;
+    let y0 = (sh - ch) / 2;
+    let n = cw * ch;
+
+    let mut y_buf = vec![0.0_f32; n];
+    let mut cr_buf = vec![0.0_f32; n];
+    let mut cb_buf = vec![0.0_f32; n];
+    let raw = src.as_raw();
+    let row_stride = sw * 3;
+    for y in 0..ch {
+        let src_row = &raw[(y0 + y) * row_stride..];
+        let dst_off = y * cw;
+        for x in 0..cw {
+            let o = (x0 + x) * 3;
+            let rs = f32::from(src_row[o]) / 255.0;
+            let gs = f32::from(src_row[o + 1]) / 255.0;
+            let bs = f32::from(src_row[o + 2]) / 255.0;
+            let ys = 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
+            y_buf[dst_off + x] = ys;
+            cr_buf[dst_off + x] = rs - ys;
+            cb_buf[dst_off + x] = bs - ys;
+        }
+    }
+
+    let sigma_luma = haar_hh1_mad_sigma(&y_buf, cw, ch);
+    let sigma_cr = haar_hh1_mad_sigma(&cr_buf, cw, ch);
+    let sigma_cb = haar_hh1_mad_sigma(&cb_buf, cw, ch);
+    let sigma_chroma = sigma_cr.hypot(sigma_cb) * std::f64::consts::FRAC_1_SQRT_2;
+    (sigma_luma, sigma_chroma)
+}
+
+/// Unified 640px optical diagnostics (with native 1:1 crop noise estimation) on an oriented sRGB `RgbImage`.
 pub fn analyze_optical_image(src: &RgbImage, exif: &ExifInfo) -> OpticalAnalysis {
+    let (sigma_luma, sigma_chroma) = measure_native_noise_sigmas(src);
+
     let work = resize_long_edge(src, 640);
     let w = work.width() as usize;
     let h = work.height() as usize;
@@ -786,8 +831,6 @@ pub fn analyze_optical_image(src: &RgbImage, exif: &ExifInfo) -> OpticalAnalysis
 
     let mut linear_rgb = vec![0.0_f32; n * 3];
     let mut luma_plane = vec![0.0_f32; n];
-    let mut cr_plane = vec![0.0_f32; n];
-    let mut cb_plane = vec![0.0_f32; n];
 
     let mut oklab_l_hist = [0u64; 1024];
     let mut max_rgb_hist = [0u64; 256];
@@ -828,8 +871,6 @@ pub fn analyze_optical_image(src: &RgbImage, exif: &ExifInfo) -> OpticalAnalysis
             let bs = f32::from(b8) / 255.0;
             let y_srgb = 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
             luma_plane[idx] = y_srgb;
-            cr_plane[idx] = rs - y_srgb;
-            cb_plane[idx] = bs - y_srgb;
 
             let lr = eotf[r8 as usize];
             let lg = eotf[g8 as usize];
@@ -891,11 +932,6 @@ pub fn analyze_optical_image(src: &RgbImage, exif: &ExifInfo) -> OpticalAnalysis
     }
     let dark_fraction = (dark_pixels as f64) / total_f;
     let is_night_scene = percentiles.p50 < 0.26 && dark_fraction > 0.52 && percentiles.p95 < 0.78;
-
-    let sigma_luma = haar_hh1_mad_sigma(&luma_plane, w, h);
-    let sigma_cr = haar_hh1_mad_sigma(&cr_plane, w, h);
-    let sigma_cb = haar_hh1_mad_sigma(&cb_plane, w, h);
-    let sigma_chroma = sigma_cr.hypot(sigma_cb) * std::f64::consts::FRAC_1_SQRT_2;
 
     let auto_level = estimate_auto_level(&luma_plane, w, h);
 
@@ -1150,13 +1186,15 @@ pub fn solve_baseline(
     };
     let eff_iso = compute_effective_iso(exif.iso, tone.exposure, tone.shadows);
     let mut detail = DetailEdit::default();
-    if analysis.sigma_chroma > 0.008 || eff_iso > 3200.0 {
-        let nr_c = (((analysis.sigma_chroma - 0.005) / 0.022) * 50.0)
-            .max((eff_iso / 1600.0).max(1.0).log2() * 12.0)
-            .clamp(0.0, 60.0);
-        let nr_l = (((analysis.sigma_luma - 0.011) / 0.036) * 45.0)
-            .max((eff_iso / 3200.0).max(1.0).log2() * 10.0)
-            .clamp(0.0, 50.0);
+    if analysis.sigma_chroma > 0.0055 || analysis.sigma_luma > 0.009 || eff_iso >= 1000.0 {
+        let iso_c = (eff_iso / 500.0).max(1.0).log2() * 13.5;
+        let sig_c = ((analysis.sigma_chroma - 0.0040) / 0.020).max(0.0) * 52.0;
+        let nr_c = sig_c.max(iso_c).clamp(0.0, 65.0);
+
+        let iso_l = (eff_iso / 650.0).max(1.0).log2() * 11.5;
+        let sig_l = ((analysis.sigma_luma - 0.0070) / 0.030).max(0.0) * 48.0;
+        let nr_l = sig_l.max(iso_l).clamp(0.0, 55.0);
+
         detail.denoise_chroma = (nr_c * s).round();
         detail.denoise_luma = (nr_l * s).round();
         if detail.denoise_luma >= 4.0 || detail.denoise_chroma >= 4.0 {
@@ -1226,6 +1264,70 @@ mod tests {
             analysis.auto_wb.temp > 5700.0,
             "Expected warmer WB temp (>5700K) to neutralize cool cast, got {}",
             analysis.auto_wb.temp
+        );
+    }
+
+    #[test]
+    fn analyze_preserves_native_noise_sigma_on_large_image() {
+        use crate::pipeline::pcg_hash_2d;
+        // Build a 2048x1366 noisy twilight image: downsampling to 640px averages >10 pixels
+        // and collapses HH1 sigma, whereas native 1:1 768x768 crop preserves true sensor noise.
+        let img = RgbImage::from_fn(2048, 1366, |x, y| {
+            let nl = (pcg_hash_2d(x, y, 7) - 0.5) * 24.0;
+            let nr = (pcg_hash_2d(x, y, 13) - 0.5) * 18.0;
+            let nb = (pcg_hash_2d(x, y, 19) - 0.5) * 18.0;
+            let r = (48.0 + nl + nr).clamp(0.0, 255.0) as u8;
+            let g = (48.0 + nl).clamp(0.0, 255.0) as u8;
+            let b = (56.0 + nl + nb).clamp(0.0, 255.0) as u8;
+            Rgb([r, g, b])
+        });
+        let analysis = analyze_optical_image(&img, &ExifInfo::default());
+        assert!(
+            analysis.sigma_luma > 0.020,
+            "Native-crop sigma_luma should reflect un-averaged noise (> 0.020), got {}",
+            analysis.sigma_luma
+        );
+        assert!(
+            analysis.sigma_chroma > 0.012,
+            "Native-crop sigma_chroma should reflect un-averaged color noise (> 0.012), got {}",
+            analysis.sigma_chroma
+        );
+
+        // Contrast against 640px downsampled image to confirm downsampling would have collapsed sigma
+        let small = resize_long_edge(&img, 640);
+        let small_analysis = analyze_optical_image(&small, &ExifInfo::default());
+        assert!(
+            analysis.sigma_luma > small_analysis.sigma_luma * 2.0,
+            "Native noise sigma ({}) should be >2x downsampled sigma ({})",
+            analysis.sigma_luma,
+            small_analysis.sigma_luma
+        );
+    }
+
+    #[test]
+    fn solve_baseline_enables_auto_denoise_on_iso_2000_twilight_scene() {
+        let twilight = RgbImage::from_pixel(160, 120, Rgb([26, 32, 44]));
+        let exif = ExifInfo {
+            iso: Some(2000.0),
+            ..ExifInfo::default()
+        };
+        let sol = solve_baseline(&twilight, &exif, Some("natural"), 100.0);
+        assert!(
+            sol.recipe.detail.denoise_chroma >= 22.0 && sol.recipe.detail.denoise_chroma <= 45.0,
+            "Expected responsive chroma denoise on ISO 2000 twilight, got {}",
+            sol.recipe.detail.denoise_chroma
+        );
+        assert!(
+            sol.recipe.detail.denoise_luma >= 14.0 && sol.recipe.detail.denoise_luma <= 35.0,
+            "Expected responsive luma denoise on ISO 2000 twilight, got {}",
+            sol.recipe.detail.denoise_luma
+        );
+        assert!(
+            sol.applied_actions
+                .iter()
+                .any(|a| a.starts_with("auto_denoise(")),
+            "Expected auto_denoise action in {:?}",
+            sol.applied_actions
         );
     }
 }

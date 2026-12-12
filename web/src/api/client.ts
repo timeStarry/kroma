@@ -222,7 +222,35 @@ export interface ExportAssetParams {
   recipe?: EditRecipe;
 }
 
-export type AgentRunMode = "auto" | "standard" | "variants" | "reference";
+export type AgentRunMode = "auto" | "standard" | "variants" | "reference" | "baseline";
+
+/**
+ * Pure helper mapping empty/zero-prompt submissions to a clear user-facing action bubble.
+ */
+export function formatZeroPromptUserLabel(prompt: string, mode: AgentRunMode): string {
+  const trimmed = prompt.trim();
+  if (trimmed) return trimmed;
+  if (mode === "variants") return "一键生成 3 套调色方案";
+  if (mode === "reference") return "一键迁移参考风格";
+  if (mode === "baseline") return "光学自动纠偏（0 额度）";
+  return "AI 一键自动精修";
+}
+
+/**
+ * Pure helper computing the dynamic primary CTA label for the Agent composer.
+ */
+export function resolveAutoCtaLabel(
+  prompt: string,
+  mode: AgentRunMode,
+  hasRefImage = false,
+): string {
+  if (prompt.trim().length > 0) return "执行";
+  const effectiveMode: AgentRunMode = hasRefImage && mode === "auto" ? "reference" : mode;
+  if (effectiveMode === "variants") return "一键 3 方案";
+  if (effectiveMode === "reference") return "一键迁移";
+  if (effectiveMode === "baseline") return "光学纠偏";
+  return "一键精修";
+}
 
 export type AgentSseEventType =
   | "route"

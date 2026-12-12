@@ -1463,6 +1463,26 @@ button:disabled {
   color: var(--kr-text-tertiary);
 }
 
+.kr-quickstart-deck {
+  width: 100%;
+  margin-top: var(--kr-space-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kr-quickstart-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.kr-quickstart-row .kr-control-btn {
+  width: 100%;
+  padding: 0 6px;
+  font-size: 12px;
+}
+
 .kr-user-bubble {
   align-self: flex-end;
   padding: 8px 10px;

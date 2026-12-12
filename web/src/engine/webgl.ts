@@ -819,7 +819,7 @@ void main() {
 }
 `;
 
-// ---- Stage 12a-1: Separable YCrCb Bilateral Chroma Denoise (matches pipeline.rs:1260-1339) ----
+// ---- Stage 12a-1: Separable YCrCb Perceptual Bilateral Chroma Denoise (r=3, sqrt(Y) guide) ----
 const CHROMA_DENOISE_H_FS = `${GLSL_HEADER}
 ${GLSL_COMMON}
 
@@ -831,26 +831,30 @@ in vec2 v_uv;
 out vec4 fragColor;
 
 void main() {
+  const float SW[4] = float[4](1.0, 0.85, 0.60, 0.35);
   vec3 c = texture(u_tex, v_uv).rgb;
-  float yc = luma709(c);
-  float sigma_y = 0.04 + 0.14 * u_strength;
-  float inv_2s2 = 1.0 / (2.0 * sigma_y * sigma_y);
+  float yc = max(luma709(c), 0.0);
+  float pc = sqrt(yc);
+  float sigma_p = 0.045 + 0.140 * u_strength;
+  float inv_2s2 = 1.0 / (2.0 * sigma_p * sigma_p);
 
   float wsum = 0.0;
   float cr_acc = 0.0;
   float cb_acc = 0.0;
-  for (int dx = -2; dx <= 2; dx++) {
+  for (int dx = -3; dx <= 3; dx++) {
     vec2 uv = clamp(v_uv + vec2(float(dx) * u_texel_size.x, 0.0), vec2(0.0), vec2(1.0));
     vec3 sc = texture(u_tex, uv).rgb;
-    float sy = luma709(sc);
-    float dy = sy - yc;
-    float w = exp(-dy * dy * inv_2s2);
+    float sy = max(luma709(sc), 0.0);
+    float ps = sqrt(sy);
+    float dp = ps - pc;
+    float sw = SW[abs(dx)];
+    float w = sw * exp(-dp * dp * inv_2s2);
     wsum += w;
     cr_acc += (sc.r - sy) * w;
     cb_acc += (sc.b - sy) * w;
   }
   float inv = 1.0 / max(wsum, 1e-6);
-  fragColor = vec4(yc, cr_acc * inv, cb_acc * inv, 1.0);
+  fragColor = vec4(pc, cr_acc * inv, cb_acc * inv, 1.0);
 }
 `;
 
@@ -858,7 +862,7 @@ const CHROMA_DENOISE_V_FS = `${GLSL_HEADER}
 ${GLSL_COMMON}
 
 uniform sampler2D u_orig;
-uniform sampler2D u_tmp; // (yc, cr_tmp, cb_tmp)
+uniform sampler2D u_tmp; // (pc, cr_tmp, cb_tmp)
 uniform vec2 u_texel_size;
 uniform float u_strength;
 
@@ -866,22 +870,25 @@ in vec2 v_uv;
 out vec4 fragColor;
 
 void main() {
+  const float SW[4] = float[4](1.0, 0.85, 0.60, 0.35);
   vec3 orig = texture(u_orig, v_uv).rgb;
-  float yc = luma709(orig);
+  float yc = max(luma709(orig), 0.0);
+  float pc = sqrt(yc);
   float cr_orig = orig.r - yc;
   float cb_orig = orig.b - yc;
 
-  float sigma_y = 0.04 + 0.14 * u_strength;
-  float inv_2s2 = 1.0 / (2.0 * sigma_y * sigma_y);
+  float sigma_p = 0.045 + 0.140 * u_strength;
+  float inv_2s2 = 1.0 / (2.0 * sigma_p * sigma_p);
 
   float wsum = 0.0;
   float cr_acc = 0.0;
   float cb_acc = 0.0;
-  for (int dy_i = -2; dy_i <= 2; dy_i++) {
+  for (int dy_i = -3; dy_i <= 3; dy_i++) {
     vec2 uv = clamp(v_uv + vec2(0.0, float(dy_i) * u_texel_size.y), vec2(0.0), vec2(1.0));
     vec3 t = texture(u_tmp, uv).rgb;
-    float dy = t.x - yc;
-    float w = exp(-dy * dy * inv_2s2);
+    float dp = t.x - pc;
+    float sw = SW[abs(dy_i)];
+    float w = sw * exp(-dp * dp * inv_2s2);
     wsum += w;
     cr_acc += t.y * w;
     cb_acc += t.z * w;
@@ -896,8 +903,8 @@ void main() {
 }
 `;
 
-// ---- Stage 12a-2: 2-Pass A-Trous Bilateral Luma Denoise (matches pipeline.rs:1341-1394) ----
-const LUMA_DENOISE_STEP1_FS = `${GLSL_HEADER}
+// ---- Stage 12a-2: 3-Pass A-Trous (step = 1, 2, 4) Perceptual Bilateral Luma Denoise ----
+const LUMA_DENOISE_INIT_FS = `${GLSL_HEADER}
 ${GLSL_COMMON}
 
 uniform sampler2D u_tex;
@@ -909,8 +916,8 @@ out vec4 fragColor;
 
 void main() {
   vec3 c = texture(u_tex, v_uv).rgb;
-  float yc = max(luma709(c), 0.0);
-  float sigma = 0.014 + 0.080 * u_strength;
+  float pc = sqrt(max(luma709(c), 0.0));
+  float sigma = 0.024 + 0.092 * u_strength;
   float inv_2s2 = 1.0 / max(2.0 * sigma * sigma, 1e-7);
 
   float wsum = 0.0;
@@ -920,23 +927,59 @@ void main() {
     for (int ox = -1; ox <= 1; ox++) {
       float wx = (ox == 0) ? 0.5 : 0.25;
       vec2 uv = clamp(v_uv + vec2(float(ox), float(oy)) * u_texel_size, vec2(0.0), vec2(1.0));
-      float v = max(luma709(texture(u_tex, uv).rgb), 0.0);
-      float diff = v - yc;
+      float v = sqrt(max(luma709(texture(u_tex, uv).rgb), 0.0));
+      float diff = v - pc;
       float w = wx * wy * exp(-diff * diff * inv_2s2);
       wsum += w;
       acc += v * w;
     }
   }
-  float y_step1 = acc / max(wsum, 1e-6);
-  // Preserve exact original RGB in .rgb and carry step-1 filtered luma in .a!
-  fragColor = vec4(c, y_step1);
+  float p_step1 = acc / max(wsum, 1e-6);
+  // Preserve exact original RGB in .rgb and carry step-1 perceptual luma in .a!
+  fragColor = vec4(c, p_step1);
 }
 `;
 
-const LUMA_DENOISE_STEP2_FS = `${GLSL_HEADER}
+const LUMA_DENOISE_STEP_FS = `${GLSL_HEADER}
 ${GLSL_COMMON}
 
-uniform sampler2D u_tex; // .rgb = orig RGB, .a = y_step1
+uniform sampler2D u_tex; // .rgb = orig RGB, .a = p_in
+uniform vec2 u_texel_size;
+uniform float u_strength;
+uniform float u_step;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+void main() {
+  vec4 center = texture(u_tex, v_uv);
+  float pc = center.a;
+  float sigma = 0.024 + 0.092 * u_strength;
+  float inv_2s2 = 1.0 / max(2.0 * sigma * sigma, 1e-7);
+
+  float wsum = 0.0;
+  float acc = 0.0;
+  for (int oy = -1; oy <= 1; oy++) {
+    float wy = (oy == 0) ? 0.5 : 0.25;
+    for (int ox = -1; ox <= 1; ox++) {
+      float wx = (ox == 0) ? 0.5 : 0.25;
+      vec2 uv = clamp(v_uv + vec2(float(ox), float(oy)) * u_step * u_texel_size, vec2(0.0), vec2(1.0));
+      float v = texture(u_tex, uv).a;
+      float diff = v - pc;
+      float w = wx * wy * exp(-diff * diff * inv_2s2);
+      wsum += w;
+      acc += v * w;
+    }
+  }
+  float p_next = acc / max(wsum, 1e-6);
+  fragColor = vec4(center.rgb, p_next);
+}
+`;
+
+const LUMA_DENOISE_FINAL_FS = `${GLSL_HEADER}
+${GLSL_COMMON}
+
+uniform sampler2D u_tex; // .rgb = orig RGB, .a = p_step2
 uniform vec2 u_texel_size;
 uniform float u_strength;
 
@@ -951,8 +994,8 @@ void main() {
     fragColor = vec4(orig, 1.0);
     return;
   }
-  float yc = center.a;
-  float sigma = 0.014 + 0.080 * u_strength;
+  float pc = center.a;
+  float sigma = 0.024 + 0.092 * u_strength;
   float inv_2s2 = 1.0 / max(2.0 * sigma * sigma, 1e-7);
 
   float wsum = 0.0;
@@ -961,16 +1004,17 @@ void main() {
     float wy = (oy == 0) ? 0.5 : 0.25;
     for (int ox = -1; ox <= 1; ox++) {
       float wx = (ox == 0) ? 0.5 : 0.25;
-      vec2 uv = clamp(v_uv + vec2(float(ox * 2), float(oy * 2)) * u_texel_size, vec2(0.0), vec2(1.0));
+      vec2 uv = clamp(v_uv + vec2(float(ox) * 4.0, float(oy) * 4.0) * u_texel_size, vec2(0.0), vec2(1.0));
       float v = texture(u_tex, uv).a;
-      float diff = v - yc;
+      float diff = v - pc;
       float w = wx * wy * exp(-diff * diff * inv_2s2);
       wsum += w;
       acc += v * w;
     }
   }
-  float y_step2 = acc / max(wsum, 1e-6);
-  float target_y = mix(orig_y, y_step2, u_strength);
+  float p_final = acc / max(wsum, 1e-6);
+  float y_denoised = p_final * p_final;
+  float target_y = mix(orig_y, y_denoised, u_strength);
   float ratio = clamp(target_y / orig_y, 0.25, 4.0);
   fragColor = vec4(max(orig * ratio, vec3(0.0)), 1.0);
 }
@@ -1009,15 +1053,17 @@ float value_noise_2d(float gx, float gy, uint seed) {
   uint iy = uint(int(fy_fl));
   float tx = gx - fx_fl;
   float ty = gy - fy_fl;
+  float sx = tx * tx * (3.0 - 2.0 * tx);
+  float sy = ty * ty * (3.0 - 2.0 * ty);
 
   float h00 = pcg_hash_2d(ix, iy, seed);
   float h10 = pcg_hash_2d(ix + 1u, iy, seed);
   float h01 = pcg_hash_2d(ix, iy + 1u, seed);
   float h11 = pcg_hash_2d(ix + 1u, iy + 1u, seed);
 
-  float top = h00 + (h10 - h00) * tx;
-  float bot = h01 + (h11 - h01) * tx;
-  return (top + (bot - top) * ty) - 0.5;
+  float top = h00 + (h10 - h00) * sx;
+  float bot = h01 + (h11 - h01) * sx;
+  return (top + (bot - top) * sy) - 0.5;
 }
 
 float soft_rolloff_ch(float x) {
@@ -1055,22 +1101,30 @@ void main() {
     c = max(c + vec3(delta), vec3(0.0));
   }
 
-  // Stage 12c: PCG32 uint hash Organic Film Grain matching eval_film_grain_noise in pipeline.rs
+  // Stage 12c: Perceptual Organic Film Grain (sRGB luminance-ratio + shadow/highlight bell roll-off)
   if (u_grain_amount > 1e-4) {
     vec2 uv_top = vec2(v_uv.x, 1.0 - v_uv.y);
     float grid = 2048.0 / max(u_grain_size * 0.08, 1.0);
-    float sx = u_aspect >= 1.0 ? grid : (grid * u_aspect);
-    float sy = u_aspect >= 1.0 ? (grid / max(u_aspect, 1e-4)) : grid;
-    float gx = uv_top.x * sx;
-    float gy = uv_top.y * sy;
+    float gsx = u_aspect >= 1.0 ? grid : (grid * u_aspect);
+    float gsy = u_aspect >= 1.0 ? (grid / max(u_aspect, 1e-4)) : grid;
+    float gx = uv_top.x * gsx;
+    float gy = uv_top.y * gsy;
     float r_f = clamp(u_grain_roughness / 100.0, 0.0, 1.0);
-    float n1 = value_noise_2d(gx, gy, 1u) * 2.0;
-    float n2 = value_noise_2d(gx * 2.13 + 17.3, gy * 2.13 + 31.7, 2u) * 2.0;
+    float n1 = (value_noise_2d(gx, gy, 1u) + value_noise_2d(gx + 37.1, gy + 59.3, 3u)) * 1.41421356;
+    float n2 = (value_noise_2d(gx * 2.13 + 17.3, gy * 2.13 + 31.7, 2u) + value_noise_2d(gx * 2.13 + 83.7, gy * 2.13 + 19.1, 4u)) * 1.41421356;
     float n = n1 * (1.0 - 0.45 * r_f) + n2 * (0.45 * r_f);
-    float p = pow(clamp(luma709(c), 0.0, 1.0), 0.45);
-    float bell = clamp(4.0 * p * (1.0 - p), 0.0, 1.0);
-    float delta = n * (u_grain_amount / 100.0) * 0.14 * bell;
-    c = max(c + vec3(delta), vec3(0.0));
+    float orig_y = max(luma709(c), 0.0);
+    float y_srgb = srgb_oetf_ch(clamp(orig_y, 0.0, 1.0));
+    float bell = smoothstep(0.06, 0.32, y_srgb) * (1.0 - smoothstep(0.68, 0.96, y_srgb));
+    float delta_srgb = n * (u_grain_amount / 100.0) * 0.068 * bell;
+    float new_y_srgb = clamp(y_srgb + delta_srgb, 0.0, 1.0);
+    float new_y_lin = srgb_eotf_ch(new_y_srgb);
+    if (orig_y > 1e-5) {
+      float ratio = clamp(new_y_lin / orig_y, 0.25, 4.0);
+      c = max(c * ratio, vec3(0.0));
+    } else {
+      c = max(c + vec3(new_y_lin - orig_y), vec3(0.0));
+    }
   }
 
   // Stage 13: C1 Soft Highlight Roll-off
@@ -1228,8 +1282,9 @@ export class DarkroomWebGLEngine {
   private readonly progPass4: WebGLProgram;
   private readonly progChromaH: WebGLProgram;
   private readonly progChromaV: WebGLProgram;
-  private readonly progLuma1: WebGLProgram;
-  private readonly progLuma2: WebGLProgram;
+  private readonly progLumaInit: WebGLProgram;
+  private readonly progLumaStep: WebGLProgram;
+  private readonly progLumaFinal: WebGLProgram;
   private readonly progPass5: WebGLProgram;
   private readonly progDisplay: WebGLProgram;
   private readonly progBlit: WebGLProgram;
@@ -1329,8 +1384,9 @@ export class DarkroomWebGLEngine {
     this.progPass4 = this.compileProgram(FULLSCREEN_VS, PASS4_LOCAL_LUT_FS, "Pass4LocalLut");
     this.progChromaH = this.compileProgram(FULLSCREEN_VS, CHROMA_DENOISE_H_FS, "ChromaDenoiseH");
     this.progChromaV = this.compileProgram(FULLSCREEN_VS, CHROMA_DENOISE_V_FS, "ChromaDenoiseV");
-    this.progLuma1 = this.compileProgram(FULLSCREEN_VS, LUMA_DENOISE_STEP1_FS, "LumaDenoise1");
-    this.progLuma2 = this.compileProgram(FULLSCREEN_VS, LUMA_DENOISE_STEP2_FS, "LumaDenoise2");
+    this.progLumaInit = this.compileProgram(FULLSCREEN_VS, LUMA_DENOISE_INIT_FS, "LumaDenoiseInit");
+    this.progLumaStep = this.compileProgram(FULLSCREEN_VS, LUMA_DENOISE_STEP_FS, "LumaDenoiseStep");
+    this.progLumaFinal = this.compileProgram(FULLSCREEN_VS, LUMA_DENOISE_FINAL_FS, "LumaDenoiseFinal");
     this.progPass5 = this.compileProgram(FULLSCREEN_VS, PASS5_DETAIL_FINAL_FS, "Pass5Detail");
     this.progDisplay = this.compileProgram(FULLSCREEN_VS, DISPLAY_FS, "Display");
     this.progBlit = this.compileProgram(FULLSCREEN_VS, BLIT_FS, "Blit");
@@ -1977,28 +2033,40 @@ export class DarkroomWebGLEngine {
 
     const lumaNr = recipe.detail.denoise_luma / 100;
     if (lumaNr > 1e-4 && w >= 3 && h >= 3) {
-      // Step 1 (a-trous step=1): curFbo -> fB
+      // Pass 1 (a-trous step=1): curFbo (fA or fC) -> fB
       gl.bindFramebuffer(gl.FRAMEBUFFER, fB.fbo);
       gl.viewport(0, 0, w, h);
-      gl.useProgram(this.progLuma1);
+      gl.useProgram(this.progLumaInit);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, curFbo.tex);
-      gl.uniform1i(gl.getUniformLocation(this.progLuma1, "u_tex"), 0);
-      gl.uniform2f(gl.getUniformLocation(this.progLuma1, "u_texel_size"), 1.0 / w, 1.0 / h);
-      gl.uniform1f(gl.getUniformLocation(this.progLuma1, "u_strength"), lumaNr);
+      gl.uniform1i(gl.getUniformLocation(this.progLumaInit, "u_tex"), 0);
+      gl.uniform2f(gl.getUniformLocation(this.progLumaInit, "u_texel_size"), 1.0 / w, 1.0 / h);
+      gl.uniform1f(gl.getUniformLocation(this.progLumaInit, "u_strength"), lumaNr);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      // Step 2 (a-trous step=2): fB -> fA
+      // Pass 2 (a-trous step=2): fB -> fA
       gl.bindFramebuffer(gl.FRAMEBUFFER, fA.fbo);
       gl.viewport(0, 0, w, h);
-      gl.useProgram(this.progLuma2);
+      gl.useProgram(this.progLumaStep);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, fB.tex);
-      gl.uniform1i(gl.getUniformLocation(this.progLuma2, "u_tex"), 0);
-      gl.uniform2f(gl.getUniformLocation(this.progLuma2, "u_texel_size"), 1.0 / w, 1.0 / h);
-      gl.uniform1f(gl.getUniformLocation(this.progLuma2, "u_strength"), lumaNr);
+      gl.uniform1i(gl.getUniformLocation(this.progLumaStep, "u_tex"), 0);
+      gl.uniform2f(gl.getUniformLocation(this.progLumaStep, "u_texel_size"), 1.0 / w, 1.0 / h);
+      gl.uniform1f(gl.getUniformLocation(this.progLumaStep, "u_strength"), lumaNr);
+      gl.uniform1f(gl.getUniformLocation(this.progLumaStep, "u_step"), 2.0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      curFbo = fA;
+
+      // Pass 3 (a-trous step=4): fA -> fB
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fB.fbo);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.progLumaFinal);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, fA.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progLumaFinal, "u_tex"), 0);
+      gl.uniform2f(gl.getUniformLocation(this.progLumaFinal, "u_texel_size"), 1.0 / w, 1.0 / h);
+      gl.uniform1f(gl.getUniformLocation(this.progLumaFinal, "u_strength"), lumaNr);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      curFbo = fB;
     }
 
     // ---- Pass 5: Stage 12b Post-Denoise USM + Grain + Stage 13 Roll-off + Stage 14 sRGB ----
@@ -2362,8 +2430,9 @@ export class DarkroomWebGLEngine {
     gl.deleteProgram(this.progPass4);
     gl.deleteProgram(this.progChromaH);
     gl.deleteProgram(this.progChromaV);
-    gl.deleteProgram(this.progLuma1);
-    gl.deleteProgram(this.progLuma2);
+    gl.deleteProgram(this.progLumaInit);
+    gl.deleteProgram(this.progLumaStep);
+    gl.deleteProgram(this.progLumaFinal);
     gl.deleteProgram(this.progPass5);
     gl.deleteProgram(this.progDisplay);
     gl.deleteProgram(this.progBlit);

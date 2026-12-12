@@ -111,11 +111,56 @@ export function runLocalDeterministicAgent(
     };
   }
 
-  // Deterministic edits
   let next = cloneRecipe(baseRecipe);
   let summary = "";
 
-  if (/复位|重置|还原原片|清零/.test(q)) {
+  // Zero-quota optical baseline auto-correction
+  if (mode === "baseline" || /光学自动纠偏|自动纠偏/.test(q)) {
+    next.tone.highlights = Math.max(-100, next.tone.highlights - 18);
+    next.tone.shadows = Math.min(100, next.tone.shadows + 24);
+    next.tone.contrast = Math.min(100, next.tone.contrast + 6);
+    next.presence.clarity = Math.min(100, next.presence.clarity + 8);
+    next.detail.denoise_luma = Math.max(next.detail.denoise_luma, 18);
+    next.detail.denoise_chroma = Math.max(next.detail.denoise_chroma, 24);
+    const canonical = canonicalizeRecipe(next);
+    const { recipe: guarded, blocked } = enforceFieldLocks(baseRecipe, canonical, lockedFields);
+    return {
+      routeTier: "tier_0a",
+      summary: "已完成光学自动纠偏：动态范围平衡、微反差增强与温和降噪（0 额度）。",
+      recipe: guarded,
+      blockedLockedFields: blocked,
+      critic: null,
+      diffChips: diffRecipes(baseRecipe, guarded, BUILTIN_LOOKS),
+      toolSteps: [
+        { name: "PRE_PERCEIVE", detail: "计算曝光/白平衡/暗部噪声统计基线", ms: 10 },
+        {
+          name: "auto_baseline",
+          detail:
+            blocked.length > 0
+              ? `已执行光学基线纠偏并保留锁定模块 (${blocked.join(", ")})`
+              : "已应用 0 额度光学动态范围纠偏与温和降噪",
+          ms: 14,
+        },
+      ],
+    };
+  }
+
+  // Deterministic edits
+  if (!q) {
+    // Zero-prompt one-click auto-enhance
+    next.tone.exposure += 0.12;
+    next.tone.highlights -= 20;
+    next.tone.shadows += 24;
+    next.tone.contrast += 8;
+    next.presence.clarity += 10;
+    next.color.vibrance += 10;
+    next.detail.denoise_luma = Math.max(next.detail.denoise_luma, 16);
+    next.detail.denoise_chroma = Math.max(next.detail.denoise_chroma, 22);
+    if (!next.look.look_id) {
+      next.look = { look_id: "editorial_clean", strength: 64 };
+    }
+    summary = "已完成一键自动精修：动态范围平衡、通透对比与温和降噪。";
+  } else if (/复位|重置|还原原片|清零/.test(q)) {
     next = createDefaultRecipe();
     summary = "已复位为默认原片参数。";
   } else {
@@ -196,7 +241,6 @@ export function runLocalDeterministicAgent(
       applied.push("应用富士经典负片");
     } else if (/富士|胶片|classic\s*chrome/.test(lower)) {
       next.look = { look_id: "fuji_classic_chrome", strength: 84 };
-      next.grain.amount = Math.max(next.grain.amount, 18);
       applied.push("应用富士经典正片");
     } else if (/portra|柯达人像|人像/.test(lower)) {
       next.look = { look_id: "kodak_portra_400", strength: 84 };

@@ -10,7 +10,13 @@
  * - IME composition-safe Enter handling (`!e.isComposing`)
  */
 import { createEffect, createSignal, For, Show } from "solid-js";
-import type { AgentRunMode, CriticReport, QuotaStatus, VariantCandidate } from "../api/client";
+import {
+  resolveAutoCtaLabel,
+  type AgentRunMode,
+  type CriticReport,
+  type QuotaStatus,
+  type VariantCandidate,
+} from "../api/client";
 import {
   formatLockLabel,
   type DiffChip,
@@ -115,11 +121,13 @@ export interface AgentPanelProps {
 }
 
 const QUICK_INTENTS: { label: string; prompt: string; mode: AgentRunMode }[] = [
+  { label: "一键精修", prompt: "", mode: "auto" },
+  { label: "光学纠偏 (0额度)", prompt: "光学自动纠偏", mode: "baseline" },
   { label: "通透杂志感", prompt: "调整为商业杂志通透干净风格，保留高光细节", mode: "auto" },
-  { label: "富士胶片", prompt: "富士经典正片胶片风格，适度颗粒", mode: "auto" },
+  { label: "富士胶片", prompt: "富士经典正片胶片风格，干净通透", mode: "auto" },
   { label: "天空压暗", prompt: "天空压暗拉出云层层次，主体保持通透", mode: "auto" },
   { label: "去黄保肤", prompt: "去掉画面泛黄，保持人像肤色自然红润", mode: "auto" },
-  { label: "生成 3 方案", prompt: "根据当前画面生成 3 套不同情绪的调色方案", mode: "variants" },
+  { label: "一键 3 方案", prompt: "", mode: "variants" },
 ];
 
 function VariantThumb2D(props: {
@@ -177,9 +185,18 @@ export function AgentPanel(props: AgentPanelProps) {
     });
   };
 
+  const canSubmitComposer = () =>
+    props.hasActiveAsset &&
+    !props.isRunning &&
+    !props.refImage?.uploading &&
+    !(mode() === "reference" && !props.refImage);
+
+  const primaryCtaLabel = () =>
+    resolveAutoCtaLabel(input(), mode(), Boolean(props.refImage));
+
   const handleSend = () => {
+    if (!canSubmitComposer()) return;
     const text = input().trim();
-    if (!text || props.isRunning || !props.hasActiveAsset || props.refImage?.uploading) return;
     const effectiveMode: AgentRunMode = props.refImage && mode() === "auto" ? "reference" : mode();
     props.onSubmitPrompt(text, effectiveMode);
     setInput("");
@@ -222,8 +239,40 @@ export function AgentPanel(props: AgentPanelProps) {
               <SparkleIcon size={18} />
               <div class="kr-agent-empty-title">暗房调色 Agent 就绪</div>
               <p class="kr-agent-empty-desc">
-                支持单维量化指令、语义区域精修、参考图高保真迁移与 3 方案盲选对比。全部参数完全透明可逆。
+                无需输入提示词即可一键自动精修，也支持语义区域精修、参考图迁移与 3 方案盲选。全部参数透明可逆。
               </p>
+              <Show when={props.hasActiveAsset}>
+                <div class="kr-quickstart-deck">
+                  <button
+                    type="button"
+                    class="kr-primary-btn kr-btn-full"
+                    disabled={props.isRunning}
+                    onClick={() => props.onSubmitPrompt("", "auto")}
+                  >
+                    <SparkleIcon size={14} />
+                    <span>AI 一键自动精修</span>
+                  </button>
+                  <div class="kr-quickstart-row">
+                    <button
+                      type="button"
+                      class="kr-control-btn"
+                      disabled={props.isRunning}
+                      onClick={() => props.onSubmitPrompt("光学自动纠偏", "baseline")}
+                      title="仅使用确定性光学分析平衡曝光、白平衡与高 ISO 降噪，不消耗云端额度"
+                    >
+                      <span>光学自动纠偏 · 0 额度</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="kr-control-btn"
+                      disabled={props.isRunning}
+                      onClick={() => props.onSubmitPrompt("", "variants")}
+                    >
+                      <span>一键出 3 方案</span>
+                    </button>
+                  </div>
+                </div>
+              </Show>
             </div>
           }
         >
@@ -315,7 +364,13 @@ export function AgentPanel(props: AgentPanelProps) {
                     </Show>
 
                     {/* Retry Action on Failed / Safe-Aborted Turns */}
-                    <Show when={(turn.isError || turn.isSafeAbort) && !turn.isQuotaError && turn.sourcePrompt}>
+                    <Show
+                      when={
+                        (turn.isError || turn.isSafeAbort) &&
+                        !turn.isQuotaError &&
+                        turn.sourcePrompt !== undefined
+                      }
+                    >
                       <div class="kr-retry-row">
                         <button
                           type="button"
@@ -654,7 +709,7 @@ export function AgentPanel(props: AgentPanelProps) {
             disabled={!props.hasActiveAsset}
             placeholder={
               props.hasActiveAsset
-                ? "描述调色意图，例如：天空压暗、去黄保肤、富士负片感…"
+                ? "可直接点「一键精修」免输入自动调色，或输入具体要求（如：天空压暗、去黄保肤、电影质感）…"
                 : "请先导入照片或点击中央样片开始调色…"
             }
             value={input()}
@@ -722,11 +777,16 @@ export function AgentPanel(props: AgentPanelProps) {
                 <button
                   type="button"
                   class="kr-primary-btn kr-btn-sm"
-                  disabled={!props.hasActiveAsset || !input().trim() || Boolean(props.refImage?.uploading)}
+                  disabled={!canSubmitComposer()}
                   onClick={handleSend}
                 >
-                  <SendIcon size={13} />
-                  <span>执行</span>
+                  <Show
+                    when={input().trim().length > 0}
+                    fallback={<SparkleIcon size={13} />}
+                  >
+                    <SendIcon size={13} />
+                  </Show>
+                  <span>{primaryCtaLabel()}</span>
                 </button>
               }
             >

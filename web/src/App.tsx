@@ -5,6 +5,7 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
 import {
   ApiError,
+  formatZeroPromptUserLabel,
   KromaApiClient,
   normalizeCritic,
   normalizeQuota,
@@ -101,8 +102,11 @@ function writeStoredTaste(
   }
 }
 
-function formatRouteLabel(route?: string, tier?: string): string {
+function formatRouteLabel(route?: string, tier?: string, mode?: AgentRunMode): string {
   const key = (route || tier || "").toLowerCase();
+  if (key.includes("auto_baseline") || key.includes("baseline") || (mode === "baseline" && key.includes("rule_fast"))) {
+    return "Tier 0a · 光学自动纠偏 (0 额度)";
+  }
   if (key.includes("rule_fast") || key === "tier_0a") return "Tier 0a · 规则直通 (0 额度)";
   if (key.includes("fast_delta") || key === "tier_0b") return "Tier 0b · 极速微调";
   if (key.includes("reference")) return "Tier 1 · 参考迁移";
@@ -1410,11 +1414,13 @@ export function App() {
       return;
     }
 
+    const cleanPrompt = prompt.trim();
+    const displayUserText = formatZeroPromptUserLabel(cleanPrompt, mode);
     const userTurn: AgentTurn = {
       id: `turn_u_${Date.now().toString(36)}`,
       assetId: asset.id,
       role: "user",
-      text: prompt,
+      text: displayUserText,
       mode,
       refThumbUrl: refImage()?.thumbUrl ?? null,
     };
@@ -1437,7 +1443,7 @@ export function App() {
         id: assistantId,
         assetId: asset.id,
         role: "assistant",
-        sourcePrompt: prompt,
+        sourcePrompt: cleanPrompt,
         mode,
         text: "正在分析光学特征并规划参数…",
         routeLabel: "连接中",
@@ -1453,7 +1459,7 @@ export function App() {
 
       try {
         const started = await api.startAgentRun(asset.id, {
-          prompt,
+          prompt: cleanPrompt,
           mode,
           base_revision_id: syncedHeadId,
           ref_asset_id: refImage()?.assetId ?? null,
@@ -1463,7 +1469,7 @@ export function App() {
         if (started.route || started.tier) {
           patchTurn((t) => ({
             ...t,
-            routeLabel: formatRouteLabel(started.route, started.tier),
+            routeLabel: formatRouteLabel(started.route, started.tier, mode),
           }));
         }
 
@@ -1478,6 +1484,7 @@ export function App() {
                 routeLabel: formatRouteLabel(
                   typeof d.route === "string" ? d.route : undefined,
                   typeof d.tier === "string" ? d.tier : undefined,
+                  mode,
                 ),
               }));
             } else if (ev.event === "preview_candidate" && d.recipe) {
@@ -1550,7 +1557,7 @@ export function App() {
                 id: revId,
                 parent_id: parentId,
                 author_type: "agent",
-                summary: String(d.summary ?? prompt),
+                summary: String(d.summary ?? displayUserText),
                 created_at: new Date().toISOString(),
                 recipe: revRecipe,
                 critic: crit,
@@ -1593,7 +1600,7 @@ export function App() {
                   id: branchId,
                   parent_id: syncedHeadId,
                   author_type: "agent",
-                  summary: `${prompt.slice(0, 18)}（平行分支）`,
+                  summary: `${displayUserText.slice(0, 18)}（平行分支）`,
                   created_at: new Date().toISOString(),
                   recipe: agentRec,
                   critic: crit,
@@ -1608,7 +1615,7 @@ export function App() {
                 critic: crit ?? t.critic,
                 conflict: {
                   branchRevisionId: branchId,
-                  agentSummary: prompt,
+                  agentSummary: displayUserText,
                   agentRecipe: agentRec,
                   conflictingFields: Array.isArray(d.conflicting_fields)
                     ? (d.conflicting_fields as string[])
@@ -1707,7 +1714,7 @@ export function App() {
       await new Promise((r) => setTimeout(r, 90));
       if (currentRunToken !== runToken || activeAssetId() !== asset.id) return;
 
-      const res = runLocalDeterministicAgent(prompt, mode, baseBefore, activeLockedFields());
+      const res = runLocalDeterministicAgent(cleanPrompt, mode, baseBefore, activeLockedFields());
       if (res.variants && res.variants.length > 0) {
         setActiveVariants(res.variants);
         setActiveVariantIndex(0);
@@ -1717,7 +1724,7 @@ export function App() {
             id: assistantId,
             assetId: asset.id,
             role: "assistant",
-            sourcePrompt: prompt,
+            sourcePrompt: cleanPrompt,
             mode,
             text: res.summary,
             routeLabel: "Tier 1 · 多方案盲选",
@@ -1765,10 +1772,13 @@ export function App() {
             id: assistantId,
             assetId: asset.id,
             role: "assistant",
-            sourcePrompt: prompt,
+            sourcePrompt: cleanPrompt,
             mode,
             text: res.summary,
-            routeLabel: "Tier 0a · 本地直通 (0 额度)",
+            routeLabel:
+              mode === "baseline"
+                ? "Tier 0a · 光学自动纠偏 (0 额度)"
+                : "Tier 0a · 本地直通 (0 额度)",
             toolSteps: res.toolSteps.map((s, idx) => ({
               id: `st_${idx}`,
               name: s.name,
@@ -1783,7 +1793,7 @@ export function App() {
             resultRevisionId: revId,
             baseRecipe: baseBefore,
             committedRecipe: res.recipe,
-            tasteSuggestion: prompt.length >= 6 && prompt.length <= 28 ? prompt : null,
+            tasteSuggestion: cleanPrompt.length >= 6 && cleanPrompt.length <= 28 ? cleanPrompt : null,
           },
         ]);
         scheduleRender(true);

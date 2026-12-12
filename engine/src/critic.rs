@@ -427,14 +427,16 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> Result<CriticReport> {
         .map(|op| op.adjust.exposure.max(0.0))
         .fold(0.0_f64, f64::max);
     let has_denoise =
-        input.recipe.detail.denoise_luma >= 12.0 || input.recipe.detail.denoise_chroma >= 12.0;
+        input.recipe.detail.denoise_luma >= 10.0 || input.recipe.detail.denoise_chroma >= 15.0;
 
     let noise_check = if let Some(iso) = input.exif.and_then(|e| e.iso).filter(|&v| v > 0.0) {
         let boost_stops = input.recipe.tone.exposure.max(0.0)
             + max_local_ev
             + (input.recipe.tone.shadows.max(0.0) / 55.0);
         let eff_iso = iso * 2.0_f64.powf(boost_stops);
-        if eff_iso > 6400.0 && !has_denoise {
+        let grain_on_high_iso =
+            eff_iso >= 1600.0 && input.recipe.grain.amount >= 8.0 && !has_denoise;
+        if grain_on_high_iso {
             score -= 9.0;
             CriticCheck {
                 id: "shadow_noise".to_owned(),
@@ -442,10 +444,30 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> Result<CriticReport> {
                 value: eff_iso.round(),
                 before_value: iso.round(),
                 delta: (eff_iso - iso).round(),
-                threshold: "WARN effective_iso > 6400 without denoise".to_owned(),
+                threshold: "WARN effective_iso > 2400 or (>= 1600 with grain >= 8) without denoise"
+                    .to_owned(),
+                message: format!(
+                    "高 ISO（等效 ISO {eff_iso:.0}）未先降噪却叠加合成胶片颗粒（grain.amount={:.0}），易放大粗糙数字噪点",
+                    input.recipe.grain.amount
+                ),
+                suggestion: Some(
+                    "先开启 detail.denoise_chroma (20..38) 与 detail.denoise_luma (12..26)，或将 grain.amount 降至 0..6"
+                        .to_owned(),
+                ),
+            }
+        } else if eff_iso > 2400.0 && !has_denoise {
+            score -= 9.0;
+            CriticCheck {
+                id: "shadow_noise".to_owned(),
+                status: "WARN".to_owned(),
+                value: eff_iso.round(),
+                before_value: iso.round(),
+                delta: (eff_iso - iso).round(),
+                threshold: "WARN effective_iso > 2400 or (>= 1600 with grain >= 8) without denoise"
+                    .to_owned(),
                 message: format!("提亮后等效 ISO 达 {eff_iso:.0} 且未开启降噪，暗部易出噪点"),
                 suggestion: Some(
-                    "增加 detail.denoise_chroma (18..35) 与 detail.denoise_luma (12..25)"
+                    "增加 detail.denoise_chroma (20..38) 与 detail.denoise_luma (12..26)"
                         .to_owned(),
                 ),
             }
@@ -456,7 +478,8 @@ pub fn evaluate_critic_v2(input: &CriticInput<'_>) -> Result<CriticReport> {
                 value: eff_iso.round(),
                 before_value: iso.round(),
                 delta: (eff_iso - iso).round(),
-                threshold: "WARN effective_iso > 6400 without denoise".to_owned(),
+                threshold: "WARN effective_iso > 2400 or (>= 1600 with grain >= 8) without denoise"
+                    .to_owned(),
                 message: format!("等效 ISO {eff_iso:.0}，噪点风险可控"),
                 suggestion: None,
             }
@@ -1024,5 +1047,96 @@ mod tests {
         .unwrap();
         let halo_chk = rep.checks.iter().find(|c| c.id == "mask_halo").unwrap();
         assert_eq!(halo_chk.status, "WARN", "halo_chk={halo_chk:?}");
+    }
+
+    #[test]
+    fn critic_v2_warns_iso_2000_shadow_lift_and_undenoised_high_iso_grain() {
+        let img = RgbImage::from_pixel(64, 64, Rgb([42, 48, 62]));
+        let before = render_pipeline(&img, &EditRecipe::default(), &RenderOptions::default());
+
+        // Case 1: ISO 2000 + shadows=+40 without denoise => eff_iso ~ 3311 > 2400 -> WARN
+        let mut rec_lift = EditRecipe::default();
+        rec_lift.tone.shadows = 40.0;
+        let after_lift = render_pipeline(&img, &rec_lift, &RenderOptions::default());
+        let exif_2000 = ExifInfo {
+            iso: Some(2000.0),
+            ..ExifInfo::default()
+        };
+        let rep_lift = evaluate_critic_v2(&CriticInput {
+            before_srgb: &before.srgb_f32,
+            after_srgb: &after_lift.srgb_f32,
+            width: after_lift.width,
+            height: after_lift.height,
+            src_w: 64,
+            src_h: 64,
+            recipe: &rec_lift,
+            masks: None,
+            exif: Some(&exif_2000),
+            exemptions: CriticExemptions::default(),
+        })
+        .unwrap();
+        let chk_lift = rep_lift
+            .checks
+            .iter()
+            .find(|c| c.id == "shadow_noise")
+            .unwrap();
+        assert_eq!(chk_lift.status, "WARN", "chk_lift={chk_lift:?}");
+
+        // Case 2: ISO 1600 + grain.amount=10 without denoise => WARN against stacking synthetic grain
+        let mut rec_grain = EditRecipe::default();
+        rec_grain.grain.amount = 10.0;
+        let after_grain = render_pipeline(&img, &rec_grain, &RenderOptions::default());
+        let exif_1600 = ExifInfo {
+            iso: Some(1600.0),
+            ..ExifInfo::default()
+        };
+        let rep_grain = evaluate_critic_v2(&CriticInput {
+            before_srgb: &before.srgb_f32,
+            after_srgb: &after_grain.srgb_f32,
+            width: after_grain.width,
+            height: after_grain.height,
+            src_w: 64,
+            src_h: 64,
+            recipe: &rec_grain,
+            masks: None,
+            exif: Some(&exif_1600),
+            exemptions: CriticExemptions::default(),
+        })
+        .unwrap();
+        let chk_grain = rep_grain
+            .checks
+            .iter()
+            .find(|c| c.id == "shadow_noise")
+            .unwrap();
+        assert_eq!(chk_grain.status, "WARN", "chk_grain={chk_grain:?}");
+        assert!(
+            chk_grain.message.contains("grain.amount"),
+            "Expected explicit synthetic-grain warning, got: {}",
+            chk_grain.message
+        );
+
+        // Case 3: Enabling denoise_chroma >= 15 / denoise_luma >= 10 clears the WARN to PASS
+        rec_lift.detail.denoise_chroma = 22.0;
+        rec_lift.detail.denoise_luma = 14.0;
+        let after_clean = render_pipeline(&img, &rec_lift, &RenderOptions::default());
+        let rep_clean = evaluate_critic_v2(&CriticInput {
+            before_srgb: &before.srgb_f32,
+            after_srgb: &after_clean.srgb_f32,
+            width: after_clean.width,
+            height: after_clean.height,
+            src_w: 64,
+            src_h: 64,
+            recipe: &rec_lift,
+            masks: None,
+            exif: Some(&exif_2000),
+            exemptions: CriticExemptions::default(),
+        })
+        .unwrap();
+        let chk_clean = rep_clean
+            .checks
+            .iter()
+            .find(|c| c.id == "shadow_noise")
+            .unwrap();
+        assert_eq!(chk_clean.status, "PASS", "chk_clean={chk_clean:?}");
     }
 }

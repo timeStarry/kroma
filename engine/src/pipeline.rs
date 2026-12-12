@@ -610,19 +610,21 @@ fn value_noise_2d(gx: f32, gy: f32, seed: u32) -> f32 {
     let iy = fy_fl as i32 as u32;
     let tx = gx - fx_fl;
     let ty = gy - fy_fl;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
 
     let h00 = pcg_hash_2d(ix, iy, seed);
     let h10 = pcg_hash_2d(ix.wrapping_add(1), iy, seed);
     let h01 = pcg_hash_2d(ix, iy.wrapping_add(1), seed);
     let h11 = pcg_hash_2d(ix.wrapping_add(1), iy.wrapping_add(1), seed);
 
-    let top = h00 + (h10 - h00) * tx;
-    let bot = h01 + (h11 - h01) * tx;
-    (top + (bot - top) * ty) - 0.5
+    let top = h00 + (h10 - h00) * sx;
+    let bot = h01 + (h11 - h01) * sx;
+    (top + (bot - top) * sy) - 0.5
 }
 
-/// Evaluates resolution-independent PCG32 film grain noise on a fixed virtual 2048px grid
-/// anchored to cropped top-left normalized UV `(u_out, v_out)`.
+/// Evaluates resolution-independent PCG32 CLT Gaussian-shaped film grain noise on a fixed
+/// virtual 2048px grid anchored to cropped top-left normalized UV `(u_out, v_out)`.
 #[inline]
 pub fn eval_film_grain_noise(
     u_out: f32,
@@ -640,8 +642,11 @@ pub fn eval_film_grain_noise(
     let gx = u_out * sx;
     let gy = v_out * sy;
     let r = (roughness / 100.0).clamp(0.0, 1.0);
-    let n1 = value_noise_2d(gx, gy, 1) * 2.0;
-    let n2 = value_noise_2d(gx * 2.13 + 17.3, gy * 2.13 + 31.7, 2) * 2.0;
+    let n1 = (value_noise_2d(gx, gy, 1) + value_noise_2d(gx + 37.1, gy + 59.3, 3))
+        * std::f32::consts::SQRT_2;
+    let n2 = (value_noise_2d(gx * 2.13 + 17.3, gy * 2.13 + 31.7, 2)
+        + value_noise_2d(gx * 2.13 + 83.7, gy * 2.13 + 19.1, 4))
+        * std::f32::consts::SQRT_2;
     n1 * (1.0 - 0.45 * r) + n2 * (0.45 * r)
 }
 
@@ -1375,39 +1380,44 @@ fn apply_local_ops(
 }
 
 // ============================================================================
-// Stage 12a Fast Edge-Preserving Denoise Exact Parity Constants (CPU <-> WebGL2)
+// Stage 12a Perceptual Edge-Preserving Denoise Exact Parity Constants (CPU <-> WebGL2)
 // ============================================================================
 //
 // 1. Chroma Denoise (applied first when `chroma_strength > 1e-4`):
 //    - Opponent channels: `Y = luma709(r,g,b)`, `Cr = r - Y`, `Cb = b - Y`
-//    - Fixed 5-tap separable bilateral (`dx, dy in -2..=2`, clamp-to-edge)
-//    - Range sigma: `sigma_y = DENOISE_CHROMA_SIGMA_BASE + DENOISE_CHROMA_SIGMA_SCALE * strength`
-//    - Bilateral weight: `exp(-((Y_nbr - Y_c)^2) / (2 * sigma_y^2))`
+//    - Perceptual luma guide: `P = sqrt(max(Y, 0.0))` (variance-stabilized across shadows/highlights)
+//    - Fixed 7-tap separable bilateral (`dx, dy in -3..=3`, clamp-to-edge)
+//    - Spatial weights: `CHROMA_SPATIAL_W[|d|] = [1.0, 0.85, 0.60, 0.35]`
+//    - Range sigma: `sigma_p = DENOISE_CHROMA_SIGMA_BASE + DENOISE_CHROMA_SIGMA_SCALE * strength`
+//    - Bilateral weight: `CHROMA_SPATIAL_W[|d|] * exp(-((P_nbr - P_c)^2) / (2 * sigma_p^2))`
 //    - Blend: `mix(c_orig, c_filtered, strength)` then reconstruct RGB clamped `>= 0.0`
 //
 // 2. Luma Denoise (applied second when `luma_strength > 1e-4`):
-//    - 2-pass à-trous 3x3 bilateral on `Y = max(luma709(r,g,b), 0.0)` with `steps = [1, 2]` (clamp-to-edge)
+//    - 3-pass à-trous 3x3 bilateral on perceptual luma `P = sqrt(max(luma709(r,g,b), 0.0))`
+//      with dilation `steps = [1, 2, 4]` (clamp-to-edge)
 //    - Spatial weights: separable 1D `[0.25, 0.5, 0.25]` (`wx * wy` -> `[1,2,1; 2,4,2; 1,2,1] / 16`)
-//    - Range sigma: `sigma_r = DENOISE_LUMA_SIGMA_BASE + DENOISE_LUMA_SIGMA_SCALE * strength`
-//    - Bilateral weight: `wx * wy * exp(-((Y_nbr - Y_c)^2) / (2 * sigma_r^2))`
-//    - Ratio blend (for `orig_y >= 1e-6`): `ratio = clamp(mix(orig_y, y_filtered, strength) / orig_y, 0.25, 4.0)`
+//    - Range sigma: `sigma_p = DENOISE_LUMA_SIGMA_BASE + DENOISE_LUMA_SIGMA_SCALE * strength`
+//    - Bilateral weight: `wx * wy * exp(-((P_nbr - P_c)^2) / (2 * sigma_p^2))`
+//    - Reconstruct linear `y_denoised = P_filtered^2`, then ratio blend (for `orig_y >= 1e-6`):
+//      `ratio = clamp(mix(orig_y, y_denoised, strength) / orig_y, 0.25, 4.0)`
 
-/// Fixed half-width of separable chroma bilateral filter (`2` -> exact 5-tap `-2..=2`).
-pub const DENOISE_CHROMA_RADIUS: isize = 2;
-pub const DENOISE_CHROMA_SIGMA_BASE: f32 = 0.04;
-pub const DENOISE_CHROMA_SIGMA_SCALE: f32 = 0.14;
+/// Fixed half-width of separable chroma bilateral filter (`3` -> exact 7-tap `-3..=3`).
+pub const DENOISE_CHROMA_RADIUS: isize = 3;
+pub const CHROMA_SPATIAL_W: [f32; 4] = [1.0, 0.85, 0.60, 0.35];
+pub const DENOISE_CHROMA_SIGMA_BASE: f32 = 0.045;
+pub const DENOISE_CHROMA_SIGMA_SCALE: f32 = 0.140;
 
-/// 2-pass à-trous dilation steps for luma bilateral denoise.
-pub const DENOISE_LUMA_STEPS: [isize; 2] = [1, 2];
+/// 3-pass à-trous dilation steps for perceptual luma bilateral denoise.
+pub const DENOISE_LUMA_STEPS: [isize; 3] = [1, 2, 4];
 pub const DENOISE_LUMA_SPATIAL_CENTER: f32 = 0.5;
 pub const DENOISE_LUMA_SPATIAL_EDGE: f32 = 0.25;
-pub const DENOISE_LUMA_SIGMA_BASE: f32 = 0.014;
-pub const DENOISE_LUMA_SIGMA_SCALE: f32 = 0.080;
+pub const DENOISE_LUMA_SIGMA_BASE: f32 = 0.024;
+pub const DENOISE_LUMA_SIGMA_SCALE: f32 = 0.092;
 pub const DENOISE_LUMA_RATIO_MIN: f32 = 0.25;
 pub const DENOISE_LUMA_RATIO_MAX: f32 = 4.0;
 
-/// Stage 12a deterministic fast denoise: 5-tap separable bilateral chroma denoise
-/// followed by 2-pass à-trous (`step = 1, 2`) bilateral luma denoise.
+/// Stage 12a deterministic perceptual edge-preserving denoise: 7-tap separable bilateral
+/// chroma denoise followed by 3-pass à-trous (`step = 1, 2, 4`) perceptual luma denoise.
 pub fn apply_fast_denoise(
     buf: &mut [f32],
     w: usize,
@@ -1429,69 +1439,59 @@ pub fn apply_fast_denoise(
 fn apply_chroma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
     let n = w * h;
     let mut y_ch = vec![0.0_f32; n];
+    let mut p_ch = vec![0.0_f32; n];
     let mut cr_ch = vec![0.0_f32; n];
     let mut cb_ch = vec![0.0_f32; n];
     for i in 0..n {
         let o = i * 3;
-        let y = luma_709(buf[o], buf[o + 1], buf[o + 2]);
+        let y = luma_709(buf[o], buf[o + 1], buf[o + 2]).max(0.0);
         y_ch[i] = y;
+        p_ch[i] = y.sqrt();
         cr_ch[i] = buf[o] - y;
         cb_ch[i] = buf[o + 2] - y;
     }
 
     let radius: isize = DENOISE_CHROMA_RADIUS;
-    let sigma_y = DENOISE_CHROMA_SIGMA_BASE + DENOISE_CHROMA_SIGMA_SCALE * strength;
-    let inv_2sigma2 = 1.0 / (2.0 * sigma_y * sigma_y);
+    let sigma_p = DENOISE_CHROMA_SIGMA_BASE + DENOISE_CHROMA_SIGMA_SCALE * strength;
+    let inv_2sigma2 = 1.0 / (2.0 * sigma_p * sigma_p);
 
-    let mut cr_tmp = vec![0.0_f32; n];
-    let mut cb_tmp = vec![0.0_f32; n];
+    let mut chroma_tmp = vec![[0.0_f32; 2]; n];
 
-    par_rows_mut(&mut cr_tmp, w, |y, cr_out| {
+    par_rows_mut(&mut chroma_tmp, w, |y, row_out| {
         let row = y * w;
-        for (x, slot) in cr_out.iter_mut().enumerate().take(w) {
-            let yc = y_ch[row + x];
+        for (x, slot) in row_out.iter_mut().enumerate().take(w) {
+            let pc = p_ch[row + x];
             let mut wsum = 0.0_f32;
-            let mut acc = 0.0_f32;
+            let mut cr_acc = 0.0_f32;
+            let mut cb_acc = 0.0_f32;
             for dx in -radius..=radius {
                 let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
-                let dy = y_ch[row + sx] - yc;
-                let weight = (-dy * dy * inv_2sigma2).exp();
+                let dp = p_ch[row + sx] - pc;
+                let weight = CHROMA_SPATIAL_W[dx.unsigned_abs()] * (-dp * dp * inv_2sigma2).exp();
                 wsum += weight;
-                acc += cr_ch[row + sx] * weight;
+                cr_acc += cr_ch[row + sx] * weight;
+                cb_acc += cb_ch[row + sx] * weight;
             }
-            *slot = acc / wsum.max(1e-6);
-        }
-    });
-    par_rows_mut(&mut cb_tmp, w, |y, cb_out| {
-        let row = y * w;
-        for (x, slot) in cb_out.iter_mut().enumerate().take(w) {
-            let yc = y_ch[row + x];
-            let mut wsum = 0.0_f32;
-            let mut acc = 0.0_f32;
-            for dx in -radius..=radius {
-                let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
-                let dy = y_ch[row + sx] - yc;
-                let weight = (-dy * dy * inv_2sigma2).exp();
-                wsum += weight;
-                acc += cb_ch[row + sx] * weight;
-            }
-            *slot = acc / wsum.max(1e-6);
+            let inv = 1.0 / wsum.max(1e-6);
+            *slot = [cr_acc * inv, cb_acc * inv];
         }
     });
 
     par_rows_mut(buf, w * 3, |y, out_row| {
         for x in 0..w {
             let yc = y_ch[y * w + x];
+            let pc = p_ch[y * w + x];
             let mut wsum = 0.0_f32;
             let mut cr_acc = 0.0_f32;
             let mut cb_acc = 0.0_f32;
             for dy_i in -radius..=radius {
                 let sy = (y as isize + dy_i).clamp(0, h as isize - 1) as usize;
-                let dy = y_ch[sy * w + x] - yc;
-                let weight = (-dy * dy * inv_2sigma2).exp();
+                let dp = p_ch[sy * w + x] - pc;
+                let weight = CHROMA_SPATIAL_W[dy_i.unsigned_abs()] * (-dp * dp * inv_2sigma2).exp();
                 wsum += weight;
-                cr_acc += cr_tmp[sy * w + x] * weight;
-                cb_acc += cb_tmp[sy * w + x] * weight;
+                let tmp = chroma_tmp[sy * w + x];
+                cr_acc += tmp[0] * weight;
+                cb_acc += tmp[1] * weight;
             }
             let inv = 1.0 / wsum.max(1e-6);
             let cr_f = cr_ch[y * w + x] * (1.0 - strength) + (cr_acc * inv) * strength;
@@ -1510,20 +1510,22 @@ fn apply_chroma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
 fn apply_luma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
     let n = w * h;
     let mut y0 = vec![0.0_f32; n];
-    for (i, slot) in y0.iter_mut().enumerate().take(n) {
+    let mut p_cur = vec![0.0_f32; n];
+    for i in 0..n {
         let o = i * 3;
-        *slot = luma_709(buf[o], buf[o + 1], buf[o + 2]).max(0.0);
+        let y = luma_709(buf[o], buf[o + 1], buf[o + 2]).max(0.0);
+        y0[i] = y;
+        p_cur[i] = y.sqrt();
     }
 
     let sigma = DENOISE_LUMA_SIGMA_BASE + DENOISE_LUMA_SIGMA_SCALE * strength;
     let inv_2sigma2 = 1.0 / (2.0 * sigma * sigma).max(1e-7);
 
-    let mut y_cur = y0.clone();
-    let mut y_next = vec![0.0_f32; n];
+    let mut p_next = vec![0.0_f32; n];
     for step in DENOISE_LUMA_STEPS {
-        par_rows_mut(&mut y_next, w, |y, out_row| {
+        par_rows_mut(&mut p_next, w, |y, out_row| {
             for (x, slot) in out_row.iter_mut().enumerate().take(w) {
-                let yc = y_cur[y * w + x];
+                let pc = p_cur[y * w + x];
                 let mut wsum = 0.0_f32;
                 let mut acc = 0.0_f32;
                 for oy in [-step, 0, step] {
@@ -1540,8 +1542,8 @@ fn apply_luma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
                         } else {
                             DENOISE_LUMA_SPATIAL_EDGE
                         };
-                        let v = y_cur[sy * w + sx];
-                        let diff = v - yc;
+                        let v = p_cur[sy * w + sx];
+                        let diff = v - pc;
                         let weight = wx * wy * (-diff * diff * inv_2sigma2).exp();
                         wsum += weight;
                         acc += v * weight;
@@ -1550,7 +1552,7 @@ fn apply_luma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
                 *slot = acc / wsum.max(1e-6);
             }
         });
-        std::mem::swap(&mut y_cur, &mut y_next);
+        std::mem::swap(&mut p_cur, &mut p_next);
     }
 
     par_rows_mut(buf, w * 3, |y, row| {
@@ -1560,7 +1562,8 @@ fn apply_luma_denoise(buf: &mut [f32], w: usize, h: usize, strength: f32) {
             if orig_y < 1e-6 {
                 continue;
             }
-            let target_y = orig_y * (1.0 - strength) + y_cur[idx] * strength;
+            let y_denoised = p_cur[idx] * p_cur[idx];
+            let target_y = orig_y * (1.0 - strength) + y_denoised * strength;
             let ratio = (target_y / orig_y).clamp(DENOISE_LUMA_RATIO_MIN, DENOISE_LUMA_RATIO_MAX);
             let o = x * 3;
             row[o] *= ratio;
@@ -1611,7 +1614,7 @@ fn apply_unsharp_mask(buf: &mut [f32], w: usize, h: usize, strength: f32, mask_t
 }
 
 fn apply_film_grain(buf: &mut [f32], w: usize, h: usize, grain: &GrainEdit) {
-    let amt = (grain.amount / 100.0) as f32 * 0.14;
+    let amt = (grain.amount / 100.0) as f32 * 0.068;
     let size = grain.size as f32;
     let rough = grain.roughness as f32;
     let aspect = (w as f32) / (h as f32).max(1.0);
@@ -1626,13 +1629,27 @@ fn apply_film_grain(buf: &mut [f32], w: usize, h: usize, grain: &GrainEdit) {
             let r = row[o].max(0.0);
             let g = row[o + 1].max(0.0);
             let b = row[o + 2].max(0.0);
-            let p = luma_709(r, g, b).clamp(0.0, 1.0).powf(0.45);
-            let bell = (4.0 * p * (1.0 - p)).clamp(0.0, 1.0);
+            let orig_y = luma_709(r, g, b).max(0.0);
+            let y_srgb = linear_to_srgb(orig_y.clamp(0.0, 1.0));
+            let bell = smoothstep(0.06, 0.32, y_srgb) * (1.0 - smoothstep(0.68, 0.96, y_srgb));
+            if bell <= 1e-6 {
+                continue;
+            }
             let n = eval_film_grain_noise(u_out, v_out, aspect, size, rough);
-            let delta = n * amt * bell;
-            row[o] = (r + delta).max(0.0);
-            row[o + 1] = (g + delta).max(0.0);
-            row[o + 2] = (b + delta).max(0.0);
+            let delta_srgb = n * amt * bell;
+            let new_y_srgb = (y_srgb + delta_srgb).clamp(0.0, 1.0);
+            let new_y_lin = srgb_to_linear(new_y_srgb);
+            if orig_y > 1e-5 {
+                let ratio = (new_y_lin / orig_y).clamp(0.25, 4.0);
+                row[o] = (r * ratio).max(0.0);
+                row[o + 1] = (g * ratio).max(0.0);
+                row[o + 2] = (b * ratio).max(0.0);
+            } else {
+                let d = new_y_lin - orig_y;
+                row[o] = (r + d).max(0.0);
+                row[o + 1] = (g + d).max(0.0);
+                row[o + 2] = (b + d).max(0.0);
+            }
         }
     });
 }
@@ -3126,5 +3143,151 @@ mod tests {
             .map(|&v| (v - 0.18_f32).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_err < 1e-6, "Flat downscale drifted by {max_err}");
+    }
+
+    #[test]
+    fn perceptual_grain_protects_dark_twilight_shadows() {
+        let w = 96usize;
+        let h = 96usize;
+        let base_lin = 0.025_f32;
+        let base_srgb = linear_to_srgb(base_lin);
+        let lin_dark = LinearImageF32 {
+            width: w,
+            height: h,
+            data: vec![base_lin; w * h * 3],
+        };
+        let mut recipe = EditRecipe::default();
+        recipe.grain.amount = 10.0;
+        recipe.grain.size = 25.0;
+        recipe.grain.roughness = 50.0;
+
+        let out_dark = render_linear_pipeline(&lin_dark, &recipe, &RenderOptions::default());
+        let max_srgb_delta = out_dark
+            .srgb_f32
+            .iter()
+            .map(|&v| (v - base_srgb).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_srgb_delta < 0.015,
+            "Dark twilight shadow grain must stay subtle (< 0.015 sRGB), got {max_srgb_delta}"
+        );
+
+        // Midtone (linear 0.22 -> sRGB ~0.506) receives visible organic grain
+        let mid_lin = 0.22_f32;
+        let mid_srgb = linear_to_srgb(mid_lin);
+        let lin_mid = LinearImageF32 {
+            width: w,
+            height: h,
+            data: vec![mid_lin; w * h * 3],
+        };
+        let out_mid = render_linear_pipeline(&lin_mid, &recipe, &RenderOptions::default());
+        let mid_max_delta = out_mid
+            .srgb_f32
+            .iter()
+            .map(|&v| (v - mid_srgb).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            mid_max_delta > max_srgb_delta && mid_max_delta > 0.002,
+            "Midtone grain should exceed attenuated dark-shadow grain: mid={mid_max_delta} dark={max_srgb_delta}"
+        );
+
+        // HDR highlights (> 1.0) remain strictly untouched by Stage 12c grain
+        let mut hdr_buf = vec![1.8_f32; 16 * 16 * 3];
+        apply_film_grain(&mut hdr_buf, 16, 16, &recipe.grain);
+        assert!(
+            hdr_buf.iter().all(|&v| (v - 1.8).abs() < 1e-6),
+            "Stage 12c grain must not attenuate HDR highlights > 1.0"
+        );
+    }
+
+    #[test]
+    fn perceptual_3pass_denoise_cleans_twilight_noise_while_preserving_edges() {
+        use crate::analyze::haar_hh1_mad_sigma;
+        let w = 96usize;
+        let h = 96usize;
+        let mut buf = vec![0.0_f32; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let base = if x < 48 { 0.025_f32 } else { 0.62_f32 };
+                // Inject twilight ISO-2000-like luma + chroma noise in sRGB-proportional scale
+                let base_p = base.sqrt();
+                let nl = (pcg_hash_2d(x as u32, y as u32, 101) - 0.5) * 0.09;
+                let nr = (pcg_hash_2d(x as u32, y as u32, 211) - 0.5) * 0.06;
+                let nb = (pcg_hash_2d(x as u32, y as u32, 307) - 0.5) * 0.06;
+                let l_noisy = (base_p + nl).max(0.0).powi(2);
+                let o = (y * w + x) * 3;
+                buf[o] = (l_noisy + nr * base_p).max(0.0);
+                buf[o + 1] = l_noisy;
+                buf[o + 2] = (l_noisy + nb * base_p).max(0.0);
+            }
+        }
+
+        let extract_twilight_srgb = |data: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            let pw = 36usize;
+            let ph = 80usize;
+            let mut y_srgb = Vec::with_capacity(pw * ph);
+            let mut cr_srgb = Vec::with_capacity(pw * ph);
+            for y in 8..88 {
+                for x in 6..42 {
+                    let o = (y * w + x) * 3;
+                    let rs = linear_to_srgb(data[o]);
+                    let gs = linear_to_srgb(data[o + 1]);
+                    let bs = linear_to_srgb(data[o + 2]);
+                    let ys = 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
+                    y_srgb.push(ys);
+                    cr_srgb.push(rs - ys);
+                }
+            }
+            (y_srgb, cr_srgb)
+        };
+
+        let (y_before, cr_before) = extract_twilight_srgb(&buf);
+        let sig_y_before = haar_hh1_mad_sigma(&y_before, 36, 80);
+        let sig_cr_before = haar_hh1_mad_sigma(&cr_before, 36, 80);
+
+        // Moderate twilight denoise (strength 0.40/0.50: theoretical lower bound is (1 - strength))
+        let mut buf_med = buf.clone();
+        apply_fast_denoise(&mut buf_med, w, h, 0.40, 0.50);
+        let (y_med, cr_med) = extract_twilight_srgb(&buf_med);
+        let sig_y_med = haar_hh1_mad_sigma(&y_med, 36, 80);
+        let sig_cr_med = haar_hh1_mad_sigma(&cr_med, 36, 80);
+        assert!(
+            sig_y_med < sig_y_before * 0.65,
+            "Moderate 3-pass perceptual luma denoise should track near (1-0.40) theoretical bound: {sig_y_before:.4} -> {sig_y_med:.4}"
+        );
+        assert!(
+            sig_cr_med < sig_cr_before * 0.55,
+            "Moderate 7-tap perceptual chroma denoise should track near (1-0.50) theoretical bound: {sig_cr_before:.4} -> {sig_cr_med:.4}"
+        );
+
+        // Stronger twilight denoise (strength 0.70/0.70) strongly suppresses both luma & chroma noise
+        apply_fast_denoise(&mut buf, w, h, 0.70, 0.70);
+        let (y_after, cr_after) = extract_twilight_srgb(&buf);
+        let sig_y_after = haar_hh1_mad_sigma(&y_after, 36, 80);
+        let sig_cr_after = haar_hh1_mad_sigma(&cr_after, 36, 80);
+        assert!(
+            sig_y_after < sig_y_before * 0.36,
+            "Strong 3-pass perceptual luma denoise should suppress >64% twilight noise: {sig_y_before:.4} -> {sig_y_after:.4}"
+        );
+        assert!(
+            sig_cr_after < sig_cr_before * 0.36,
+            "Strong 7-tap perceptual chroma denoise should suppress >64% color blotches: {sig_cr_before:.4} -> {sig_cr_after:.4}"
+        );
+
+        // Verify sharp step edge at x=47 vs x=48 remains preserved
+        let left_y = luma_709(
+            buf[(48 * w + 46) * 3],
+            buf[(48 * w + 46) * 3 + 1],
+            buf[(48 * w + 46) * 3 + 2],
+        );
+        let right_y = luma_709(
+            buf[(48 * w + 49) * 3],
+            buf[(48 * w + 49) * 3 + 1],
+            buf[(48 * w + 49) * 3 + 2],
+        );
+        assert!(
+            right_y - left_y > 0.50,
+            "High-contrast edge must stay crisp after 3-pass perceptual denoise: left={left_y} right={right_y}"
+        );
     }
 }

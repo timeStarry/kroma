@@ -710,6 +710,17 @@ func (o *Orchestrator) executeTier0a(
 	switch act.Kind {
 	case "reset":
 		proposed = recipe.Default()
+	case "auto_baseline":
+		baseRes, berr := o.engine.SolveBaseline(ctx, engine.SolveBaselineParams{
+			ImagePath: pp.WorkLocalPath,
+			Exif:      &pp.Exif,
+			Style:     "natural",
+			Strength:  78,
+		})
+		if berr != nil {
+			return "failed", "", nil, nil, nil, nil, berr
+		}
+		proposed = baseRes.Recipe
 	case "remove_grain":
 		proposed = pp.BaseRecipe.Clone()
 		proposed.Grain.Amount = 0
@@ -958,6 +969,14 @@ func (o *Orchestrator) executeBoundedLoop(
 		})
 
 		if len(resp.ToolCalls) == 0 {
+			if decision.Route == RouteVariants && !awaitingSelection && llmCalls < budget.MaxTotalLLMCalls {
+				suppressImagesNextCall = true
+				messages = append(messages, llm.Message{
+					Role:    "user",
+					Content: "当前为 3 方案盲选模式，请直接调用 generate_variants 工具一次性输出 3 套差异化调色方案（每套必须包含 label、style_hint、mode 与 recipe_ops）。",
+				})
+				continue
+			}
 			// Model concluded without further tool calls
 			break
 		}
@@ -1123,6 +1142,15 @@ func (o *Orchestrator) executeBoundedLoop(
 		if awaitingSelection {
 			// Variants terminal state: NEVER mutate Revision DAG until user selects a candidate!
 			return "awaiting_selection", "", bestModelPassOrWarn, firstCritic, totalUsage, nil
+		}
+
+		if decision.Route == RouteVariants && llmCalls < budget.MaxTotalLLMCalls {
+			suppressImagesNextCall = true
+			messages = append(messages, llm.Message{
+				Role:    "user",
+				Content: "当前为 3 方案盲选模式，请直接调用 generate_variants 工具一次性输出 3 套差异化调色方案（每套必须包含 label、style_hint、mode 与 recipe_ops）。",
+			})
+			continue
 		}
 
 		// If Critic FAILED and we still have repair budget, explicitly guide text-first repair.
@@ -1826,6 +1854,7 @@ func (o *Orchestrator) execProposeRecipe(
 	if err != nil {
 		return nil, false, nil, err
 	}
+	proposed = pruneInertLocalOps(baseRec, proposed)
 
 	// SERVER-ENFORCED FIELD-LEVEL ANTI-AI-OVERWRITE LOCK GATE:
 	// Runs UNCONDITIONALLY BEFORE Rust rendering and Critic v2!
@@ -1897,6 +1926,7 @@ func (o *Orchestrator) execGenerateVariants(
 				errs[idx] = err
 				return
 			}
+			prop = pruneInertLocalOps(pp.BaseRecipe, prop)
 			// Server-enforced lock gate on EVERY variant before render!
 			sanitized, blocked := recipe.EnforceLocks(pp.BaseRecipe, prop, pp.LockedFields)
 			cand, err := o.evaluateCandidate(ctx, run, pp, sanitized, fmt.Sprintf("var_%d", idx+1), item.Label, "none", scratchDir, step*10+idx)
@@ -2381,7 +2411,14 @@ func buildSystemPrompt(route string) string {
 2. 优先使用命名语义区域（sky, skin, subject, foliage, background, highlights_zone, shadows_zone）做分层光影，注意低置信度（confidence < 0.5）区域要柔和克制。
 3. 肤色优先保护：避免让 skin 区域 OKLab 色相偏绿/偏品红或过饱和。
 4. 尊重用户 locked_fields（服务端会强制拦截任何对锁定字段的修改）。
-5. 优先单轮直出：提示词中已直接提供全部可用 Look 目录及预计算的光学基底首帧 candidate_id（若有），请直接在第 1 轮调用 propose_recipe(finalize=true) 完成整体定调与局部精修，避免先额外浪费一轮仅调用 search_looks 或重复调用 solve_baseline；若需要提供 2-3 套对比方案，直接调用 generate_variants。`
+5. 优先单轮直出：提示词中已直接提供全部可用 Look 目录及预计算的光学基底首帧 candidate_id（若有），请直接在第 1 轮调用 propose_recipe(finalize=true) 完成整体定调与局部精修，避免先额外浪费一轮仅调用 search_looks 或重复调用 solve_baseline；若需要提供 2-3 套对比方案，直接调用 generate_variants。
+6. 画质纯净与降噪/颗粒纪律：
+   - 务必检查光学诊断中的 exif_iso / effective_iso / sigma_luma / sigma_chroma：凡是 exif_iso >= 800，或在夜景/弱光/黄昏画面中提亮 tone.shadows > 15 或 tone.exposure > 0.3 时，必须主动设置 detail.denoise_chroma（18–45）与 detail.denoise_luma（12–35）以消除彩噪与暗部噪点。
+   - 除非用户明确要求胶片颗粒（颗粒 / 胶片 / 复古 / film grain），严禁设置 grain.amount > 0；即便用户明确要求，也需克制控制 grain.roughness <= 45、grain.size <= 35，且严禁在未降噪的高感（ISO >= 1600）照片上叠加合成颗粒。
+   - 严禁输出全部 adjust 参数均为 0 的空 local_ops 局部层（无需局部调整时请省略 local_ops，或仅保留含非零调整值的局部层）。`
+	if route == RouteVariants {
+		return base + "\n当前为 3 方案盲选模式（RouteVariants）：你必须在第 1 轮直接调用 generate_variants 工具，一次性输出 3 套风格差异鲜明、画质纯净的高水准调色方案（例如：通透自然质感 / 电影氛围定调 / 胶片或情绪风格），严禁只回复纯文本或单方案提议。"
+	}
 	if route == RouteFastDelta {
 		return base + "\n当前为 Tier 0b 极速增量模式（无图像输入）：请基于当前配方和区域光学统计，直接用 propose_recipe(mode=\"delta\", finalize=true) 完成精准单维微调。"
 	}
@@ -2389,6 +2426,32 @@ func buildSystemPrompt(route string) string {
 		return base + "\n当前为参考图高保真迁移模式：可先参考已注入的数学迁移首帧 candidate_id，再结合参考图氛围与原片肤色做精细局部与色轮精修。"
 	}
 	return base
+}
+
+func isZeroLocalAdjust(a recipe.LocalAdjust) bool {
+	return a.Exposure == 0 && a.Contrast == 0 && a.Highlights == 0 && a.Shadows == 0 &&
+		a.Temp == 0 && a.Tint == 0 && a.Saturation == 0 && a.Clarity == 0
+}
+
+// pruneInertLocalOps drops newly added local_ops layers whose adjustments are completely zero,
+// preventing empty VLM hallucinations from polluting EditRecipe.local_ops while preserving existing layers.
+func pruneInertLocalOps(base, proposed recipe.EditRecipe) recipe.EditRecipe {
+	if len(proposed.LocalOps) == 0 {
+		return proposed
+	}
+	baseIDs := make(map[string]bool, len(base.LocalOps))
+	for _, op := range base.LocalOps {
+		baseIDs[op.ID] = true
+	}
+	filtered := make([]recipe.LocalOp, 0, len(proposed.LocalOps))
+	for _, op := range proposed.LocalOps {
+		if !baseIDs[op.ID] && isZeroLocalAdjust(op.Adjust) {
+			continue
+		}
+		filtered = append(filtered, op)
+	}
+	proposed.LocalOps = filtered
+	return proposed
 }
 
 func buildPrePerceiveUserPrompt(run store.AgentRun, pp *prePerceiveData, preview *candidateRecord) string {
@@ -2467,6 +2530,10 @@ func buildPrePerceiveUserPrompt(run store.AgentRun, pp *prePerceiveData, preview
 			fmt.Fprintf(&sb, "数学首帧应用后各语义区域亮度/裁切统计（region_after_stats）：%s\n（注意：若 sky/highlights 已充分回收，请勿在 base_candidate_id 基础上重复大幅压暗天空或高光。）\n", string(pReg))
 		}
 		fmt.Fprintf(&sb, "可直接以 base_candidate_id=%s 为基础精修。\n", preview.ID)
+	}
+
+	if run.Route == RouteVariants {
+		sb.WriteString("\n【任务提醒】当前为 3 方案对比模式，请直接调用 generate_variants 工具一次性输出 3 套风格差异鲜明、画质纯净的调色方案（每套必须包含 label、style_hint、mode 与 recipe_ops）。\n")
 	}
 
 	return sb.String()

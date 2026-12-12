@@ -583,25 +583,46 @@ func (s *Server) handleStartAgentRun(w http.ResponseWriter, r *http.Request) {
 		BaseRevisionID string `json:"base_revision_id"`
 		RefAssetID     string `json:"ref_asset_id"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	if strings.TrimSpace(req.Prompt) == "" && req.RefAssetID == "" {
-		writeError(w, http.StatusBadRequest, "prompt or ref_asset_id is required")
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "auto"
+	}
+	switch mode {
+	case "auto", "standard", "variants", "reference", "baseline":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid mode; allowed: auto, standard, variants, reference, baseline")
 		return
 	}
-	if req.Mode == "" {
-		req.Mode = "auto"
+	refAssetID := strings.TrimSpace(req.RefAssetID)
+	if mode == "reference" && refAssetID == "" {
+		writeError(w, http.StatusBadRequest, "reference mode requires ref_asset_id")
+		return
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		switch mode {
+		case "baseline":
+			prompt = "光学自动纠偏"
+		case "variants":
+			prompt = "根据当前画面自动生成 3 套风格差异鲜明、画质纯净的专业调色方案"
+		case "reference":
+			prompt = "高保真迁移参考图影调与色彩氛围，同时保护原片主体质感与肤色"
+		default: // auto or standard
+			prompt = "智能自动精修：根据当前画面的曝光、色温、动态范围、高感噪点与主体层次，自动完成自然通透、画质纯净的商业级调色"
+		}
 	}
 
 	run, decision, err := s.orch.StartRun(r.Context(), harness.StartRunInput{
 		TenantID:       p.TenantID,
 		AssetID:        assetID,
 		BaseRevisionID: req.BaseRevisionID,
-		Mode:           req.Mode,
-		Prompt:         req.Prompt,
-		RefAssetID:     req.RefAssetID,
+		Mode:           mode,
+		Prompt:         prompt,
+		RefAssetID:     refAssetID,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

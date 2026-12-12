@@ -959,3 +959,194 @@ func TestRound5QuotaDoneEventOrdinalRollbackBeyond100AndAtomicLockRetry(t *testi
 		t.Fatalf("expected rolled-back v105 exposure=1.05, got %+v", outRoll.FinalRecipe)
 	}
 }
+
+func TestRound6VariantsStructuralFixBaselineAndDenoiseDiscipline(t *testing.T) {
+	looks := engine.BuiltinLooks()
+
+	// (a) ToolsForRoute(RouteVariants) exposes ONLY generate_variants + inspect_history (NO propose_recipe!)
+	varTools := ToolsForRoute(RouteVariants)
+	toolNames := make([]string, 0, len(varTools))
+	for _, td := range varTools {
+		toolNames = append(toolNames, td.Function.Name)
+	}
+	if !slices.Contains(toolNames, "generate_variants") || !slices.Contains(toolNames, "inspect_history") || len(toolNames) != 2 {
+		t.Fatalf("expected ToolsForRoute(RouteVariants) = [generate_variants, inspect_history], got %v", toolNames)
+	}
+	if slices.Contains(toolNames, "propose_recipe") || slices.Contains(toolNames, "solve_baseline") || slices.Contains(toolNames, "search_looks") {
+		t.Fatalf("RouteVariants MUST NOT expose single-recipe/baseline/search tools, got %v", toolNames)
+	}
+	vb := BudgetForRoute(RouteVariants)
+	if vb.MaxTotalLLMCalls != 3 || vb.MaxToolSteps != 4 {
+		t.Fatalf("unexpected RouteVariants budget: %+v", vb)
+	}
+
+	// (b) Router: "你看着办就行" routes to standard in auto mode, variants in variants mode, NEVER fast_delta;
+	// "光学自动纠偏" & mode="baseline" route to tier_0a (0 quota, rule_fast auto_baseline)
+	for _, openPrompt := range []string{"你看着办就行", "你看着办，稍微亮一点", "帮我修得亮一点", "随便调", "一键精修", "auto grade"} {
+		dAuto := ClassifyIntent(openPrompt, "auto", "", looks)
+		if dAuto.Route != RouteStandard || dAuto.Tier != "tier_1" {
+			t.Fatalf("open prompt %q in auto mode must route to standard (tier_1), NEVER fast_delta: got %+v", openPrompt, dAuto)
+		}
+		dVar := ClassifyIntent(openPrompt, "variants", "", looks)
+		if dVar.Route != RouteVariants || dVar.Tier != "tier_1" {
+			t.Fatalf("open prompt %q in variants mode must route to variants: got %+v", openPrompt, dVar)
+		}
+	}
+	for _, baseCase := range []struct {
+		prompt string
+		mode   string
+	}{
+		{"", "baseline"},
+		{"光学自动纠偏", "auto"},
+		{"一键纠偏", "auto"},
+		{"auto baseline", "auto"},
+	} {
+		db := ClassifyIntent(baseCase.prompt, baseCase.mode, "", looks)
+		if db.Route != RouteRuleFast || db.Tier != "tier_0a" || db.Budget.ReserveQuotaUnits != 0 || db.RuleAction == nil || db.RuleAction.Kind != "auto_baseline" {
+			t.Fatalf("baseline case (%q, %q) expected tier_0a auto_baseline 0 quota, got %+v", baseCase.prompt, baseCase.mode, db)
+		}
+	}
+
+	// (c) System prompt contains denoise/grain discipline & RouteVariants directive
+	sysVar := buildSystemPrompt(RouteVariants)
+	for _, want := range []string{"denoise_chroma", "denoise_luma", "grain.amount", "generate_variants", "RouteVariants"} {
+		if !strings.Contains(sysVar, want) {
+			t.Fatalf("expected %q in RouteVariants system prompt", want)
+		}
+	}
+
+	// (d) RouteVariants retries with text-only nudge if first LLM turn omits generate_variants,
+	// then cleanly succeeds with awaiting_selection and 3 variants (plus prunes inert all-zero local_ops!)
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+	var sawNudgeTextOnly bool
+	var sawPromptReminder bool
+	mockVarRetry := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			if callIndex == 0 {
+				for _, m := range req.Messages {
+					for _, p := range m.Parts {
+						if p.Type == "text" && strings.Contains(p.Text, "generate_variants") {
+							sawPromptReminder = true
+						}
+					}
+				}
+				// Turn 1: model mistakenly replies with plain text instead of calling generate_variants
+				return &llm.ChatResponse{
+					Model:   "gpt-5.4",
+					Content: "我建议可以尝试清透、电影感和胶片三种风格。",
+					Usage:   llm.Usage{PromptTokens: 700, CompletionTokens: 30},
+				}, nil
+			}
+			// Turn 2: verify text-only nudge (0 images sent!)
+			hasImg := false
+			hasNudge := false
+			for _, m := range req.Messages {
+				if m.HasImage() {
+					hasImg = true
+				}
+				if m.Role == "user" && strings.Contains(m.Content, "请直接调用 generate_variants") {
+					hasNudge = true
+				}
+			}
+			if !hasImg && hasNudge {
+				sawNudgeTextOnly = true
+			}
+			return &llm.ChatResponse{
+				Model: "gpt-5.4",
+				ToolCalls: []llm.ToolCall{{
+					ID: "gv_1", Type: "function",
+					Function: llm.FunctionCall{
+						Name: "generate_variants",
+						Arguments: `{"variants":[
+							{"label":"通透自然质感","style_hint":"clean","mode":"patch","recipe_ops":{"tone":{"exposure":0.25,"shadows":20},"detail":{"denoise_chroma":25,"denoise_luma":15}},"local_ops":[{"id":"loc_empty","name":"空层","target":{"kind":"region","region":"subject"},"adjust":{}}]},
+							{"label":"电影氛围定调","style_hint":"cinematic","mode":"patch","recipe_ops":{"look":{"look_id":"cinematic_teal_orange","strength":60},"tone":{"contrast":14}}},
+							{"label":"富士胶片情绪","style_hint":"film","mode":"patch","recipe_ops":{"look":{"look_id":"fuji_classic_neg","strength":65},"tone":{"highlights":-15}}}
+						]}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 500, CompletionTokens: 180},
+			}, nil
+		},
+	}
+
+	orchVar := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockVarRetry, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	outVar, err := orchVar.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "variants", Prompt: "你看着办就行",
+	})
+	if err != nil {
+		t.Fatalf("variants nudge retry run failed: %v", err)
+	}
+	if outVar.Run.Status != "awaiting_selection" {
+		t.Fatalf("expected awaiting_selection after nudge retry, got %s (%s)", outVar.Run.Status, outVar.Run.ErrorMsg)
+	}
+	if !sawPromptReminder || !sawNudgeTextOnly {
+		t.Fatalf("expected prompt reminder (%v) and text-only nudge (%v)", sawPromptReminder, sawNudgeTextOnly)
+	}
+	if len(mockVarRetry.Requests) != 2 {
+		t.Fatalf("expected 2 LLM calls (initial text + text-only retry), got %d", len(mockVarRetry.Requests))
+	}
+	// Verify variants_ready event carries 3 persisted sandbox candidates and empty local_ops was pruned!
+	varEvs, err := fx.st.ListAgentEventsAfter(ctx, fx.ten.ID, outVar.Run.ID, 0)
+	if err != nil {
+		t.Fatalf("ListAgentEventsAfter: %v", err)
+	}
+	var variantsCount int
+	for _, ev := range varEvs {
+		if ev.EventType == "variants_ready" {
+			var payload struct {
+				Variants []struct {
+					CandidateID string            `json:"candidate_id"`
+					Recipe      recipe.EditRecipe `json:"recipe"`
+				} `json:"variants"`
+			}
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
+				t.Fatalf("unmarshal variants_ready: %v", err)
+			}
+			variantsCount = len(payload.Variants)
+			for _, vc := range payload.Variants {
+				if _, gerr := fx.st.GetSandboxCandidate(ctx, fx.ten.ID, vc.CandidateID); gerr != nil {
+					t.Fatalf("sandbox candidate %s not persisted: %v", vc.CandidateID, gerr)
+				}
+			}
+			if len(payload.Variants) > 0 && len(payload.Variants[0].Recipe.LocalOps) != 0 {
+				t.Fatalf("expected all-zero inert local_op pruned from variant 1, got %+v", payload.Variants[0].Recipe.LocalOps)
+			}
+		}
+	}
+	if variantsCount != 3 {
+		t.Fatalf("expected 3 variants in variants_ready event, got %d", variantsCount)
+	}
+
+	// (e) End-to-end Tier 0a auto_baseline execution: 0 LLM calls, 0 quota used, commits SolveBaseline recipe!
+	fxBase := setupHarnessFixture(t)
+	llmCalled := false
+	orchBase := NewOrchestrator(Config{
+		Store: fxBase.st, Storage: fxBase.fs, Engine: fxBase.eng,
+		LLM: &llm.MockClient{
+			Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+				llmCalled = true
+				return nil, nil
+			},
+		},
+		Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	outBase, err := orchBase.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fxBase.ten.ID, AssetID: fxBase.ast.ID, Mode: "baseline", Prompt: "光学自动纠偏",
+	})
+	if err != nil {
+		t.Fatalf("auto_baseline run failed: %v", err)
+	}
+	if llmCalled {
+		t.Fatalf("mode=baseline MUST NOT invoke LLM")
+	}
+	if outBase.Run.Status != "committed" || outBase.Route.Route != RouteRuleFast || outBase.Route.Tier != "tier_0a" {
+		t.Fatalf("unexpected auto_baseline outcome: status=%s route=%+v", outBase.Run.Status, outBase.Route)
+	}
+	tenBase, _ := fxBase.st.GetTenant(ctx, fxBase.ten.ID)
+	if tenBase.UsedQuotaUnits != 0 || tenBase.ReservedQuotaUnits != 0 {
+		t.Fatalf("auto_baseline MUST consume 0 quota units, got used=%d reserved=%d", tenBase.UsedQuotaUnits, tenBase.ReservedQuotaUnits)
+	}
+}

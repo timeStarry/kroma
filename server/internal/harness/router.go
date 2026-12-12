@@ -34,7 +34,7 @@ func BudgetForRoute(route string) Budget {
 	case RouteFastDelta:
 		return Budget{MaxVLMVisionCalls: 0, MaxTotalLLMCalls: 2, MaxToolSteps: 3, WallTimeout: 35 * time.Second, ReserveQuotaUnits: 25}
 	case RouteVariants:
-		return Budget{MaxVLMVisionCalls: 1, MaxTotalLLMCalls: 2, MaxToolSteps: 3, WallTimeout: 75 * time.Second, ReserveQuotaUnits: 80}
+		return Budget{MaxVLMVisionCalls: 1, MaxTotalLLMCalls: 3, MaxToolSteps: 4, WallTimeout: 90 * time.Second, ReserveQuotaUnits: 80}
 	case RouteReference:
 		return Budget{MaxVLMVisionCalls: 2, MaxTotalLLMCalls: 4, MaxToolSteps: 7, WallTimeout: 90 * time.Second, ReserveQuotaUnits: 120}
 	case RouteBatchAudit:
@@ -46,7 +46,7 @@ func BudgetForRoute(route string) Budget {
 
 // RuleAction describes a Tier 0a deterministic local edit executed with 0 LLM tokens.
 type RuleAction struct {
-	Kind      string  `json:"kind"` // undo | reset | rollback_version | remove_grain | remove_look | set_look | set_crop | rotate_90 | single_axis
+	Kind      string  `json:"kind"` // undo | reset | rollback_version | auto_baseline | remove_grain | remove_look | set_look | set_crop | rotate_90 | single_axis
 	Field     string  `json:"field,omitempty"`
 	OpMode    string  `json:"op_mode,omitempty"` // patch | delta
 	FloatVal  float64 `json:"float_val,omitempty"`
@@ -87,6 +87,10 @@ var (
 		"电影", "日系", "港风", "森系", "胶片", "复古", "赛博", "杂志", "高端", "欧美",
 		"王家卫", "情绪", "氛围", "定调", "质感", "风格", "大片", "糖水", "油画", "黑白",
 		"cinematic", "editorial", "vintage", "moody", "film look", "aesthetic", "cyberpunk", "monochrome",
+	}
+
+	openEndedAutoKeywords = []string{
+		"你看着办", "看着办", "看着调", "随便调", "自动修", "一键精修", "帮我修", "auto grade",
 	}
 
 	fastDeltaRegex = regexp.MustCompile(`(?i)(天空|肤色|皮肤|主体|背景|绿植|高光|阴影|暗部|亮部|曝光|亮度|明度|对比度|清晰度|去雾|饱和度|自然饱和|锐化|颗粒|稍微亮|再亮|更亮|稍微暗|再暗|更暗|sky|skin|subject|background|highlights|shadows|exposure|brightness|contrast|clarity|dehaze|saturation|vibrance|sharpness|brighter|darker)`)
@@ -144,6 +148,17 @@ func ClassifyIntent(prompt, mode, refAssetID string, looks []engine.LookInfo) Ro
 
 	// Explicit mode overrides
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "baseline":
+		return RouteDecision{
+			Route:  RouteRuleFast,
+			Tier:   "tier_0a",
+			Reason: "explicit deterministic optical baseline mode (0 LLM tokens)",
+			RuleAction: &RuleAction{
+				Kind:    "auto_baseline",
+				Summary: "光学自动纠偏（曝光 / 白平衡 / 高感降噪）",
+			},
+			Budget: BudgetForRoute(RouteRuleFast),
+		}
 	case RouteBatchAudit:
 		return RouteDecision{Route: RouteBatchAudit, Tier: "tier_2", Reason: "explicit batch_audit mode", Budget: BudgetForRoute(RouteBatchAudit)}
 	case RouteReference:
@@ -308,6 +323,12 @@ func matchTier0aRule(prompt, lower string, looks []engine.LookInfo) *RuleAction 
 		return &RuleAction{Kind: "reset", Summary: "复位全部参数至原片"}
 	}
 
+	// 2b. Deterministic Optical Auto-Baseline (0 LLM tokens, 0 quota)
+	switch trimmed {
+	case "光学自动纠偏", "自动纠偏", "一键光学纠偏", "一键纠偏", "auto baseline", "auto enhance baseline":
+		return &RuleAction{Kind: "auto_baseline", Summary: "光学自动纠偏（曝光 / 白平衡 / 高感降噪）"}
+	}
+
 	// 3. Pure Remove Grain
 	switch trimmed {
 	case "去颗粒", "去掉颗粒", "关闭颗粒", "不要颗粒", "取消颗粒", "remove grain", "no grain":
@@ -451,6 +472,11 @@ func matchTier0aRule(prompt, lower string, looks []engine.LookInfo) *RuleAction 
 func isEligibleFastDelta(prompt, lower string) bool {
 	if len([]rune(prompt)) == 0 || len([]rune(prompt)) > 36 {
 		return false
+	}
+	for _, kw := range openEndedAutoKeywords {
+		if strings.Contains(lower, kw) {
+			return false
+		}
 	}
 	for _, kw := range complexAestheticKeywords {
 		if strings.Contains(lower, kw) {

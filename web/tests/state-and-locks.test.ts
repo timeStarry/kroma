@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  formatZeroPromptUserLabel,
   KromaApiClient,
   normalizeBatchEnvelope,
   normalizeCritic,
   normalizeQuota,
   parseSseChunkBuffer,
+  resolveAutoCtaLabel,
   type AgentSseEvent,
 } from "../src/api/client";
 import { runLocalDeterministicAgent } from "../src/engine/localAgent";
@@ -80,6 +82,31 @@ describe("Anti-AI-Overwrite Lock Gate & Local Agent", () => {
     expect(res.variants).toHaveLength(3);
     expect(res.variants?.[0].critic).toBeNull();
     expect(res.critic).toBeNull();
+  });
+
+  it("supports zero-prompt auto-enhance, baseline optical correction, and dynamic CTA labels", () => {
+    expect(formatZeroPromptUserLabel("", "auto")).toBe("AI 一键自动精修");
+    expect(formatZeroPromptUserLabel("   ", "variants")).toBe("一键生成 3 套调色方案");
+    expect(formatZeroPromptUserLabel("", "reference")).toBe("一键迁移参考风格");
+    expect(formatZeroPromptUserLabel("", "baseline")).toBe("光学自动纠偏（0 额度）");
+    expect(formatZeroPromptUserLabel("天空压暗", "auto")).toBe("天空压暗");
+
+    expect(resolveAutoCtaLabel("", "auto", false)).toBe("一键精修");
+    expect(resolveAutoCtaLabel("", "variants", false)).toBe("一键 3 方案");
+    expect(resolveAutoCtaLabel("", "reference", true)).toBe("一键迁移");
+    expect(resolveAutoCtaLabel("", "auto", true)).toBe("一键迁移");
+    expect(resolveAutoCtaLabel("微调", "auto", false)).toBe("执行");
+
+    const base = createDefaultRecipe();
+    const baselineRes = runLocalDeterministicAgent("", "baseline", base, []);
+    expect(baselineRes.routeTier).toBe("tier_0a");
+    expect(baselineRes.recipe?.detail.denoise_luma).toBeGreaterThan(0);
+    expect(baselineRes.recipe?.detail.denoise_chroma).toBeGreaterThan(0);
+    expect(baselineRes.recipe?.grain.amount).toBe(0);
+
+    const zeroAuto = runLocalDeterministicAgent("", "auto", base, []);
+    expect(zeroAuto.recipe?.tone.shadows).toBeGreaterThan(0);
+    expect(zeroAuto.recipe?.grain.amount).toBe(0);
   });
 });
 

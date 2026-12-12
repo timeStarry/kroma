@@ -3,13 +3,26 @@ package harness
 import "kroma/server/internal/llm"
 
 // ToolsForRoute implements the Progressive Tool Registry (HARNESS.md Section 3).
-//   - Base single-image modes (fast_delta, standard, variants): ONLY the 5 core * tools
+//   - Base single-image modes (fast_delta, standard): ONLY the 5 core * tools
+//   - Variants mode (variants): ONLY generate_variants + inspect_history (structurally excludes propose_recipe)
 //   - Reference mode: 5 core * tools + 2 reference tools (extract_style_ref, fit_reference_transfer)
 //   - Batch mode: batch tools + core inspection/patching tools
 //
 // Security invariant: NO tenant_id parameter, NO arbitrary asset_id parameter on single-image tools,
 // and NO write_taste_memory tool (to prevent prompt-injection memory poisoning).
 func ToolsForRoute(route string) []llm.ToolDef {
+	switch route {
+	case RouteVariants:
+		return []llm.ToolDef{
+			toolGenerateVariants(),
+			toolInspectHistory(),
+		}
+	case RouteBatchAudit:
+		return []llm.ToolDef{
+			toolProposeRecipe(),
+			toolInspectHistory(),
+		}
+	}
 	core := []llm.ToolDef{
 		toolInspectHistory(),
 		toolSolveBaseline(),
@@ -17,17 +30,10 @@ func ToolsForRoute(route string) []llm.ToolDef {
 		toolProposeRecipe(),
 		toolGenerateVariants(),
 	}
-	switch route {
-	case RouteReference:
+	if route == RouteReference {
 		return append(core, toolExtractStyleRef(), toolFitReferenceTransfer())
-	case RouteBatchAudit:
-		return []llm.ToolDef{
-			toolProposeRecipe(),
-			toolInspectHistory(),
-		}
-	default:
-		return core
 	}
+	return core
 }
 
 func toolInspectHistory() llm.ToolDef {

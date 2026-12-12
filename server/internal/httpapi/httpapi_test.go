@@ -927,3 +927,61 @@ func TestRound5CSPValidateCubeDelegationAndCursorSSEReplay(t *testing.T) {
 		t.Fatalf("expected 15 resumed step events after Last-Event-ID=%d, got %d", midEventID, gotSteps)
 	}
 }
+
+func TestRound6ZeroPromptDefaultModesAndBaselineRoute(t *testing.T) {
+	env := newAPITestEnv(t)
+	tok := env.devLogin(t, "ten_r6", "r6@studio.local")
+
+	reqP := httptest.NewRequest(http.MethodPost, "/api/v1/projects", strings.NewReader(`{"name":"R6 Shoot"}`))
+	reqP.Header.Set("Authorization", "Bearer "+tok)
+	rrP := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrP, reqP)
+	var proj struct{ Project struct{ ID string `json:"id"` } `json:"project"` }
+	_ = json.Unmarshal(rrP.Body.Bytes(), &proj)
+
+	reqS := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+proj.Project.ID+"/samples", nil)
+	reqS.Header.Set("Authorization", "Bearer "+tok)
+	rrS := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrS, reqS)
+	var samp struct {
+		Assets []struct{ ID string `json:"id"` } `json:"assets"`
+	}
+	_ = json.Unmarshal(rrS.Body.Bytes(), &samp)
+	assetID := samp.Assets[0].ID
+
+	// 1. Empty prompt in baseline mode -> 202 Accepted, tier_0a rule_fast, 0 quota!
+	reqBase := httptest.NewRequest(http.MethodPost, "/api/v1/assets/"+assetID+"/agent/runs", strings.NewReader(`{"mode":"baseline","prompt":""}`))
+	reqBase.Header.Set("Authorization", "Bearer "+tok)
+	rrBase := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrBase, reqBase)
+	if rrBase.Code != http.StatusAccepted || !strings.Contains(rrBase.Body.String(), `"route":"rule_fast"`) || !strings.Contains(rrBase.Body.String(), `"tier":"tier_0a"`) {
+		t.Fatalf("expected 202 tier_0a rule_fast for empty-prompt baseline mode, got %d %s", rrBase.Code, rrBase.Body.String())
+	}
+
+	// 2. Empty prompt in auto mode -> 202 Accepted, tier_1 standard!
+	reqAuto := httptest.NewRequest(http.MethodPost, "/api/v1/assets/"+assetID+"/agent/runs", strings.NewReader(`{"mode":"auto"}`))
+	reqAuto.Header.Set("Authorization", "Bearer "+tok)
+	rrAuto := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrAuto, reqAuto)
+	if rrAuto.Code != http.StatusAccepted || !strings.Contains(rrAuto.Body.String(), `"route":"standard"`) {
+		t.Fatalf("expected 202 standard for empty-prompt auto mode, got %d %s", rrAuto.Code, rrAuto.Body.String())
+	}
+
+	// 3. Empty prompt in variants mode -> 202 Accepted, route=variants!
+	reqVar := httptest.NewRequest(http.MethodPost, "/api/v1/assets/"+assetID+"/agent/runs", strings.NewReader(`{"mode":"variants","prompt":""}`))
+	reqVar.Header.Set("Authorization", "Bearer "+tok)
+	rrVar := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrVar, reqVar)
+	if rrVar.Code != http.StatusAccepted || !strings.Contains(rrVar.Body.String(), `"route":"variants"`) {
+		t.Fatalf("expected 202 variants for empty-prompt variants mode, got %d %s", rrVar.Code, rrVar.Body.String())
+	}
+
+	// 4. Reference mode without ref_asset_id -> 400 Bad Request!
+	reqRefBad := httptest.NewRequest(http.MethodPost, "/api/v1/assets/"+assetID+"/agent/runs", strings.NewReader(`{"mode":"reference","prompt":""}`))
+	reqRefBad.Header.Set("Authorization", "Bearer "+tok)
+	rrRefBad := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrRefBad, reqRefBad)
+	if rrRefBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when reference mode lacks ref_asset_id, got %d %s", rrRefBad.Code, rrRefBad.Body.String())
+	}
+}
