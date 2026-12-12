@@ -1943,13 +1943,20 @@ func (o *Orchestrator) execGenerateVariants(
 	wg.Wait()
 
 	var valid []*candidateRecord
+	var failDetails []string
 	for i, c := range out {
 		if errs[i] == nil && c != nil {
 			valid = append(valid, c)
+		} else if errs[i] != nil {
+			o.logger.Warn("generate_variants item failed", "run_id", run.ID, "idx", i, "label", args.Variants[i].Label, "err", errs[i])
+			failDetails = append(failDetails, fmt.Sprintf("variant[%d](%s): %v", i, args.Variants[i].Label, errs[i]))
 		}
 	}
-	if len(valid) == 0 {
-		return nil, errors.New("all variants failed rendering")
+	if len(valid) < 2 {
+		if len(failDetails) == 0 {
+			return nil, errors.New("fewer than 2 valid variants produced; retry generate_variants with 3 valid variants using mode='patch'")
+		}
+		return nil, fmt.Errorf("only %d/%d variants succeeded (need at least 2); fix these schema/render errors and retry generate_variants with mode='patch': %s", len(valid), len(args.Variants), strings.Join(failDetails, "; "))
 	}
 	return valid, nil
 }

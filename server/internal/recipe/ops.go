@@ -104,16 +104,19 @@ func (tp *LocalTargetPatch) applyTo(dst *LocalTarget, isNew bool) {
 }
 
 // LocalOpPatch supports upserting, delta-updating, or removing a local adjustment layer.
+// Supports both canonical nested `target: {kind, region, feather}` and flat shorthand `region`.
 type LocalOpPatch struct {
-	Action  string            `json:"action,omitempty"` // "upsert" (default) | "remove"
-	ID      string            `json:"id,omitempty"`
-	Name    string            `json:"name,omitempty"`
-	Enabled *bool             `json:"enabled,omitempty"`
-	Opacity *float64          `json:"opacity,omitempty"`
-	Invert  *bool             `json:"invert,omitempty"`
-	Feather *float64          `json:"feather,omitempty"`
-	Target  *LocalTargetPatch `json:"target,omitempty"`
-	Adjust  map[string]any    `json:"adjust,omitempty"`
+	Action         string            `json:"action,omitempty"` // "upsert" (default) | "remove"
+	ID             string            `json:"id,omitempty"`
+	Name           string            `json:"name,omitempty"`
+	Region         string            `json:"region,omitempty"`
+	SubtractRegion *string           `json:"subtract_region,omitempty"`
+	Enabled        *bool             `json:"enabled,omitempty"`
+	Opacity        *float64          `json:"opacity,omitempty"`
+	Invert         *bool             `json:"invert,omitempty"`
+	Feather        *float64          `json:"feather,omitempty"`
+	Target         *LocalTargetPatch `json:"target,omitempty"`
+	Adjust         map[string]any    `json:"adjust,omitempty"`
 }
 
 // ApplyOps applies a patch or delta map + optional local_ops patches onto base,
@@ -476,6 +479,19 @@ func applyFieldOp(r *EditRecipe, path string, val any, isDelta bool) error {
 }
 
 func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) error {
+	// Normalize flat region shorthand into canonical LocalTargetPatch so VLM calls using
+	// {"region": "sky", "adjust": {...}} never silently fall back to "subject".
+	if lp.Target == nil && strings.TrimSpace(lp.Region) != "" {
+		lp.Target = &LocalTargetPatch{
+			Kind:           "region",
+			Region:         strings.TrimSpace(lp.Region),
+			SubtractRegion: lp.SubtractRegion,
+			Feather:        lp.Feather,
+		}
+	} else if lp.Target != nil && lp.Target.Region == "" && strings.TrimSpace(lp.Region) != "" {
+		lp.Target.Region = strings.TrimSpace(lp.Region)
+	}
+
 	matchIdx := -1
 	for i := range r.LocalOps {
 		if lp.ID != "" && r.LocalOps[i].ID == lp.ID {

@@ -93,6 +93,58 @@ func toolSearchLooks() llm.ToolDef {
 	}
 }
 
+const recipeOpsSchemaDesc = "EditRecipe v2 global sections (use exact keys ONLY): " +
+	"wb: {mode: 'as_shot'|'auto'|'custom', temp: 2000..20000, tint: -150..150}; " +
+	"tone: {exposure: -4..4, contrast/highlights/shadows/whites/blacks: -100..100}; " +
+	"presence: {dehaze/clarity: -100..100}; " +
+	"color_grading: {shadows/midtones/highlights: {hue: 0..360, sat: 0..100, luma: -100..100}, balance: -100..100, blending: 0..100}; " +
+	"hsl: {red/orange/yellow/green/aqua/blue/purple/magenta: {h/s/l: -100..100}}; " +
+	"color: {vibrance/saturation: -100..100}; " +
+	"look: {look_id: '<catalog_id>'|null, strength: 0..100}; " +
+	"detail: {sharpness/sharpness_mask/denoise_luma/denoise_chroma: 0..100}; " +
+	"grain: {amount/size/roughness: 0..100}."
+
+func localOpsArraySchema() map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": "Optional semantic region or parametric local adjustments (max 8 layers; omit empty layers). Supported regions: sky, skin, subject, foliage, background, highlights_zone, shadows_zone.",
+		"items": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":      map[string]any{"type": "string"},
+				"name":    map[string]any{"type": "string"},
+				"enabled": map[string]any{"type": "boolean"},
+				"opacity": map[string]any{"type": "number", "minimum": 0, "maximum": 100},
+				"invert":  map[string]any{"type": "boolean"},
+				"target": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"kind":            map[string]any{"type": "string", "enum": []string{"region", "linear", "radial", "luma_range", "color_range"}},
+						"region":          map[string]any{"type": "string", "enum": []string{"sky", "skin", "subject", "foliage", "background", "highlights_zone", "shadows_zone"}},
+						"subtract_region": map[string]any{"type": "string"},
+						"feather":         map[string]any{"type": "number", "minimum": 0, "maximum": 1},
+					},
+					"required": []string{"kind", "region"},
+				},
+				"adjust": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"exposure":   map[string]any{"type": "number"},
+						"contrast":   map[string]any{"type": "number"},
+						"highlights": map[string]any{"type": "number"},
+						"shadows":    map[string]any{"type": "number"},
+						"temp":       map[string]any{"type": "number"},
+						"tint":       map[string]any{"type": "number"},
+						"saturation": map[string]any{"type": "number"},
+						"clarity":    map[string]any{"type": "number"},
+					},
+				},
+			},
+			"required": []string{"target", "adjust"},
+		},
+	}
+}
+
 func toolProposeRecipe() llm.ToolDef {
 	return llm.ToolDef{
 		Type: "function",
@@ -104,16 +156,12 @@ func toolProposeRecipe() llm.ToolDef {
 				"properties": map[string]any{
 					"base_revision_id":  map[string]any{"type": "string", "description": "Optional historical revision ID to branch from."},
 					"base_candidate_id": map[string]any{"type": "string", "description": "Optional sandbox candidate ID from an earlier tool call in this run."},
-					"mode":              map[string]any{"type": "string", "enum": []string{"patch", "delta"}},
-					"recipe_ops":        map[string]any{"type": "object", "description": "EditRecipe v2 global sections (wb, tone, presence, curve, color_grading, hsl, color, look, detail, grain, geometry)."},
-					"local_ops": map[string]any{
-						"type":        "array",
-						"description": "Optional semantic region or parametric local adjustments (max 8 layers). Regions: sky, skin, subject, foliage, background, highlights_zone, shadows_zone.",
-						"items":       map[string]any{"type": "object"},
-					},
-					"render_compare": map[string]any{"type": "string", "enum": []string{"none", "before_after", "triptych"}},
-					"summary":        map[string]any{"type": "string", "description": "Concise Chinese summary of the grading adjustment."},
-					"finalize":       map[string]any{"type": "boolean", "description": "Set true to commit immediately when Critic returns PASS/WARN."},
+					"mode":              map[string]any{"type": "string", "enum": []string{"patch", "delta"}, "description": "Use 'patch' for absolute values (recommended for full grading, e.g. wb.temp=5200); use 'delta' ONLY for relative offsets (e.g. wb.temp=-300)."},
+					"recipe_ops":        map[string]any{"type": "object", "description": recipeOpsSchemaDesc},
+					"local_ops":         localOpsArraySchema(),
+					"render_compare":    map[string]any{"type": "string", "enum": []string{"none", "before_after", "triptych"}},
+					"summary":           map[string]any{"type": "string", "description": "Concise Chinese summary of the grading adjustment."},
+					"finalize":          map[string]any{"type": "boolean", "description": "Set true to commit immediately when Critic returns PASS/WARN."},
 				},
 				"required": []string{"mode", "recipe_ops", "summary"},
 			},
@@ -126,7 +174,7 @@ func toolGenerateVariants() llm.ToolDef {
 		Type: "function",
 		Function: llm.FunctionSchema{
 			Name:        "generate_variants",
-			Description: "Generate 2 to 3 distinct candidate color-grading variants, run Critic v2 on each, and pause for user selection without polluting the Revision DAG.",
+			Description: "Generate 3 distinct candidate color-grading variants, run Critic v2 on each, and pause for user selection without polluting the Revision DAG. Always use mode='patch' with exact EditRecipe v2 absolute values (e.g. wb.temp=5400, NOT delta!).",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -137,13 +185,13 @@ func toolGenerateVariants() llm.ToolDef {
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"label":      map[string]any{"type": "string"},
-								"style_hint": map[string]any{"type": "string"},
-								"mode":       map[string]any{"type": "string", "enum": []string{"patch", "delta"}},
-								"recipe_ops": map[string]any{"type": "object"},
-								"local_ops":  map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+								"label":      map[string]any{"type": "string", "description": "Short Chinese variant title (4-10 chars)."},
+								"style_hint": map[string]any{"type": "string", "description": "Concise 1-sentence Chinese description of mood & visual focus."},
+								"mode":       map[string]any{"type": "string", "enum": []string{"patch", "delta"}, "description": "Prefer 'patch' with absolute EditRecipe values (e.g. wb.temp=5200, detail.denoise_luma=20)."},
+								"recipe_ops": map[string]any{"type": "object", "description": recipeOpsSchemaDesc},
+								"local_ops":  localOpsArraySchema(),
 							},
-							"required": []string{"label", "mode", "recipe_ops"},
+							"required": []string{"label", "style_hint", "mode", "recipe_ops"},
 						},
 					},
 				},
