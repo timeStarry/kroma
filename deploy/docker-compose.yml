@@ -3,6 +3,12 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      args:
+        IMAGE_REGISTRY: ${IMAGE_REGISTRY:-docker.io/library}
+        CARGO_MIRROR_URL: ${CARGO_MIRROR_URL:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+        APT_MIRROR: ${APT_MIRROR:-}
     container_name: kroma
     restart: unless-stopped
     env_file:
