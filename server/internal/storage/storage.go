@@ -89,7 +89,7 @@ func (fs *LocalFS) Put(ctx context.Context, tenantID, key string, r io.Reader) (
 		}
 	}()
 
-	n, copyErr := io.Copy(tmp, r)
+	n, copyErr := copyContext(ctx, tmp, r)
 	closeErr := tmp.Close()
 	if copyErr != nil {
 		return 0, copyErr
@@ -154,24 +154,79 @@ func (fs *LocalFS) ReadBytes(ctx context.Context, tenantID, key string) ([]byte,
 }
 
 func (fs *LocalFS) CopyToPath(ctx context.Context, tenantID, key, dstPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rc, _, err := fs.Open(ctx, tenantID, key)
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+
+	dstDir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// Write to a sibling temp file and atomically rename so an existing dstPath is never
+	// truncated or corrupted if copy fails or ctx is cancelled mid-stream.
+	tmp, err := os.CreateTemp(dstDir, ".tmp-copy-*")
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(out, rc)
-	closeErr := out.Close()
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	_, copyErr := copyContext(ctx, tmp, rc)
+	closeErr := tmp.Close()
 	if copyErr != nil {
 		return copyErr
 	}
-	return closeErr
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		_ = err
+	}
+	if err := os.Rename(tmpName, dstPath); err != nil {
+		return fmt.Errorf("atomic copy rename: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// copyContext streams from src to dst in 32 KiB chunks while observing ctx cancellation.
+func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
+	buf := make([]byte, 32*1024)
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			nw, werr := dst.Write(buf[:nr])
+			if nw > 0 {
+				written += int64(nw)
+			}
+			if werr != nil {
+				return written, werr
+			}
+			if nr != nw {
+				return written, io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return written, nil
+			}
+			return written, rerr
+		}
+	}
 }
 
 func (fs *LocalFS) Delete(ctx context.Context, tenantID, key string) error {

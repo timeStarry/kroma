@@ -23,6 +23,7 @@ type Engine interface {
 	RenderExport(ctx context.Context, params RenderExportParams) (*RenderExportResult, error)
 	ExportXMP(ctx context.Context, params ExportXMPParams) (*ExportXMPResult, error)
 	ExportCube(ctx context.Context, params ExportCubeParams) (*ExportCubeResult, error)
+	ValidateCube(ctx context.Context, params ValidateCubeParams) (*ValidateCubeResult, error)
 	ClusterBatch(ctx context.Context, params ClusterBatchParams) (*ClusterBatchResult, error)
 	PropagateAnchor(ctx context.Context, params PropagateAnchorParams) (*PropagateAnchorResult, error)
 	RenderContactSheet(ctx context.Context, params RenderContactSheetParams) (*RenderContactSheetResult, error)
@@ -341,6 +342,17 @@ type ExportCubeParams struct {
 type ExportCubeResult struct {
 	Size  int   `json:"size"`
 	Bytes int64 `json:"bytes"`
+}
+
+type ValidateCubeParams struct {
+	CubePath string `json:"cube_path"`
+}
+
+type ValidateCubeResult struct {
+	Size      int        `json:"size"`
+	DomainMin [3]float32 `json:"domain_min"`
+	DomainMax [3]float32 `json:"domain_max"`
+	Title     string     `json:"title,omitempty"`
 }
 
 type ClusterBatchItem struct {

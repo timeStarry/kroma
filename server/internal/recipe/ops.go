@@ -128,249 +128,312 @@ func ApplyOps(base EditRecipe, mode string, recipeOps map[string]any, localPatch
 
 	out := base.Clone()
 	flat := make(map[string]any)
-	flattenMap("", recipeOps, flat)
+	if err := flattenMap("", recipeOps, flat); err != nil {
+		return out, nil, err
+	}
 
-	for path, rawVal := range flat {
+	// Sort canonical keys so application is 100% deterministic.
+	paths := make([]string, 0, len(flat))
+	for path := range flat {
 		if strings.HasPrefix(path, "local_ops") {
 			continue
 		}
-		if err := applyFieldOp(&out, path, rawVal, mode == "delta"); err != nil {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+
+	// Validate & apply all global field ops before deriving implicit wb.mode changes.
+	for _, path := range paths {
+		if err := applyFieldOp(&out, path, flat[path], mode == "delta"); err != nil {
 			return out, nil, err
+		}
+	}
+
+	// Only auto-switch wb.mode from "as_shot" -> "custom" when wb.mode was NOT explicitly specified
+	// and wb.temp or wb.tint was modified away from neutral defaults.
+	if _, explicitWBMode := flat["wb.mode"]; !explicitWBMode {
+		_, touchedTemp := flat["wb.temp"]
+		_, touchedTint := flat["wb.tint"]
+		if out.WB.Mode == "as_shot" && ((touchedTemp && math.Abs(out.WB.Temp-5500) > 1) || (touchedTint && math.Abs(out.WB.Tint) > 0.5)) {
+			out.WB.Mode = "custom"
 		}
 	}
 
 	// If local_ops was also provided inline inside recipeOps and localPatches is empty, decode it.
 	if len(localPatches) == 0 {
 		if rawLocal, ok := recipeOps["local_ops"]; ok && rawLocal != nil {
-			if b, err := json.Marshal(rawLocal); err == nil {
-				var parsed []LocalOpPatch
-				if err := json.Unmarshal(b, &parsed); err == nil {
-					localPatches = parsed
-				}
+			b, err := json.Marshal(rawLocal)
+			if err != nil {
+				return out, nil, fmt.Errorf("invalid inline local_ops: %w", err)
 			}
+			var parsed []LocalOpPatch
+			if err := json.Unmarshal(b, &parsed); err != nil {
+				return out, nil, fmt.Errorf("invalid inline local_ops: %w", err)
+			}
+			localPatches = parsed
 		}
 	}
 
 	for idx, lp := range localPatches {
-		applyLocalOpPatch(&out, lp, mode == "delta", idx)
+		if err := applyLocalOpPatch(&out, lp, mode == "delta", idx); err != nil {
+			return out, nil, err
+		}
 	}
 
 	clamped := out.NormalizeAndClamp()
 	return out, clamped, nil
 }
 
-func flattenMap(prefix string, m map[string]any, out map[string]any) {
-	for k, v := range m {
+func flattenMap(prefix string, m map[string]any, out map[string]any) error {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		v := m[k]
 		key := k
 		if prefix != "" {
 			key = prefix + "." + k
 		}
 		if sub, ok := v.(map[string]any); ok {
-			flattenMap(key, sub, out)
+			if err := flattenMap(key, sub, out); err != nil {
+				return err
+			}
 			continue
+		}
+		if _, dup := out[key]; dup {
+			return fmt.Errorf("duplicate canonical EditRecipe field path %q", key)
 		}
 		out[key] = v
 	}
+	return nil
 }
 
 func toFloat(v any) (float64, bool) {
+	var f float64
 	switch x := v.(type) {
 	case float64:
-		return x, true
+		f = x
 	case float32:
-		return float64(x), true
+		f = float64(x)
 	case int:
-		return float64(x), true
+		f = float64(x)
 	case int64:
-		return float64(x), true
+		f = float64(x)
 	case json.Number:
-		f, err := x.Float64()
-		return f, err == nil
+		var err error
+		f, err = x.Float64()
+		if err != nil {
+			return 0, false
+		}
 	default:
 		return 0, false
 	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
 }
 
-func applyFloat(dst *float64, v any, isDelta bool) {
+func applyFloat(path string, dst *float64, v any, isDelta bool) error {
 	f, ok := toFloat(v)
 	if !ok {
-		return
+		return fmt.Errorf("invalid numeric value for field %q", path)
 	}
 	if isDelta {
 		*dst += f
 	} else {
 		*dst = f
 	}
+	return nil
 }
 
-func applyCurve(dst *[][2]float64, v any) {
+func applyCurve(path string, dst *[][2]float64, v any) error {
 	if v == nil {
 		*dst = [][2]float64{}
-		return
+		return nil
 	}
 	b, err := json.Marshal(v)
 	if err != nil {
-		return
+		return fmt.Errorf("invalid curve value for field %q: %w", path, err)
 	}
 	var pts [][2]float64
-	if err := json.Unmarshal(b, &pts); err == nil {
-		*dst = pts
+	if err := json.Unmarshal(b, &pts); err != nil {
+		return fmt.Errorf("invalid curve points for field %q: %w", path, err)
 	}
+	for _, pt := range pts {
+		if math.IsNaN(pt[0]) || math.IsInf(pt[0], 0) || math.IsNaN(pt[1]) || math.IsInf(pt[1], 0) {
+			return fmt.Errorf("non-finite curve point in field %q", path)
+		}
+	}
+	*dst = pts
+	return nil
 }
 
 func applyFieldOp(r *EditRecipe, path string, val any, isDelta bool) error {
 	switch path {
 	case "geometry.crop.x":
-		applyFloat(&r.Geometry.Crop.X, val, isDelta)
+		return applyFloat(path, &r.Geometry.Crop.X, val, isDelta)
 	case "geometry.crop.y":
-		applyFloat(&r.Geometry.Crop.Y, val, isDelta)
+		return applyFloat(path, &r.Geometry.Crop.Y, val, isDelta)
 	case "geometry.crop.width":
-		applyFloat(&r.Geometry.Crop.Width, val, isDelta)
+		return applyFloat(path, &r.Geometry.Crop.Width, val, isDelta)
 	case "geometry.crop.height":
-		applyFloat(&r.Geometry.Crop.Height, val, isDelta)
+		return applyFloat(path, &r.Geometry.Crop.Height, val, isDelta)
 	case "geometry.angle":
-		applyFloat(&r.Geometry.Angle, val, isDelta)
+		return applyFloat(path, &r.Geometry.Angle, val, isDelta)
 	case "geometry.rotate_90":
-		if f, ok := toFloat(val); ok {
-			if isDelta {
-				r.Geometry.Rotate90 += int(math.Round(f))
-			} else {
-				r.Geometry.Rotate90 = int(math.Round(f))
-			}
+		f, ok := toFloat(val)
+		if !ok {
+			return fmt.Errorf("invalid numeric value for field %q", path)
+		}
+		if isDelta {
+			r.Geometry.Rotate90 += int(math.Round(f))
+		} else {
+			r.Geometry.Rotate90 = int(math.Round(f))
 		}
 	case "geometry.flip_h":
-		if b, ok := val.(bool); ok {
-			r.Geometry.FlipH = b
+		b, ok := val.(bool)
+		if !ok {
+			return fmt.Errorf("invalid boolean value for field %q", path)
 		}
+		r.Geometry.FlipH = b
 	case "geometry.flip_v":
-		if b, ok := val.(bool); ok {
-			r.Geometry.FlipV = b
+		b, ok := val.(bool)
+		if !ok {
+			return fmt.Errorf("invalid boolean value for field %q", path)
 		}
+		r.Geometry.FlipV = b
 	case "geometry.aspect_preset":
 		if val == nil {
 			r.Geometry.AspectPreset = nil
 		} else if s, ok := val.(string); ok {
 			r.Geometry.AspectPreset = &s
+		} else {
+			return fmt.Errorf("invalid string value for field %q", path)
 		}
 
 	case "wb.mode":
-		if s, ok := val.(string); ok {
+		s, ok := val.(string)
+		if !ok {
+			return fmt.Errorf("invalid string value for field %q", path)
+		}
+		switch s {
+		case "as_shot", "auto", "custom":
 			r.WB.Mode = s
+		default:
+			return fmt.Errorf("invalid wb.mode %q: expected as_shot, auto, or custom", s)
 		}
 	case "wb.temp":
-		applyFloat(&r.WB.Temp, val, isDelta)
-		if r.WB.Mode == "as_shot" && math.Abs(r.WB.Temp-5500) > 1 {
-			r.WB.Mode = "custom"
-		}
+		return applyFloat(path, &r.WB.Temp, val, isDelta)
 	case "wb.tint":
-		applyFloat(&r.WB.Tint, val, isDelta)
-		if r.WB.Mode == "as_shot" && math.Abs(r.WB.Tint) > 0.5 {
-			r.WB.Mode = "custom"
-		}
+		return applyFloat(path, &r.WB.Tint, val, isDelta)
 
 	case "tone.exposure":
-		applyFloat(&r.Tone.Exposure, val, isDelta)
+		return applyFloat(path, &r.Tone.Exposure, val, isDelta)
 	case "tone.contrast":
-		applyFloat(&r.Tone.Contrast, val, isDelta)
+		return applyFloat(path, &r.Tone.Contrast, val, isDelta)
 	case "tone.highlights":
-		applyFloat(&r.Tone.Highlights, val, isDelta)
+		return applyFloat(path, &r.Tone.Highlights, val, isDelta)
 	case "tone.shadows":
-		applyFloat(&r.Tone.Shadows, val, isDelta)
+		return applyFloat(path, &r.Tone.Shadows, val, isDelta)
 	case "tone.whites":
-		applyFloat(&r.Tone.Whites, val, isDelta)
+		return applyFloat(path, &r.Tone.Whites, val, isDelta)
 	case "tone.blacks":
-		applyFloat(&r.Tone.Blacks, val, isDelta)
+		return applyFloat(path, &r.Tone.Blacks, val, isDelta)
 
 	case "presence.dehaze":
-		applyFloat(&r.Presence.Dehaze, val, isDelta)
+		return applyFloat(path, &r.Presence.Dehaze, val, isDelta)
 	case "presence.clarity":
-		applyFloat(&r.Presence.Clarity, val, isDelta)
+		return applyFloat(path, &r.Presence.Clarity, val, isDelta)
 
 	case "curve.rgb":
-		applyCurve(&r.Curve.RGB, val)
+		return applyCurve(path, &r.Curve.RGB, val)
 	case "curve.red":
-		applyCurve(&r.Curve.Red, val)
+		return applyCurve(path, &r.Curve.Red, val)
 	case "curve.green":
-		applyCurve(&r.Curve.Green, val)
+		return applyCurve(path, &r.Curve.Green, val)
 	case "curve.blue":
-		applyCurve(&r.Curve.Blue, val)
+		return applyCurve(path, &r.Curve.Blue, val)
 
 	case "color_grading.shadows.hue":
-		applyFloat(&r.ColorGrading.Shadows.Hue, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Shadows.Hue, val, isDelta)
 	case "color_grading.shadows.sat":
-		applyFloat(&r.ColorGrading.Shadows.Sat, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Shadows.Sat, val, isDelta)
 	case "color_grading.shadows.luma":
-		applyFloat(&r.ColorGrading.Shadows.Luma, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Shadows.Luma, val, isDelta)
 	case "color_grading.midtones.hue":
-		applyFloat(&r.ColorGrading.Midtones.Hue, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Midtones.Hue, val, isDelta)
 	case "color_grading.midtones.sat":
-		applyFloat(&r.ColorGrading.Midtones.Sat, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Midtones.Sat, val, isDelta)
 	case "color_grading.midtones.luma":
-		applyFloat(&r.ColorGrading.Midtones.Luma, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Midtones.Luma, val, isDelta)
 	case "color_grading.highlights.hue":
-		applyFloat(&r.ColorGrading.Highlights.Hue, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Highlights.Hue, val, isDelta)
 	case "color_grading.highlights.sat":
-		applyFloat(&r.ColorGrading.Highlights.Sat, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Highlights.Sat, val, isDelta)
 	case "color_grading.highlights.luma":
-		applyFloat(&r.ColorGrading.Highlights.Luma, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Highlights.Luma, val, isDelta)
 	case "color_grading.balance":
-		applyFloat(&r.ColorGrading.Balance, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Balance, val, isDelta)
 	case "color_grading.blending":
-		applyFloat(&r.ColorGrading.Blending, val, isDelta)
+		return applyFloat(path, &r.ColorGrading.Blending, val, isDelta)
 
 	case "hsl.red.h":
-		applyFloat(&r.HSL.Red.H, val, isDelta)
+		return applyFloat(path, &r.HSL.Red.H, val, isDelta)
 	case "hsl.red.s":
-		applyFloat(&r.HSL.Red.S, val, isDelta)
+		return applyFloat(path, &r.HSL.Red.S, val, isDelta)
 	case "hsl.red.l":
-		applyFloat(&r.HSL.Red.L, val, isDelta)
+		return applyFloat(path, &r.HSL.Red.L, val, isDelta)
 	case "hsl.orange.h":
-		applyFloat(&r.HSL.Orange.H, val, isDelta)
+		return applyFloat(path, &r.HSL.Orange.H, val, isDelta)
 	case "hsl.orange.s":
-		applyFloat(&r.HSL.Orange.S, val, isDelta)
+		return applyFloat(path, &r.HSL.Orange.S, val, isDelta)
 	case "hsl.orange.l":
-		applyFloat(&r.HSL.Orange.L, val, isDelta)
+		return applyFloat(path, &r.HSL.Orange.L, val, isDelta)
 	case "hsl.yellow.h":
-		applyFloat(&r.HSL.Yellow.H, val, isDelta)
+		return applyFloat(path, &r.HSL.Yellow.H, val, isDelta)
 	case "hsl.yellow.s":
-		applyFloat(&r.HSL.Yellow.S, val, isDelta)
+		return applyFloat(path, &r.HSL.Yellow.S, val, isDelta)
 	case "hsl.yellow.l":
-		applyFloat(&r.HSL.Yellow.L, val, isDelta)
+		return applyFloat(path, &r.HSL.Yellow.L, val, isDelta)
 	case "hsl.green.h":
-		applyFloat(&r.HSL.Green.H, val, isDelta)
+		return applyFloat(path, &r.HSL.Green.H, val, isDelta)
 	case "hsl.green.s":
-		applyFloat(&r.HSL.Green.S, val, isDelta)
+		return applyFloat(path, &r.HSL.Green.S, val, isDelta)
 	case "hsl.green.l":
-		applyFloat(&r.HSL.Green.L, val, isDelta)
+		return applyFloat(path, &r.HSL.Green.L, val, isDelta)
 	case "hsl.aqua.h":
-		applyFloat(&r.HSL.Aqua.H, val, isDelta)
+		return applyFloat(path, &r.HSL.Aqua.H, val, isDelta)
 	case "hsl.aqua.s":
-		applyFloat(&r.HSL.Aqua.S, val, isDelta)
+		return applyFloat(path, &r.HSL.Aqua.S, val, isDelta)
 	case "hsl.aqua.l":
-		applyFloat(&r.HSL.Aqua.L, val, isDelta)
+		return applyFloat(path, &r.HSL.Aqua.L, val, isDelta)
 	case "hsl.blue.h":
-		applyFloat(&r.HSL.Blue.H, val, isDelta)
+		return applyFloat(path, &r.HSL.Blue.H, val, isDelta)
 	case "hsl.blue.s":
-		applyFloat(&r.HSL.Blue.S, val, isDelta)
+		return applyFloat(path, &r.HSL.Blue.S, val, isDelta)
 	case "hsl.blue.l":
-		applyFloat(&r.HSL.Blue.L, val, isDelta)
+		return applyFloat(path, &r.HSL.Blue.L, val, isDelta)
 	case "hsl.purple.h":
-		applyFloat(&r.HSL.Purple.H, val, isDelta)
+		return applyFloat(path, &r.HSL.Purple.H, val, isDelta)
 	case "hsl.purple.s":
-		applyFloat(&r.HSL.Purple.S, val, isDelta)
+		return applyFloat(path, &r.HSL.Purple.S, val, isDelta)
 	case "hsl.purple.l":
-		applyFloat(&r.HSL.Purple.L, val, isDelta)
+		return applyFloat(path, &r.HSL.Purple.L, val, isDelta)
 	case "hsl.magenta.h":
-		applyFloat(&r.HSL.Magenta.H, val, isDelta)
+		return applyFloat(path, &r.HSL.Magenta.H, val, isDelta)
 	case "hsl.magenta.s":
-		applyFloat(&r.HSL.Magenta.S, val, isDelta)
+		return applyFloat(path, &r.HSL.Magenta.S, val, isDelta)
 	case "hsl.magenta.l":
-		applyFloat(&r.HSL.Magenta.L, val, isDelta)
+		return applyFloat(path, &r.HSL.Magenta.L, val, isDelta)
 
 	case "color.vibrance":
-		applyFloat(&r.Color.Vibrance, val, isDelta)
+		return applyFloat(path, &r.Color.Vibrance, val, isDelta)
 	case "color.saturation":
-		applyFloat(&r.Color.Saturation, val, isDelta)
+		return applyFloat(path, &r.Color.Saturation, val, isDelta)
 
 	case "look.look_id":
 		if val == nil {
@@ -382,25 +445,27 @@ func applyFieldOp(r *EditRecipe, path string, val any, isDelta bool) error {
 			} else {
 				r.Look.LookID = &s
 			}
+		} else {
+			return fmt.Errorf("invalid string value for field %q", path)
 		}
 	case "look.strength":
-		applyFloat(&r.Look.Strength, val, isDelta)
+		return applyFloat(path, &r.Look.Strength, val, isDelta)
 
 	case "detail.sharpness":
-		applyFloat(&r.Detail.Sharpness, val, isDelta)
+		return applyFloat(path, &r.Detail.Sharpness, val, isDelta)
 	case "detail.sharpness_mask":
-		applyFloat(&r.Detail.SharpnessMask, val, isDelta)
+		return applyFloat(path, &r.Detail.SharpnessMask, val, isDelta)
 	case "detail.denoise_luma":
-		applyFloat(&r.Detail.DenoiseLuma, val, isDelta)
+		return applyFloat(path, &r.Detail.DenoiseLuma, val, isDelta)
 	case "detail.denoise_chroma":
-		applyFloat(&r.Detail.DenoiseChroma, val, isDelta)
+		return applyFloat(path, &r.Detail.DenoiseChroma, val, isDelta)
 
 	case "grain.amount":
-		applyFloat(&r.Grain.Amount, val, isDelta)
+		return applyFloat(path, &r.Grain.Amount, val, isDelta)
 	case "grain.size":
-		applyFloat(&r.Grain.Size, val, isDelta)
+		return applyFloat(path, &r.Grain.Size, val, isDelta)
 	case "grain.roughness":
-		applyFloat(&r.Grain.Roughness, val, isDelta)
+		return applyFloat(path, &r.Grain.Roughness, val, isDelta)
 	case "version":
 		// Accept schema version tag cleanly without error.
 		return nil
@@ -410,7 +475,7 @@ func applyFieldOp(r *EditRecipe, path string, val any, isDelta bool) error {
 	return nil
 }
 
-func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) {
+func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) error {
 	matchIdx := -1
 	for i := range r.LocalOps {
 		if lp.ID != "" && r.LocalOps[i].ID == lp.ID {
@@ -429,7 +494,7 @@ func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) {
 		if matchIdx >= 0 {
 			r.LocalOps = append(r.LocalOps[:matchIdx], r.LocalOps[matchIdx+1:]...)
 		}
-		return
+		return nil
 	}
 
 	var target *LocalOp
@@ -438,7 +503,7 @@ func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) {
 		target = &r.LocalOps[matchIdx]
 	} else {
 		if len(r.LocalOps) >= 8 {
-			return
+			return fmt.Errorf("local_ops exceeds maximum of 8 layers")
 		}
 		isNew = true
 		id := lp.ID
@@ -482,26 +547,39 @@ func applyLocalOpPatch(r *EditRecipe, lp LocalOpPatch, isDelta bool, idx int) {
 	if lp.Feather != nil {
 		target.Target.Feather = *lp.Feather
 	}
-	for k, v := range lp.Adjust {
+	adjKeys := make([]string, 0, len(lp.Adjust))
+	for k := range lp.Adjust {
+		adjKeys = append(adjKeys, k)
+	}
+	sort.Strings(adjKeys)
+	for _, k := range adjKeys {
+		v := lp.Adjust[k]
+		var err error
 		switch k {
 		case "exposure":
-			applyFloat(&target.Adjust.Exposure, v, isDelta)
+			err = applyFloat("local_ops.adjust.exposure", &target.Adjust.Exposure, v, isDelta)
 		case "contrast":
-			applyFloat(&target.Adjust.Contrast, v, isDelta)
+			err = applyFloat("local_ops.adjust.contrast", &target.Adjust.Contrast, v, isDelta)
 		case "highlights":
-			applyFloat(&target.Adjust.Highlights, v, isDelta)
+			err = applyFloat("local_ops.adjust.highlights", &target.Adjust.Highlights, v, isDelta)
 		case "shadows":
-			applyFloat(&target.Adjust.Shadows, v, isDelta)
+			err = applyFloat("local_ops.adjust.shadows", &target.Adjust.Shadows, v, isDelta)
 		case "temp":
-			applyFloat(&target.Adjust.Temp, v, isDelta)
+			err = applyFloat("local_ops.adjust.temp", &target.Adjust.Temp, v, isDelta)
 		case "tint":
-			applyFloat(&target.Adjust.Tint, v, isDelta)
+			err = applyFloat("local_ops.adjust.tint", &target.Adjust.Tint, v, isDelta)
 		case "saturation":
-			applyFloat(&target.Adjust.Saturation, v, isDelta)
+			err = applyFloat("local_ops.adjust.saturation", &target.Adjust.Saturation, v, isDelta)
 		case "clarity":
-			applyFloat(&target.Adjust.Clarity, v, isDelta)
+			err = applyFloat("local_ops.adjust.clarity", &target.Adjust.Clarity, v, isDelta)
+		default:
+			return fmt.Errorf("unknown local_ops.adjust field %q", k)
+		}
+		if err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 // EnforceLocks is the SERVER-ENFORCED field-level anti-AI-overwrite gate.
@@ -538,11 +616,15 @@ func EnforceLocks(base, proposed EditRecipe, lockedFields []string) (sanitized E
 		return false
 	}
 
+	// Always restore the exact base float value for every locked field (zero <=1e-4 cumulative drift).
 	checkFloat := func(field string, baseV float64, propV *float64) {
-		if isLocked(field) && math.Abs(baseV-*propV) > floatEps {
-			*propV = baseV
+		if !isLocked(field) {
+			return
+		}
+		if *propV != baseV {
 			blocked = append(blocked, field)
 		}
+		*propV = baseV
 	}
 	checkInt := func(field string, baseV int, propV *int) {
 		if isLocked(field) && baseV != *propV {
@@ -924,33 +1006,49 @@ func ThreeWayMerge(base, ours, theirs EditRecipe) (merged EditRecipe, conflicts 
 	mergeFloat("grain.size", base.Grain.Size, ours.Grain.Size, theirs.Grain.Size, &merged.Grain.Size)
 	mergeFloat("grain.roughness", base.Grain.Roughness, ours.Grain.Roughness, theirs.Grain.Roughness, &merged.Grain.Roughness)
 
-	// LocalOps keyed by localOpKey
-	baseOps := mapLocalOps(base.LocalOps)
-	oursOps := mapLocalOps(ours.LocalOps)
-	theirsOps := mapLocalOps(theirs.LocalOps)
-	allKeys := make(map[string]bool)
-	for k := range baseOps {
-		allKeys[k] = true
+	// LocalOps: key by stable LocalOp.ID preserving original order, detect same-region
+	// concurrent edits across distinct IDs as conflicts, and report conflict on "local_ops"
+	// if merged layer count exceeds 8 instead of silently truncating layers!
+	baseByID := mapLocalOpsByID(base.LocalOps)
+	oursByID := mapLocalOpsByID(ours.LocalOps)
+	theirsByID := mapLocalOpsByID(theirs.LocalOps)
+
+	// Build deterministic order: ours order first, then base-only, then newly-added theirs order.
+	seenOrder := make(map[string]bool)
+	orderedIDs := make([]string, 0, len(ours.LocalOps)+len(theirs.LocalOps))
+	appendID := func(id string) {
+		if !seenOrder[id] {
+			seenOrder[id] = true
+			orderedIDs = append(orderedIDs, id)
+		}
 	}
-	for k := range oursOps {
-		allKeys[k] = true
+	for _, op := range ours.LocalOps {
+		appendID(localOpIDKey(op))
 	}
-	for k := range theirsOps {
-		allKeys[k] = true
+	for _, op := range base.LocalOps {
+		appendID(localOpIDKey(op))
 	}
-	sortedKeys := make([]string, 0, len(allKeys))
-	for k := range allKeys {
-		sortedKeys = append(sortedKeys, k)
+	for _, op := range theirs.LocalOps {
+		appendID(localOpIDKey(op))
 	}
-	sort.Strings(sortedKeys)
+
+	oursChangedByID := make(map[string]LocalOp)
+	theirsChangedByID := make(map[string]LocalOp)
 
 	var mergedOps []LocalOp
-	for _, k := range sortedKeys {
-		bOp, bOk := baseOps[k]
-		oOp, oOk := oursOps[k]
-		tOp, tOk := theirsOps[k]
+	for _, idKey := range orderedIDs {
+		bOp, bOk := baseByID[idKey]
+		oOp, oOk := oursByID[idKey]
+		tOp, tOk := theirsByID[idKey]
 		oCh := bOk != oOk || (bOk && !reflect.DeepEqual(bOp, oOp))
 		tCh := bOk != tOk || (bOk && !reflect.DeepEqual(bOp, tOp))
+		if oCh && oOk {
+			oursChangedByID[idKey] = oOp
+		}
+		if tCh && tOk {
+			theirsChangedByID[idKey] = tOp
+		}
+
 		switch {
 		case !oCh && tCh:
 			if tOk {
@@ -964,20 +1062,51 @@ func ThreeWayMerge(base, ours, theirs EditRecipe) (merged EditRecipe, conflicts 
 			if oOk {
 				mergedOps = append(mergedOps, oOp)
 			}
-		default: // both changed
+		default: // both changed same ID
 			if oOk == tOk && (!oOk || reflect.DeepEqual(oOp, tOp)) {
 				if oOk {
 					mergedOps = append(mergedOps, oOp)
 				}
 			} else {
-				conflicts = append(conflicts, "local_ops."+k)
+				tag := idKey
+				if oOk {
+					if rk := semanticRegionKey(oOp); rk != "" {
+						tag = rk
+					}
+				} else if tOk {
+					if rk := semanticRegionKey(tOp); rk != "" {
+						tag = rk
+					}
+				}
+				conflicts = append(conflicts, "local_ops."+tag)
 				if oOk {
 					mergedOps = append(mergedOps, oOp)
 				}
 			}
 		}
 	}
+
+	// Cross-ID semantic region conflict detection: e.g., user added "user_sky_1" and agent added
+	// "agent_sky_9" both targeting region:sky concurrently!
+	for oID, oOp := range oursChangedByID {
+		oRK := semanticRegionKey(oOp)
+		if oRK == "" {
+			continue
+		}
+		for tID, tOp := range theirsChangedByID {
+			if tID == oID {
+				continue
+			}
+			if semanticRegionKey(tOp) == oRK && !reflect.DeepEqual(oOp, tOp) {
+				conflicts = append(conflicts, "local_ops."+oRK)
+			}
+		}
+	}
+
+	// Never silently truncate >8 merged LocalOps: report a conflict on "local_ops" so the
+	// caller preserves both sides as a branch instead of dropping layers.
 	if len(mergedOps) > 8 {
+		conflicts = append(conflicts, "local_ops")
 		mergedOps = mergedOps[:8]
 	}
 	if mergedOps == nil {
@@ -986,7 +1115,33 @@ func ThreeWayMerge(base, ours, theirs EditRecipe) (merged EditRecipe, conflicts 
 	merged.LocalOps = mergedOps
 	merged.NormalizeAndClamp()
 	sort.Strings(conflicts)
-	return merged, conflicts
+	return merged, dedupeStrings(conflicts)
+}
+
+func localOpIDKey(op LocalOp) string {
+	if op.ID != "" {
+		return "id:" + op.ID
+	}
+	return localOpKey(op)
+}
+
+func semanticRegionKey(op LocalOp) string {
+	if op.Target.Kind == "region" && op.Target.Region != "" {
+		sub := ""
+		if op.Target.SubtractRegion != nil && *op.Target.SubtractRegion != "" {
+			sub = "-" + *op.Target.SubtractRegion
+		}
+		return "region:" + op.Target.Region + sub
+	}
+	return ""
+}
+
+func mapLocalOpsByID(ops []LocalOp) map[string]LocalOp {
+	m := make(map[string]LocalOp, len(ops))
+	for _, op := range ops {
+		m[localOpIDKey(op)] = op
+	}
+	return m
 }
 
 func mapLocalOps(ops []LocalOp) map[string]LocalOp {
@@ -1082,11 +1237,29 @@ func ComputeDiffChips(before, after EditRecipe) []DiffChip {
 	addFloat("color", "color.vibrance", "自然饱和 %s%.0f (%.0f)", before.Color.Vibrance, after.Color.Vibrance, 28)
 	addFloat("color", "color.saturation", "饱和度 %s%.0f (%.0f)", before.Color.Saturation, after.Color.Saturation, 25)
 
-	// Curves
+	// Curves (RGB master + individual Red / Green / Blue channels)
 	if !reflect.DeepEqual(before.Curve.RGB, after.Curve.RGB) {
 		items = append(items, rankedChip{
 			chip:   DiffChip{Section: "curve", Field: "curve.rgb", OldVal: len(before.Curve.RGB), NewVal: len(after.Curve.RGB), Label: "RGB 曲线调整"},
 			impact: 1.4,
+		})
+	}
+	if !reflect.DeepEqual(before.Curve.Red, after.Curve.Red) {
+		items = append(items, rankedChip{
+			chip:   DiffChip{Section: "curve", Field: "curve.red", OldVal: len(before.Curve.Red), NewVal: len(after.Curve.Red), Label: "红色通道曲线"},
+			impact: 1.15,
+		})
+	}
+	if !reflect.DeepEqual(before.Curve.Green, after.Curve.Green) {
+		items = append(items, rankedChip{
+			chip:   DiffChip{Section: "curve", Field: "curve.green", OldVal: len(before.Curve.Green), NewVal: len(after.Curve.Green), Label: "绿色通道曲线"},
+			impact: 1.15,
+		})
+	}
+	if !reflect.DeepEqual(before.Curve.Blue, after.Curve.Blue) {
+		items = append(items, rankedChip{
+			chip:   DiffChip{Section: "curve", Field: "curve.blue", OldVal: len(before.Curve.Blue), NewVal: len(after.Curve.Blue), Label: "蓝色通道曲线"},
+			impact: 1.15,
 		})
 	}
 
@@ -1218,6 +1391,23 @@ func ComputeDiffChips(before, after EditRecipe) []DiffChip {
 	addFloat("grain", "grain.amount", "颗粒 %s%.0f (%.0f)", before.Grain.Amount, after.Grain.Amount, 30)
 
 	// Geometry
+	cropChanged := math.Abs(after.Geometry.Crop.X-before.Geometry.Crop.X) > floatEps ||
+		math.Abs(after.Geometry.Crop.Y-before.Geometry.Crop.Y) > floatEps ||
+		math.Abs(after.Geometry.Crop.Width-before.Geometry.Crop.Width) > floatEps ||
+		math.Abs(after.Geometry.Crop.Height-before.Geometry.Crop.Height) > floatEps ||
+		!strPtrEqual(before.Geometry.AspectPreset, after.Geometry.AspectPreset)
+	if cropChanged {
+		label := "裁剪构图"
+		if after.Geometry.AspectPreset != nil && *after.Geometry.AspectPreset != "" {
+			label = "裁剪 " + *after.Geometry.AspectPreset
+		} else if after.Geometry.Crop.X == 0 && after.Geometry.Crop.Y == 0 && after.Geometry.Crop.Width == 1 && after.Geometry.Crop.Height == 1 {
+			label = "恢复原始裁剪"
+		}
+		items = append(items, rankedChip{
+			chip:   DiffChip{Section: "geometry", Field: "geometry.crop", OldVal: before.Geometry.Crop, NewVal: after.Geometry.Crop, Label: label},
+			impact: 1.35,
+		})
+	}
 	if math.Abs(after.Geometry.Angle-before.Geometry.Angle) > 0.05 {
 		addFloat("geometry", "geometry.angle", "旋转 %s%.1f° (%.1f°)", before.Geometry.Angle, after.Geometry.Angle, 3.0)
 	}
@@ -1225,6 +1415,18 @@ func ComputeDiffChips(before, after EditRecipe) []DiffChip {
 		items = append(items, rankedChip{
 			chip:   DiffChip{Section: "geometry", Field: "geometry.rotate_90", OldVal: before.Geometry.Rotate90, NewVal: after.Geometry.Rotate90, Label: fmt.Sprintf("旋转 %d°", after.Geometry.Rotate90)},
 			impact: 1.2,
+		})
+	}
+	if after.Geometry.FlipH != before.Geometry.FlipH {
+		items = append(items, rankedChip{
+			chip:   DiffChip{Section: "geometry", Field: "geometry.flip_h", OldVal: before.Geometry.FlipH, NewVal: after.Geometry.FlipH, Label: "水平翻转"},
+			impact: 1.1,
+		})
+	}
+	if after.Geometry.FlipV != before.Geometry.FlipV {
+		items = append(items, rankedChip{
+			chip:   DiffChip{Section: "geometry", Field: "geometry.flip_v", OldVal: before.Geometry.FlipV, NewVal: after.Geometry.FlipV, Label: "垂直翻转"},
+			impact: 1.1,
 		})
 	}
 

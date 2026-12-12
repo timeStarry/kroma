@@ -13,6 +13,7 @@ var (
 	ErrCandidateExpired     = errors.New("sandbox candidate expired")
 	ErrCandidateRejected    = errors.New("sandbox candidate rejected by critic")
 	ErrInvalidBatchClusters = errors.New("invalid batch cluster membership")
+	ErrLockChanged          = errors.New("asset locked_fields changed concurrently")
 )
 
 // ErrHeadConflict is returned when an optimistic revision commit encounters a newer head.

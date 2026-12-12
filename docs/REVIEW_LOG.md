@@ -74,3 +74,32 @@
 ### Round 4 回归验收结果
 - **零补丁 Headless Chrome WebGL2 vs Rust CIEDE2000（18/18 PASS）**：全 14 阶综合 Mean $\Delta E_{00} = \mathbf{0.0145}$、P95 $= \mathbf{0.0429}$、P99 $= \mathbf{0.4043}$（`C02_presence` 从 `0.0553` 降至 `0.0095`）；
 - **三端自动化检查**：Rust `cargo fmt` + `clippy -D warnings` + **50/50** 测试通过；Go `go vet` + **11/11** 包测试通过；Web **8/8** 设计门禁（0 违例）+ **23/23** Vitest + `tsc` + `vite build` 通过。
+
+---
+
+## Round 5：v1.2 深度架构、性能与体验全面加固（2026-12-12）
+
+围绕 Round 4 独立评审中沉淀的全部长期工程加固项，并行推进 Rust 渲染引擎、Go 控制面与 SQLite 存储层、前端暗房工作台与 CI 门禁的全链路迭代：
+
+### 核心闭环项
+1. **Rust 引擎大内存导出优化与权威 `.cube` 解析（`engine/`）**：
+   - 新增 `OwnedRenderMode` 与 `render_linear_pipeline_owned`：单位几何直接原地执行（消除 80MP 导出 `960 MB` 冗余克隆），`render_export` 模式跳过无用的全分辨率 `srgb_f32` Critic 帧，并在 Stage 12a 降噪/锐化/颗粒之前按线性抗锯齿区域均值完成 `max_edge` 降采样，同时解码后立即释放中间缓冲；
+   - 新增权威 `validate_cube` RPC 命令并收紧 `parse_cube_bytes` 关键字与列宽解析，消除双端 `.cube` 校验分叉。
+2. **Go 控制面事务原子化、数据库层租户强约束与流式上传（`server/` + CI）**：
+   - SQLite 全量升级为 `(tenant_id, id)` 复合 `UNIQUE` 与复合外键约束，内置幂等 `migrateCompositeTenantFKs` 迁移路径（迁移前校验零跨租户数据错配，提交前执行 `PRAGMA foreign_key_check` 零违例校验）；
+   - 将所有时间戳统一为定宽零填充 UTC RFC3339Nano，修复月末配额顺延基准（`nextMonthlyReset`），为全部 SQL 迭代器补齐 `rows.Err()` 检查；
+   - 原子化 Agent 执行全生命周期：`CreateAgentRunWithQuota` 单事务配额预扣 + 创建 run；`FinalizeAgentRun` 单事务完成配额结算、状态落库与携带最新 `quota` 快照的 `done` 事件持久化，提交成功后再唤醒 SSE；`CommitRevisionWithLockCheck` 实现锁检查与提交同事务（遇到并发锁变更返回 `ErrLockChanged` 并基于最新锁自动重试 1 次）；`GetRevisionByOrdinal` 使用 `OFFSET/LIMIT` 突破 100 修订上限；
+   - 强化 `recipe/ops.go`：禁止同批补丁混合嵌套路径与点路径写同一规范字段、精确 float 恢复锁定值（移除 `1e-4` 漂移容差）、`ThreeWayMerge` 改为按 `LocalOp.ID` 归并且超 8 层显式标冲突（不再静默截断）、`ComputeDiffChips` 补齐 `geometry.crop`/`flip`/`rotate_90` 与分通道曲线芯片；
+   - 流式上传改用带取消上下文与原子临时文件重命名的存储原语，Multipart 大图直接落盘暂存并在落库失败时回滚对象；`.cube` 校验唯一委托 Rust `validate_cube`；沙箱 GC 先删对象成功再删库行避免孤儿文件；
+   - 新增全站 `Content-Security-Policy` 响应头，SSE 历史回放升级为 DB 游标分页（broker 仅作轻量唤醒信号）；GitHub Actions CI 新增 `CGO_ENABLED=1 go test -race -count=1 ./...` 竞态检测门禁。
+3. **暗房前端配额 HUD、严谨 SSE 与语义级 AST/CSS 门禁（`web/`）**：
+   - 升级 `api/client.ts`：严格 SSE JSON 帧解析（移除 EOF 伪造分隔符与损坏帧包装）、断流后带 `Last-Event-ID` 有界 3 次续传、`GET /api/v1/me` 与 `done.quota` 配额解析；
+   - 顶栏与 Agent 面板新增零彩度实时配额 HUD（`额度 X / Y`）、Tier 0a「`0 额度`」标识与 `402` 配额耗尽明确引导；
+   - 修复旋转 90°/270° 后画幅比例裁切预设（`1:1`/`4:5`/`4:3`/`3:2`/`16:9`/`9:16`）与原图宽高比错位问题（`computeAspectCropRect`）；
+   - 批处理墙分离选中边框与 `:focus-visible` 焦点环、离群筛选显式标注锚点固定说明、零偏差进度条宽度修正为 `0%`；
+   - 将 `scripts/check-design.mjs` 升级为结构化 CSS 词法/声明解析器（多行 `transition`、顶层 `box-shadow`、严格 6 位等通道灰阶校验且忽略 `#id` 选择器）+ TypeScript AST 遍历器（`ts.createSourceFile` 检查 `<select>` 与可点击 `<div>`/`<span>`，忽略注释/字符串）并补齐 `web/index.html` Emoji 校验。
+
+### Round 5 回归验收结果
+- **零补丁 Headless Chrome WebGL2 vs Rust CIEDE2000（18/18 PASS）**：重构 `render_linear_pipeline_owned` 后精度零退化，全 14 阶综合 Mean $\Delta E_{00} = \mathbf{0.0145}$、P95 $= \mathbf{0.0429}$、P99 $= \mathbf{0.4043}$；
+- **真实 Headless Chrome 生产模式端到端验证（`APP_ENV=production`）**：核实 `Content-Security-Policy` 响应头生效、20MP 原图流式上传、未登录拦截与 `LoginDialog` 真实提交、WebGL2 舞台渲染及顶栏配额 HUD 展示全链路 **0 CSP 违例 / 0 Console 错误 / 0 HTTP ≥ 400 错误**；
+- **三端自动化检查**：Rust `cargo fmt` + `clippy -D warnings` + **53/53** 测试通过；Go `go vet` + **12/12** 包测试通过；Web **8/8** AST/CSS 门禁（0 违例）+ **27/27** Vitest + `tsc` + `vite build` 通过。

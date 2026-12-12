@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -92,6 +92,11 @@ func (s *Server) handleListProjectAssets(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"assets": s.decorateAssets(p.TenantID, assets)})
 }
 
+var (
+	errEmptyUpload  = errors.New("empty file upload")
+	errCubeTooLarge = errors.New(".cube LUT exceeds 4MB limit")
+)
+
 func (s *Server) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
 	projectID := r.PathValue("id")
@@ -102,9 +107,12 @@ func (s *Server) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 
 	// Defense line #1: strict MaxBytesReader upload cap (50 MB default)
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes)
-	if err := r.ParseMultipartForm(16 << 20); err != nil {
+	if err := r.ParseMultipartForm(4 << 20); err != nil {
 		writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size or invalid multipart")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -117,15 +125,6 @@ func (s *Server) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	if filename == "" || filename == "." {
 		filename = "upload.jpg"
 	}
-	data, err := io.ReadAll(file)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "failed to read uploaded file")
-		return
-	}
-	if len(data) == 0 {
-		writeError(w, http.StatusBadRequest, "empty file upload")
-		return
-	}
 
 	role := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
 	if role == "" {
@@ -135,8 +134,17 @@ func (s *Server) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		role = "photo"
 	}
 
-	asset, rev0, err := s.ingestAssetBytesWithRole(r.Context(), p.TenantID, projectID, filename, role, data)
+	asset, rev0, err := s.ingestAssetReaderWithRole(r.Context(), p.TenantID, projectID, filename, role, file)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
+			return
+		}
+		if errors.Is(err, errEmptyUpload) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		var rpcErr *engine.RPCError
 		if errors.As(err, &rpcErr) && (rpcErr.Code == "E_LIMIT" || rpcErr.Code == "E_DECODE" || rpcErr.Code == "E_INVALID") {
 			writeError(w, http.StatusBadRequest, rpcErr.Message)
@@ -152,16 +160,15 @@ func (s *Server) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ingestAssetBytes(ctx context.Context, tenantID, projectID, filename string, data []byte) (store.Asset, store.Revision, error) {
-	return s.ingestAssetBytesWithRole(ctx, tenantID, projectID, filename, "photo", data)
+	return s.ingestAssetReaderWithRole(ctx, tenantID, projectID, filename, "photo", bytes.NewReader(data))
 }
 
-func (s *Server) ingestAssetBytesWithRole(ctx context.Context, tenantID, projectID, filename, assetRole string, data []byte) (store.Asset, store.Revision, error) {
+func (s *Server) ingestAssetReaderWithRole(ctx context.Context, tenantID, projectID, filename, assetRole string, r io.Reader) (store.Asset, store.Revision, error) {
 	assetID := "ast_" + uuid.NewString()[:12]
 	ext := strings.ToLower(filepath.Ext(filename))
 	if ext == "" {
 		ext = ".jpg"
 	}
-	mimeType := http.DetectContentType(data)
 	srcKey := storage.TenantKey(tenantID, "assets", assetID, "src"+ext)
 	workKey := storage.TenantKey(tenantID, "assets", assetID, "work.jpg")
 	thumbKey := storage.TenantKey(tenantID, "assets", assetID, "thumb.jpg")
@@ -170,6 +177,20 @@ func (s *Server) ingestAssetBytesWithRole(ctx context.Context, tenantID, project
 	scratchRoot := filepath.Join(s.cfg.DataDir, "scratch")
 	var prep *engine.PrepareAssetResult
 	var regions []engine.RegionStat
+	var srcBytes int64
+	mimeType := "application/octet-stream"
+	var uploadedKeys []string
+
+	rollbackUploads := func() {
+		if len(uploadedKeys) == 0 {
+			return
+		}
+		delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, k := range uploadedKeys {
+			_ = s.storage.Delete(delCtx, tenantID, k)
+		}
+	}
 
 	err := engine.WithScratchDir(scratchRoot, func(dir string) error {
 		srcPath := filepath.Join(dir, "src"+ext)
@@ -178,9 +199,33 @@ func (s *Server) ingestAssetBytesWithRole(ctx context.Context, tenantID, project
 		proxyPath := filepath.Join(dir, "ai_proxy.jpg")
 		masksDir := filepath.Join(dir, "masks")
 
-		if err := os.WriteFile(srcPath, data, 0o600); err != nil {
+		// Stream directly to scratch file without buffering entire upload into RAM.
+		srcFile, err := os.OpenFile(srcPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
 			return err
 		}
+		n, copyErr := io.Copy(srcFile, r)
+		closeErr := srcFile.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if n == 0 {
+			return errEmptyUpload
+		}
+		srcBytes = n
+
+		if sniffFile, serr := os.Open(srcPath); serr == nil {
+			var head [512]byte
+			hn, _ := sniffFile.Read(head[:])
+			_ = sniffFile.Close()
+			if hn > 0 {
+				mimeType = http.DetectContentType(head[:hn])
+			}
+		}
+
 		var perr error
 		prep, perr = s.engine.PrepareAsset(ctx, engine.PrepareAssetParams{
 			SrcPath:        srcPath,
@@ -192,21 +237,25 @@ func (s *Server) ingestAssetBytesWithRole(ctx context.Context, tenantID, project
 			return perr
 		}
 
-		// Persist source & generated derivatives into tenant-scoped ObjectStore
-		if _, err := s.storage.PutBytes(ctx, tenantID, srcKey, data); err != nil {
+		// Persist source & generated derivatives into tenant-scoped ObjectStore via streaming PutFile.
+		if _, err := s.storage.PutFile(ctx, tenantID, srcKey, srcPath); err != nil {
 			return err
 		}
+		uploadedKeys = append(uploadedKeys, srcKey)
 		if _, err := s.storage.PutFile(ctx, tenantID, workKey, workPath); err != nil {
 			return err
 		}
+		uploadedKeys = append(uploadedKeys, workKey)
 		if _, err := s.storage.PutFile(ctx, tenantID, thumbKey, thumbPath); err != nil {
 			return err
 		}
+		uploadedKeys = append(uploadedKeys, thumbKey)
 		if _, err := s.storage.PutFile(ctx, tenantID, proxyKey, proxyPath); err != nil {
 			return err
 		}
+		uploadedKeys = append(uploadedKeys, proxyKey)
 
-		// Extract semantic region masks (fast CPU <40ms)
+		// Extract semantic region masks (fast CPU <40ms); only persist MaskPath for cleanly uploaded masks.
 		if regRes, rerr := s.engine.ExtractRegions(ctx, engine.ExtractRegionsParams{
 			WorkPath: workPath,
 			MasksDir: masksDir,
@@ -215,8 +264,11 @@ func (s *Server) ingestAssetBytesWithRole(ctx context.Context, tenantID, project
 			for i := range regions {
 				if regions[i].MaskPath != "" {
 					mKey := storage.TenantKey(tenantID, "assets", assetID, "masks", regions[i].ID+".png")
-					if _, err := s.storage.PutFile(ctx, tenantID, mKey, regions[i].MaskPath); err == nil {
+					if _, perr := s.storage.PutFile(ctx, tenantID, mKey, regions[i].MaskPath); perr == nil {
+						uploadedKeys = append(uploadedKeys, mKey)
 						regions[i].MaskPath = mKey
+					} else {
+						regions[i].MaskPath = ""
 					}
 				}
 			}
@@ -224,6 +276,7 @@ func (s *Server) ingestAssetBytesWithRole(ctx context.Context, tenantID, project
 		return nil
 	})
 	if err != nil {
+		rollbackUploads()
 		return store.Asset{}, store.Revision{}, err
 	}
 
@@ -240,13 +293,13 @@ func (s *Server) ingestAssetBytesWithRole(ctx context.Context, tenantID, project
 		status = "regions_ready"
 	}
 
-	return s.store.CreateAssetWithInitialRevision(ctx, store.Asset{
+	asset, rev0, err := s.store.CreateAssetWithInitialRevision(ctx, store.Asset{
 		ID:           assetID,
 		TenantID:     tenantID,
 		ProjectID:    projectID,
 		Filename:     filename,
 		MimeType:     mimeType,
-		Bytes:        int64(len(data)),
+		Bytes:        srcBytes,
 		Width:        prep.Width,
 		Height:       prep.Height,
 		WorkWidth:    prep.WorkWidth,
@@ -267,6 +320,11 @@ func (s *Server) ingestAssetBytesWithRole(ctx context.Context, tenantID, project
 		CriticJSON: "",
 		Summary:    "原片",
 	})
+	if err != nil {
+		rollbackUploads()
+		return store.Asset{}, store.Revision{}, err
+	}
+	return asset, rev0, nil
 }
 
 func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
@@ -626,20 +684,83 @@ func (s *Server) handleCreateCustomLook(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusRequestEntityTooLarge, ".cube LUT exceeds 4MB limit")
 			return
 		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
 		file, header, err := r.FormFile("file")
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "missing 'file' field for .cube upload")
 			return
 		}
 		defer file.Close()
-		cubeBytes, err := io.ReadAll(io.LimitReader(file, MaxCubeBytes+1))
-		if err != nil || len(cubeBytes) > MaxCubeBytes {
-			writeError(w, http.StatusRequestEntityTooLarge, ".cube LUT exceeds 4MB limit")
-			return
-		}
-		lutSize, err := validateCubeLUT(cubeBytes)
+
+		lookID := "clook_" + uuid.NewString()[:12]
+		cubeKey := storage.TenantKey(p.TenantID, "looks", lookID+".cube")
+		scratchRoot := filepath.Join(s.cfg.DataDir, "scratch")
+		var valRes *engine.ValidateCubeResult
+		uploaded := false
+
+		err = engine.WithScratchDir(scratchRoot, func(dir string) error {
+			cubePath := filepath.Join(dir, "upload.cube")
+			cf, ferr := os.OpenFile(cubePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			if ferr != nil {
+				return ferr
+			}
+			n, copyErr := io.Copy(cf, io.LimitReader(file, MaxCubeBytes+1))
+			closeErr := cf.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			if n == 0 {
+				return errEmptyUpload
+			}
+			if n > MaxCubeBytes {
+				return errCubeTooLarge
+			}
+
+			// Authoritative .cube validation delegated to Rust engine RPC.
+			var verr error
+			valRes, verr = s.engine.ValidateCube(r.Context(), engine.ValidateCubeParams{
+				CubePath: cubePath,
+			})
+			if verr != nil {
+				return verr
+			}
+			if _, perr := s.storage.PutFile(r.Context(), p.TenantID, cubeKey, cubePath); perr != nil {
+				return perr
+			}
+			uploaded = true
+			return nil
+		})
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			if uploaded {
+				delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = s.storage.Delete(delCtx, p.TenantID, cubeKey)
+				cancel()
+			}
+			if errors.Is(err, errCubeTooLarge) {
+				writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+				return
+			}
+			if errors.Is(err, errEmptyUpload) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			var rpcErr *engine.RPCError
+			if errors.As(err, &rpcErr) {
+				if rpcErr.Code == "E_LIMIT" {
+					writeError(w, http.StatusRequestEntityTooLarge, rpcErr.Message)
+					return
+				}
+				if rpcErr.Code == "E_INVALID" || rpcErr.Code == "E_DECODE" {
+					writeError(w, http.StatusBadRequest, rpcErr.Message)
+					return
+				}
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 
@@ -647,13 +768,10 @@ func (s *Server) handleCreateCustomLook(w http.ResponseWriter, r *http.Request) 
 		if name == "" {
 			name = strings.TrimSuffix(filepath.Base(header.Filename), filepath.Ext(header.Filename))
 		}
-		isMono := strings.EqualFold(r.FormValue("is_monochrome"), "true")
-		lookID := "clook_" + uuid.NewString()[:12]
-		cubeKey := storage.TenantKey(p.TenantID, "looks", lookID+".cube")
-		if _, err := s.storage.PutBytes(r.Context(), p.TenantID, cubeKey, cubeBytes); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+		if name == "" && valRes != nil && strings.TrimSpace(valRes.Title) != "" {
+			name = strings.TrimSpace(valRes.Title)
 		}
+		isMono := strings.EqualFold(r.FormValue("is_monochrome"), "true")
 		cl, err := s.store.CreateCustomLook(r.Context(), store.CustomLook{
 			ID:           lookID,
 			TenantID:     p.TenantID,
@@ -662,10 +780,13 @@ func (s *Server) handleCreateCustomLook(w http.ResponseWriter, r *http.Request) 
 			Kind:         "cube",
 			Description:  strings.TrimSpace(r.FormValue("description")),
 			IsMonochrome: isMono,
-			LUTSize:      lutSize,
+			LUTSize:      valRes.Size,
 			CubeKey:      cubeKey,
 		})
 		if err != nil {
+			delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.storage.Delete(delCtx, p.TenantID, cubeKey)
+			cancel()
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -733,49 +854,6 @@ func (s *Server) handleDeleteCustomLook(w http.ResponseWriter, r *http.Request) 
 		_ = s.storage.Delete(r.Context(), p.TenantID, deleted.CubeKey)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func validateCubeLUT(data []byte) (int, error) {
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	lutSize := 0
-	tripletCount := 0
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		switch strings.ToUpper(fields[0]) {
-		case "LUT_3D_SIZE":
-			if len(fields) < 2 {
-				return 0, errors.New("malformed LUT_3D_SIZE directive")
-			}
-			n, err := strconv.Atoi(fields[1])
-			if err != nil || (n != 17 && n != 33 && n != 65) {
-				return 0, fmt.Errorf("unsupported LUT_3D_SIZE %q: only {17, 33, 65} allowed", fields[1])
-			}
-			lutSize = n
-		case "TITLE", "DOMAIN_MIN", "DOMAIN_MAX", "LUT_1D_SIZE":
-			continue
-		default:
-			if len(fields) == 3 {
-				if _, err := strconv.ParseFloat(fields[0], 64); err == nil {
-					tripletCount++
-				}
-			}
-		}
-	}
-	if lutSize == 0 {
-		return 0, errors.New("missing LUT_3D_SIZE header in .cube file")
-	}
-	expected := lutSize * lutSize * lutSize
-	if tripletCount != expected {
-		return 0, fmt.Errorf(".cube LUT has %d entries, expected %d (%d^3)", tripletCount, expected, lutSize)
-	}
-	return lutSize, nil
 }
 
 func (s *Server) handleGetTaste(w http.ResponseWriter, r *http.Request) {

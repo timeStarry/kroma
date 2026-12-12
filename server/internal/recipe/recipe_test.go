@@ -250,3 +250,100 @@ func TestSparseEditRecipeUnmarshalInsideStruct(t *testing.T) {
 		t.Fatalf("expected explicit sparse fields decoded, got tone=%+v wb=%+v", env.Recipe.Tone, env.Recipe.WB)
 	}
 }
+
+func TestRound5RecipeOpsHardening(t *testing.T) {
+	base := Default()
+
+	// 1. Duplicate canonical path across dotted & nested keys MUST be rejected deterministically!
+	if _, _, err := ApplyOps(base, "patch", map[string]any{
+		"tone.exposure": 0.3,
+		"tone":          map[string]any{"exposure": 0.6},
+	}, nil); err == nil {
+		t.Fatalf("expected error on duplicate canonical path tone.exposure")
+	}
+
+	// 2. Invalid field value types MUST be rejected (not silently ignored)
+	if _, _, err := ApplyOps(base, "patch", map[string]any{"tone.exposure": "bright"}, nil); err == nil {
+		t.Fatalf("expected error on non-numeric tone.exposure")
+	}
+	if _, _, err := ApplyOps(base, "patch", map[string]any{"wb.mode": "invalid_mode"}, nil); err == nil {
+		t.Fatalf("expected error on invalid wb.mode")
+	}
+
+	// 3. EnforceLocks restores exact base float with ZERO 1e-4 cumulative drift!
+	baseLock := Default()
+	baseLock.Tone.Exposure = 0.25
+	propDrift := baseLock.Clone()
+	propDrift.Tone.Exposure = 0.25 + 5e-5 // previously slipped past floatEps=1e-4!
+	sanitized, blocked := EnforceLocks(baseLock, propDrift, []string{"tone.exposure"})
+	if sanitized.Tone.Exposure != 0.25 {
+		t.Fatalf("expected exact base float 0.25 restored, got %.10f", sanitized.Tone.Exposure)
+	}
+	if !slices.Contains(blocked, "tone.exposure") {
+		t.Fatalf("expected tone.exposure flagged in blocked on sub-1e-4 drift, got %v", blocked)
+	}
+
+	// 4. ThreeWayMerge preserves stable ID order and flags >8 layers (7+1+1=9) as conflict instead of silently truncating!
+	base7 := Default()
+	for i := 1; i <= 7; i++ {
+		base7.LocalOps = append(base7.LocalOps, LocalOp{
+			ID: "loc_base_" + string(rune('0'+i)), Name: "Base", Enabled: true, Opacity: 100,
+			Target: LocalTarget{Kind: "radial", CX: 0.1 * float64(i), CY: 0.5, RX: 0.1, RY: 0.1},
+			Adjust: LocalAdjust{Exposure: 0.1},
+		})
+	}
+	ours8 := base7.Clone()
+	ours8.LocalOps = append(ours8.LocalOps, LocalOp{
+		ID: "loc_ours_8", Name: "Ours8", Enabled: true, Opacity: 100,
+		Target: LocalTarget{Kind: "radial", CX: 0.8, CY: 0.5, RX: 0.1, RY: 0.1},
+		Adjust: LocalAdjust{Exposure: 0.2},
+	})
+	theirs8 := base7.Clone()
+	theirs8.LocalOps = append(theirs8.LocalOps, LocalOp{
+		ID: "loc_theirs_9", Name: "Theirs9", Enabled: true, Opacity: 100,
+		Target: LocalTarget{Kind: "radial", CX: 0.9, CY: 0.5, RX: 0.1, RY: 0.1},
+		Adjust: LocalAdjust{Exposure: -0.2},
+	})
+	_, conflicts9 := ThreeWayMerge(base7, ours8, theirs8)
+	if !slices.Contains(conflicts9, "local_ops") {
+		t.Fatalf("expected local_ops conflict when merged layer count 7+1+1=9 exceeds 8, got %v", conflicts9)
+	}
+
+	// Order preservation check on clean 3-way merge
+	baseOrd := Default()
+	baseOrd.LocalOps = []LocalOp{
+		{ID: "z_first", Name: "First", Enabled: true, Opacity: 100, Target: LocalTarget{Kind: "radial", CX: 0.2, CY: 0.2, RX: 0.1, RY: 0.1}},
+		{ID: "a_second", Name: "Second", Enabled: true, Opacity: 100, Target: LocalTarget{Kind: "radial", CX: 0.7, CY: 0.7, RX: 0.1, RY: 0.1}},
+	}
+	oursOrd := baseOrd.Clone()
+	oursOrd.LocalOps[0].Adjust.Exposure = 0.2
+	theirsOrd := baseOrd.Clone()
+	theirsOrd.LocalOps[1].Adjust.Exposure = -0.2
+	mergedOrd, ordConf := ThreeWayMerge(baseOrd, oursOrd, theirsOrd)
+	if len(ordConf) != 0 || len(mergedOrd.LocalOps) != 2 || mergedOrd.LocalOps[0].ID != "z_first" || mergedOrd.LocalOps[1].ID != "a_second" {
+		t.Fatalf("expected original LocalOps order [z_first, a_second] preserved, got conflicts=%v ops=%+v", ordConf, mergedOrd.LocalOps)
+	}
+
+	// 5. ComputeDiffChips emits chips for geometry.crop, flip_h, flip_v, rotate_90 and curve.{red,green,blue}
+	after := base.Clone()
+	preset := "4:5"
+	after.Geometry.Crop = Crop{X: 0.1, Y: 0, Width: 0.8, Height: 1.0}
+	after.Geometry.AspectPreset = &preset
+	after.Geometry.FlipH = true
+	after.Geometry.FlipV = true
+	after.Geometry.Rotate90 = 90
+	after.Curve.Red = [][2]float64{{0, 0}, {0.5, 0.56}, {1, 1}}
+	after.Curve.Green = [][2]float64{{0, 0}, {0.5, 0.48}, {1, 1}}
+	after.Curve.Blue = [][2]float64{{0, 0}, {0.5, 0.45}, {1, 1}}
+
+	chips := ComputeDiffChips(base, after)
+	gotFields := make([]string, len(chips))
+	for i, c := range chips {
+		gotFields[i] = c.Field
+	}
+	for _, want := range []string{"geometry.crop", "geometry.flip_h", "geometry.flip_v", "geometry.rotate_90", "curve.red", "curve.green", "curve.blue"} {
+		if !slices.Contains(gotFields, want) {
+			t.Fatalf("expected diff chip %q in %v", want, gotFields)
+		}
+	}
+}

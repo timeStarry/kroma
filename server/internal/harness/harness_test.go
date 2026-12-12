@@ -890,3 +890,72 @@ func TestRound4RouterExemptionsVisualVerifyNullAndModelPriority(t *testing.T) {
 		t.Fatalf("expected explicit error on invalid batch audit VLM JSON, got %v", aerr)
 	}
 }
+
+func TestRound5QuotaDoneEventOrdinalRollbackBeyond100AndAtomicLockRetry(t *testing.T) {
+	fx := setupHarnessFixture(t)
+	ctx := context.Background()
+
+	// 1. Persisted "done" SSE event MUST contain live tenant quota snapshot!
+	mockLLM := &llm.MockClient{
+		Handler: func(ctx context.Context, callIndex int, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			return &llm.ChatResponse{
+				Model: "gpt-5.4-mini",
+				ToolCalls: []llm.ToolCall{{
+					ID: "c1", Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "propose_recipe",
+						Arguments: `{"mode":"patch","recipe_ops":{"tone":{"shadows":15}},"summary":"提亮阴影","finalize":true}`,
+					},
+				}},
+				Usage: llm.Usage{PromptTokens: 200, CompletionTokens: 40},
+			}, nil
+		},
+	}
+	orch := NewOrchestrator(Config{
+		Store: fx.st, Storage: fx.fs, Engine: fx.eng, LLM: mockLLM, Metrics: metrics.NewRegistry(), ScratchRoot: t.TempDir(),
+	})
+	out, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "auto", Prompt: "暗部稍微亮一点",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRunSync: %v", err)
+	}
+	events, err := fx.st.ListAgentEventsAfter(ctx, fx.ten.ID, out.Run.ID, 0)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("ListAgentEventsAfter: %v len=%d", err, len(events))
+	}
+	lastEv := events[len(events)-1]
+	if lastEv.EventType != "done" || !strings.Contains(lastEv.PayloadJSON, `"remaining_quota_units"`) || !strings.Contains(lastEv.PayloadJSON, `"monthly_quota_units"`) {
+		t.Fatalf("expected persisted done event to contain live quota snapshot, got type=%s payload=%s", lastEv.EventType, lastEv.PayloadJSON)
+	}
+
+	// 2. Rollback to ordinal > 100 ("回到第105版") MUST succeed via GetRevisionByOrdinal!
+	astNow, _ := fx.st.GetAsset(ctx, fx.ten.ID, fx.ast.ID)
+	curHead := astNow.HeadRevisionID
+	for i := 2; i <= 108; i++ {
+		rec := recipe.Default()
+		rec.Tone.Exposure = float64(i) * 0.01
+		b, _ := json.Marshal(rec)
+		r, cerr := fx.st.CommitRevision(ctx, store.Revision{
+			TenantID: fx.ten.ID, AssetID: fx.ast.ID, AuthorType: "manual",
+			RecipeJSON: string(b), Summary: "bulk",
+		}, curHead)
+		if cerr != nil {
+			t.Fatalf("seed rev %d: %v", i, cerr)
+		}
+		curHead = r.ID
+	}
+
+	outRoll, err := orch.ExecuteRunSync(ctx, StartRunInput{
+		TenantID: fx.ten.ID, AssetID: fx.ast.ID, Mode: "auto", Prompt: "回到第105版",
+	})
+	if err != nil {
+		t.Fatalf("rollback beyond 100 failed: %v", err)
+	}
+	if outRoll.Run.Status != "committed" || outRoll.Route.Route != RouteRuleFast {
+		t.Fatalf("expected committed Tier 0a rollback, got status=%s route=%s", outRoll.Run.Status, outRoll.Route.Route)
+	}
+	if outRoll.FinalRecipe == nil || outRoll.FinalRecipe.Tone.Exposure < 1.049 || outRoll.FinalRecipe.Tone.Exposure > 1.051 {
+		t.Fatalf("expected rolled-back v105 exposure=1.05, got %+v", outRoll.FinalRecipe)
+	}
+}

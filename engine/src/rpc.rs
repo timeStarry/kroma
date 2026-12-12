@@ -29,8 +29,9 @@ use crate::{
     },
     lut::{get_builtin_look, list_builtin_looks, load_cube_file, ExportLookTextureResult, Lut3D},
     pipeline::{
-        bake_recipe_to_lut, render_before_after_sprite, render_pipeline, render_triptych_sprite,
-        validate_render_inputs, RenderOptions,
+        bake_recipe_to_lut, render_before_after_sprite, render_linear_pipeline_owned,
+        render_pipeline, render_triptych_sprite, validate_render_inputs, LinearImageF32,
+        OwnedRenderMode, RenderOptions,
     },
     recipe::EditRecipe,
     regions::{compute_region_after_stats, BuiltinPerceptualMaskProvider, MaskProvider, MaskSet},
@@ -424,6 +425,11 @@ struct ExportXmpParams {
 }
 
 #[derive(Deserialize)]
+struct ValidateCubeParams {
+    cube_path: String,
+}
+
+#[derive(Deserialize)]
 struct ExportCubeParams {
     #[serde(default)]
     recipe: EditRecipe,
@@ -805,28 +811,28 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
 
             // Stage 0 EXIF Orientation applied inside `load_oriented_image`
             let loaded = load_oriented_image(Path::new(&p.src_path))?;
+            let source_gamut = loaded.gamut;
+            let exif_tiff = p
+                .preserve_exif
+                .then(|| build_sanitized_exif_tiff(&loaded.exif));
+            let linear = LinearImageF32::from_rgb_image(&loaded.rgb, source_gamut);
+            // Release 8-bit source buffer (~240 MB at 80MP) immediately before pipeline execution.
+            drop(loaded);
 
-            let rendered = render_pipeline(
-                &loaded.rgb,
+            let rendered = render_linear_pipeline_owned(
+                linear,
                 &p.recipe,
                 &RenderOptions {
-                    source_gamut: loaded.gamut,
+                    source_gamut,
                     target_gamut,
                     masks: masks.as_ref(),
                     custom_lut: custom_lut.as_ref(),
                 },
+                OwnedRenderMode::export(p.max_edge),
             );
-
-            let final_img = if let Some(me) = p.max_edge.filter(|&v| v > 0) {
-                resize_long_edge(&rendered.rgb, me)
-            } else {
-                rendered.rgb
-            };
+            let final_img = rendered.rgb;
 
             let icc_bytes = icc::icc_profile_for_gamut(target_gamut);
-            let exif_tiff = p
-                .preserve_exif
-                .then(|| build_sanitized_exif_tiff(&loaded.exif));
             let bytes = if p.format == "png" {
                 write_png(
                     &final_img,
@@ -856,6 +862,19 @@ fn handle_method(method: &str, params: Value) -> Result<Value> {
             let p: ExportXmpParams = parse_params(params)?;
             let res = export_recipe_xmp(&p.recipe, Path::new(&p.out_path))?;
             Ok(serde_json::to_value(res)?)
+        }
+
+        "validate_cube" => {
+            let p: ValidateCubeParams = parse_params(params)?;
+            let path = p.cube_path.trim();
+            ensure!(!path.is_empty(), "E_INVALID: cube_path is required");
+            let lut = load_cube_file(Path::new(path))?;
+            Ok(json!({
+                "size": lut.size,
+                "domain_min": lut.domain_min,
+                "domain_max": lut.domain_max,
+                "title": lut.title
+            }))
         }
 
         "export_cube" => {

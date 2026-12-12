@@ -4,8 +4,10 @@
  */
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
 import {
+  ApiError,
   KromaApiClient,
   normalizeCritic,
+  normalizeQuota,
   type AgentRunMode,
   type AssetSummary,
   type AuthSession,
@@ -15,6 +17,7 @@ import {
   type ExportAssetParams,
   type ExportJobStatus,
   type ProjectSummary,
+  type QuotaStatus,
   type RevisionNode,
   type VariantCandidate,
 } from "./api/client";
@@ -100,7 +103,7 @@ function writeStoredTaste(
 
 function formatRouteLabel(route?: string, tier?: string): string {
   const key = (route || tier || "").toLowerCase();
-  if (key.includes("rule_fast") || key === "tier_0a") return "Tier 0a · 规则直通";
+  if (key.includes("rule_fast") || key === "tier_0a") return "Tier 0a · 规则直通 (0 额度)";
   if (key.includes("fast_delta") || key === "tier_0b") return "Tier 0b · 极速微调";
   if (key.includes("reference")) return "Tier 1 · 参考迁移";
   if (key.includes("variant")) return "Tier 1 · 多方案盲选";
@@ -144,6 +147,7 @@ export function App() {
   const [serverOnline, setServerOnline] = createSignal(false);
   const [serverReachable, setServerReachable] = createSignal(false);
   const [authSession, setAuthSession] = createSignal<AuthSession | null>(null);
+  const [quota, setQuota] = createSignal<QuotaStatus | null>(null);
   const [loginDialogOpen, setLoginDialogOpen] = createSignal(false);
   const [loginInitialError, setLoginInitialError] = createSignal<string | null>(null);
 
@@ -489,9 +493,15 @@ export function App() {
 
   const bootstrapCloudWorkspace = async (session: AuthSession) => {
     setAuthSession(session);
+    setQuota(session.quota ?? null);
     setServerOnline(true);
     try {
-      const [projList, lookList] = await Promise.all([api.listProjects(), api.listLooks()]);
+      const [projList, lookList, meFresh] = await Promise.all([
+        api.listProjects(),
+        api.listLooks(),
+        session.quota ? Promise.resolve(null) : api.getMe().catch(() => null),
+      ]);
+      if (meFresh?.quota) setQuota(meFresh.quota);
       let activePid: string;
       if (projList.length > 0) {
         setProjects(projList);
@@ -523,6 +533,7 @@ export function App() {
     projectLoadSeq++;
     assetLoadSeq++;
     setAuthSession(null);
+    setQuota(null);
     setServerOnline(false);
     setAssets([]);
     setActiveAssetId(null);
@@ -1619,6 +1630,14 @@ export function App() {
                 isSafeAbort: true,
               }));
             } else if (ev.event === "done") {
+              const doneQuota = normalizeQuota(d.quota ?? d);
+              if (doneQuota) {
+                setQuota(doneQuota);
+              } else if (serverOnline()) {
+                void api.getMe().then((me) => {
+                  if (me.quota) setQuota(me.quota);
+                }).catch(() => {});
+              }
               const status = String(d.status ?? "");
               if (status === "failed" || (!committedOrWaiting && status === "cancelled")) {
                 if (!currentRunCommitted) {
@@ -1626,10 +1645,13 @@ export function App() {
                   scheduleRender(true);
                 }
                 if (status === "failed") {
+                  const errText = String(d.error ?? "服务端处理异常");
+                  const isQuotaErr = /quota|额度|402|insufficient/i.test(errText);
                   patchTurn((t) => ({
                     ...t,
-                    text: `执行失败：${String(d.error ?? "服务端处理异常")}`,
+                    text: isQuotaErr ? `月度额度不足：${errText}` : `执行失败：${errText}`,
                     isError: true,
+                    isQuotaError: isQuotaErr,
                   }));
                 }
               }
@@ -1639,14 +1661,27 @@ export function App() {
       } catch (err) {
         // NEVER roll back recipe if SSE dropped AFTER `committed` was already received!
         if (!abort.signal.aborted && currentRunToken === runToken) {
+          const isQuota402 =
+            (err instanceof ApiError && err.status === 402) ||
+            (err instanceof Error && /quota|额度|402|insufficient/i.test(err.message));
+          if (isQuota402) {
+            void api.getMe().then((me) => {
+              if (me.quota) setQuota(me.quota);
+            }).catch(() => {});
+          }
           if (!currentRunCommitted) {
             setRecipe(cloneRecipe(baseBefore));
             scheduleRender(true);
+            const msg = err instanceof Error ? err.message : "连接错误";
             patchTurn((t) => ({
               ...t,
-              text: `执行中断：${err instanceof Error ? err.message : "连接错误"}`,
+              text: isQuota402 ? `月度额度不足（HTTP 402）：${msg}` : `执行中断：${msg}`,
               isError: true,
+              isQuotaError: isQuota402,
             }));
+            if (isQuota402) {
+              showToast(`月度额度不足（HTTP 402）：${msg}`);
+            }
           } else {
             showToast("调色结果已提交，流式连接已关闭");
           }
@@ -1733,7 +1768,7 @@ export function App() {
             sourcePrompt: prompt,
             mode,
             text: res.summary,
-            routeLabel: "Tier 0a · 本地直通",
+            routeLabel: "Tier 0a · 本地直通 (0 额度)",
             toolSteps: res.toolSteps.map((s, idx) => ({
               id: `st_${idx}`,
               name: s.name,
@@ -2238,6 +2273,7 @@ export function App() {
         serverOnline={serverOnline()}
         serverReachable={serverReachable()}
         authenticatedEmail={authSession()?.email ?? null}
+        quota={quota()}
         workspaceMode={workspaceMode()}
         canUndo={canUndo()}
         canRedo={canRedo()}
@@ -2331,6 +2367,8 @@ export function App() {
             tasteSummary={tasteDisplaySummary()}
             lockedFields={activeLockedFields()}
             localOps={displayedRecipe().local_ops}
+            serverOnline={serverOnline()}
+            quota={quota()}
             isRunning={agentRunning()}
             showRunningVisual={showRunningVisual()}
             activeVariantIndex={activeVariantIndex()}

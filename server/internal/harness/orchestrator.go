@@ -254,14 +254,8 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in StartRunInput) (store.
 	decision := ClassifyIntent(in.Prompt, in.Mode, in.RefAssetID, looks)
 
 	runID := "run_" + uuid.NewString()[:16]
-	// Atomic quota pre-reservation inside single writeDB BEGIN IMMEDIATE tx (zero TOCTOU).
-	if decision.Budget.ReserveQuotaUnits > 0 {
-		if _, err := o.store.ReserveQuota(ctx, in.TenantID, runID, decision.Budget.ReserveQuotaUnits); err != nil {
-			return store.AgentRun{}, decision, err
-		}
-	}
-
-	run, err := o.store.CreateAgentRun(ctx, store.AgentRun{
+	// Atomic quota pre-reservation + agent_runs insert inside ONE BEGIN IMMEDIATE transaction (zero orphaned reservation).
+	run, err := o.store.CreateAgentRunWithQuota(ctx, store.AgentRun{
 		ID:             runID,
 		TenantID:       in.TenantID,
 		AssetID:        in.AssetID,
@@ -272,9 +266,8 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in StartRunInput) (store.
 		Prompt:         in.Prompt,
 		RefAssetID:     in.RefAssetID,
 		Status:         "running",
-	})
+	}, decision.Budget.ReserveQuotaUnits)
 	if err != nil {
-		_ = o.store.SettleQuota(context.Background(), in.TenantID, runID, 0)
 		return store.AgentRun{}, decision, err
 	}
 	return run, decision, nil
@@ -341,7 +334,8 @@ func (o *Orchestrator) executePreparedRun(parentCtx context.Context, run store.A
 	ctx, cancel := context.WithTimeout(parentCtx, wallTimeout)
 	defer cancel()
 
-	// Guaranteed atomic quota settlement, metrics recording, run update & terminal SSE done event.
+	// Guaranteed single-tx atomic quota settlement + run finalization + terminal "done" event
+	// (including live tenant quota snapshot); broadcast to SSE Broker ONLY AFTER DB commit.
 	defer func() {
 		if r := recover(); r != nil {
 			terminalStatus = "failed"
@@ -352,12 +346,8 @@ func (o *Orchestrator) executePreparedRun(parentCtx context.Context, run store.A
 		actualUnits := computeQuotaUnits(decision.Route, usage)
 		settleCtx, settleCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer settleCancel()
-		_ = o.store.SettleQuota(settleCtx, run.TenantID, run.ID, actualUnits)
-		_ = o.store.UpdateAgentRun(settleCtx, run.TenantID, run.ID, decision.Route, terminalStatus, resultRevID, string(usageBytes), errMsg)
-		if o.metrics != nil {
-			o.metrics.IncHarnessRun(decision.Route, terminalStatus)
-		}
-		o.emit(settleCtx, run.TenantID, run.ID, "done", map[string]any{
+
+		donePayload := map[string]any{
 			"run_id":             run.ID,
 			"status":             terminalStatus,
 			"route":              decision.Route,
@@ -365,7 +355,27 @@ func (o *Orchestrator) executePreparedRun(parentCtx context.Context, run store.A
 			"usage":              usage,
 			"elapsed_ms":         time.Since(start).Milliseconds(),
 			"error":              errMsg,
-		})
+		}
+		doneEv, _, ferr := o.store.FinalizeAgentRun(
+			settleCtx,
+			run.TenantID,
+			run.ID,
+			decision.Route,
+			terminalStatus,
+			resultRevID,
+			string(usageBytes),
+			errMsg,
+			actualUnits,
+			donePayload,
+		)
+		if ferr != nil {
+			o.logger.Error("atomic finalize agent run failed", "run_id", run.ID, "err", ferr)
+		} else {
+			o.Broker.Publish(doneEv)
+		}
+		if o.metrics != nil {
+			o.metrics.IncHarnessRun(decision.Route, terminalStatus)
+		}
 		outcome.Run.Status = terminalStatus
 		outcome.Run.ResultRevisionID = resultRevID
 		outcome.Run.UsageJSON = string(usageBytes)
@@ -672,16 +682,16 @@ func (o *Orchestrator) executeTier0a(
 	}
 
 	// Rollback to explicit chronological revision index (v0 = original, v1 = 第一版, ...)
+	// Uses SQL OFFSET via GetRevisionByOrdinal so rollback works past 100/200 revisions!
 	if act.Kind == "rollback_version" {
-		allRevs, lerr := o.store.ListRevisions(ctx, run.TenantID, run.AssetID, 200)
-		if lerr != nil || len(allRevs) == 0 {
-			return "safe_abort", "", &pp.BaseRecipe, nil, nil, nil, errors.New("未找到可切回的历史版本")
-		}
 		targetIdx := act.IntVal
-		if targetIdx < 0 || targetIdx >= len(allRevs) {
-			return "safe_abort", "", &pp.BaseRecipe, nil, nil, nil, fmt.Errorf("历史版本 v%d 不存在（当前共 %d 版）", targetIdx, len(allRevs))
+		targetRev, gerr := o.store.GetRevisionByOrdinal(ctx, run.TenantID, run.AssetID, targetIdx)
+		if gerr != nil {
+			if errors.Is(gerr, store.ErrNotFound) {
+				return "safe_abort", "", &pp.BaseRecipe, nil, nil, nil, fmt.Errorf("历史版本 v%d 不存在", targetIdx)
+			}
+			return "failed", "", nil, nil, nil, nil, gerr
 		}
-		targetRev := allRevs[targetIdx]
 		if serr := o.store.SetAssetHead(ctx, run.TenantID, run.AssetID, targetRev.ID); serr != nil {
 			return "failed", "", nil, nil, nil, nil, serr
 		}
@@ -1366,82 +1376,101 @@ func (o *Orchestrator) commitWithThreeWayMerge(
 		return "safe_abort", "", errors.New("refused to commit candidate without PASS/WARN critic verdict")
 	}
 
-	// P0-3: Re-read latest locked_fields from DB right before commit so locks toggled while
-	// the agent was running can NEVER be bypassed! Fail loudly on store/JSON corruption.
-	freshAsset, aerr := o.store.GetAsset(ctx, run.TenantID, run.AssetID)
-	if aerr != nil {
-		return "failed", "", fmt.Errorf("reload asset before commit: %w", aerr)
-	}
-	var latestLocks []string
-	if strings.TrimSpace(freshAsset.LockedFieldsJSON) != "" {
-		if uerr := json.Unmarshal([]byte(freshAsset.LockedFieldsJSON), &latestLocks); uerr != nil {
-			return "failed", "", fmt.Errorf("parse latest asset locked_fields_json: %w", uerr)
-		}
-	}
-	if len(latestLocks) > 0 {
-		sanitized, newlyBlocked := recipe.EnforceLocks(pp.BaseRecipe, cand.Recipe, latestLocks)
-		if len(newlyBlocked) > 0 {
-			reCand, rerr := o.evaluateCandidate(ctx, run, pp, sanitized, "lock_recheck", cand.Summary, "none", scratchDir, 998)
-			if rerr != nil {
-				return "failed", "", rerr
-			}
-			if !isCommittableVerdict(reCand.Critic.Verdict) {
-				o.emit(ctx, run.TenantID, run.ID, "safe_abort", map[string]any{
-					"candidate_id": reCand.ID,
-					"reason":       "提交前实时应用新增锁后触发物理门禁 FAIL，已安全中止",
-					"critic":       reCand.Critic,
-				})
-				return "safe_abort", "", nil
-			}
-			cand.Recipe = reCand.Recipe
-			cand.Critic = reCand.Critic
-			cand.DiffChips = reCand.DiffChips
-			cand.BlockedLockedFields = append(cand.BlockedLockedFields, newlyBlocked...)
-		}
-	}
-
-	recJSON, _ := json.Marshal(cand.Recipe)
-	critJSON, _ := json.Marshal(cand.Critic)
-	chipsJSON, _ := json.Marshal(cand.DiffChips)
-	locksJSON, _ := json.Marshal(latestLocks)
-
 	summary := cand.Summary
 	if summary == "" {
 		summary = "AI 参数化调色"
 	}
 
-	rev, err := o.store.CommitRevision(ctx, store.Revision{
-		TenantID:         run.TenantID,
-		AssetID:          run.AssetID,
-		ParentRevisionID: run.BaseRevisionID,
-		AuthorType:       authorType,
-		RecipeJSON:       string(recJSON),
-		LockedFieldsJSON: string(locksJSON),
-		CriticJSON:       string(critJSON),
-		Summary:          summary,
-		DiffChipsJSON:    string(chipsJSON),
-	}, run.BaseRevisionID)
+	var (
+		latestLocks       []string
+		locksSnapshotJSON string
+		recJSON           []byte
+		critJSON          []byte
+		chipsJSON         []byte
+		locksJSON         []byte
+		commitErr         error
+	)
 
-	if err == nil {
-		o.emit(ctx, run.TenantID, run.ID, "committed", map[string]any{
-			"revision_id":           rev.ID,
-			"parent_revision_id":    rev.ParentRevisionID,
-			"author_type":           rev.AuthorType,
-			"summary":               rev.Summary,
-			"recipe":                cand.Recipe,
-			"critic":                cand.Critic,
-			"diff_chips":            cand.DiffChips,
-			"blocked_locked_fields": cand.BlockedLockedFields,
-		})
-		return "committed", rev.ID, nil
+	// Atomic head + lock-snapshot commit (retrying once cleanly if locked_fields changed concurrently).
+	for attempt := 0; attempt < 2; attempt++ {
+		freshAsset, aerr := o.store.GetAsset(ctx, run.TenantID, run.AssetID)
+		if aerr != nil {
+			return "failed", "", fmt.Errorf("reload asset before commit: %w", aerr)
+		}
+		locksSnapshotJSON = freshAsset.LockedFieldsJSON
+		latestLocks = nil
+		if strings.TrimSpace(locksSnapshotJSON) != "" {
+			if uerr := json.Unmarshal([]byte(locksSnapshotJSON), &latestLocks); uerr != nil {
+				return "failed", "", fmt.Errorf("parse latest asset locked_fields_json: %w", uerr)
+			}
+		}
+		if len(latestLocks) > 0 {
+			sanitized, newlyBlocked := recipe.EnforceLocks(pp.BaseRecipe, cand.Recipe, latestLocks)
+			if len(newlyBlocked) > 0 {
+				reCand, rerr := o.evaluateCandidate(ctx, run, pp, sanitized, fmt.Sprintf("lock_recheck_%d", attempt), cand.Summary, "none", scratchDir, 996+attempt)
+				if rerr != nil {
+					return "failed", "", rerr
+				}
+				if !isCommittableVerdict(reCand.Critic.Verdict) {
+					o.emit(ctx, run.TenantID, run.ID, "safe_abort", map[string]any{
+						"candidate_id": reCand.ID,
+						"reason":       "提交前实时应用新增锁后触发物理门禁 FAIL，已安全中止",
+						"critic":       reCand.Critic,
+					})
+					return "safe_abort", "", nil
+				}
+				cand.Recipe = reCand.Recipe
+				cand.Critic = reCand.Critic
+				cand.DiffChips = reCand.DiffChips
+				cand.BlockedLockedFields = append(cand.BlockedLockedFields, newlyBlocked...)
+			}
+		}
+
+		recJSON, _ = json.Marshal(cand.Recipe)
+		critJSON, _ = json.Marshal(cand.Critic)
+		chipsJSON, _ = json.Marshal(cand.DiffChips)
+		if latestLocks == nil {
+			latestLocks = []string{}
+		}
+		locksJSON, _ = json.Marshal(latestLocks)
+
+		rev, err := o.store.CommitRevisionWithLockCheck(ctx, store.Revision{
+			TenantID:         run.TenantID,
+			AssetID:          run.AssetID,
+			ParentRevisionID: run.BaseRevisionID,
+			AuthorType:       authorType,
+			RecipeJSON:       string(recJSON),
+			LockedFieldsJSON: string(locksJSON),
+			CriticJSON:       string(critJSON),
+			Summary:          summary,
+			DiffChipsJSON:    string(chipsJSON),
+		}, run.BaseRevisionID, locksSnapshotJSON)
+		if err == nil {
+			o.emit(ctx, run.TenantID, run.ID, "committed", map[string]any{
+				"revision_id":           rev.ID,
+				"parent_revision_id":    rev.ParentRevisionID,
+				"author_type":           rev.AuthorType,
+				"summary":               rev.Summary,
+				"recipe":                cand.Recipe,
+				"critic":                cand.Critic,
+				"diff_chips":            cand.DiffChips,
+				"blocked_locked_fields": cand.BlockedLockedFields,
+			})
+			return "committed", rev.ID, nil
+		}
+		commitErr = err
+		if errors.Is(err, store.ErrLockChanged) && attempt == 0 {
+			continue
+		}
+		break
 	}
 
 	var conflictErr store.ErrHeadConflict
-	if !errors.As(err, &conflictErr) {
-		return "failed", "", err
+	if !errors.As(commitErr, &conflictErr) {
+		return "failed", "", commitErr
 	}
 
-	// Concurrent manual edit detected! Perform field-level 3-way merge.
+	// Concurrent manual edit detected! Perform field-level 3-way merge with atomic lock-snapshot verification.
 	currentHeadRev, herr := o.store.GetRevision(ctx, run.TenantID, conflictErr.CurrentHeadID)
 	if herr != nil {
 		return "failed", "", herr
@@ -1450,35 +1479,46 @@ func (o *Orchestrator) commitWithThreeWayMerge(
 	if perr != nil {
 		return "failed", "", fmt.Errorf("parse current head recipe: %w", perr)
 	}
-	if freshAsset2, ferr := o.store.GetAsset(ctx, run.TenantID, run.AssetID); ferr == nil && strings.TrimSpace(freshAsset2.LockedFieldsJSON) != "" {
-		var freshLocks2 []string
-		if json.Unmarshal([]byte(freshAsset2.LockedFieldsJSON), &freshLocks2) == nil {
-			latestLocks = freshLocks2
-			locksJSON, _ = json.Marshal(latestLocks)
-		}
-	}
 	merged, conflicts := recipe.ThreeWayMerge(pp.BaseRecipe, currentHeadRecipe, cand.Recipe)
 
 	if len(conflicts) == 0 {
-		// Re-enforce latest locks and re-run 30ms Rust Critic on merged recipe!
-		mergedSanitized, mergedBlocked := recipe.EnforceLocks(currentHeadRecipe, merged, latestLocks)
-		mergedCand, merr := o.evaluateCandidate(ctx, run, pp, mergedSanitized, "three_way_merge", summary+"（三向合并）", "none", scratchDir, 999)
-		if merr == nil && isCommittableVerdict(mergedCand.Critic.Verdict) {
+		for mergeAttempt := 0; mergeAttempt < 2; mergeAttempt++ {
+			freshAsset2, ferr := o.store.GetAsset(ctx, run.TenantID, run.AssetID)
+			if ferr != nil {
+				return "failed", "", fmt.Errorf("reload asset for three-way merge: %w", ferr)
+			}
+			mergeLocksSnapshot := freshAsset2.LockedFieldsJSON
+			var mergeLocks []string
+			if strings.TrimSpace(mergeLocksSnapshot) != "" {
+				if uerr := json.Unmarshal([]byte(mergeLocksSnapshot), &mergeLocks); uerr != nil {
+					return "failed", "", fmt.Errorf("parse asset locked_fields_json during merge: %w", uerr)
+				}
+			}
+			if mergeLocks == nil {
+				mergeLocks = []string{}
+			}
+			mergeLocksJSON, _ := json.Marshal(mergeLocks)
+
+			mergedSanitized, mergedBlocked := recipe.EnforceLocks(currentHeadRecipe, merged, mergeLocks)
+			mergedCand, merr := o.evaluateCandidate(ctx, run, pp, mergedSanitized, fmt.Sprintf("three_way_merge_%d", mergeAttempt), summary+"（三向合并）", "none", scratchDir, 999+mergeAttempt)
+			if merr != nil || !isCommittableVerdict(mergedCand.Critic.Verdict) {
+				break
+			}
 			mRecJSON, _ := json.Marshal(mergedCand.Recipe)
 			mCritJSON, _ := json.Marshal(mergedCand.Critic)
 			mChips := recipe.ComputeDiffChips(currentHeadRecipe, mergedCand.Recipe)
 			mChipsJSON, _ := json.Marshal(mChips)
-			mergedRev, cerr := o.store.CommitRevision(ctx, store.Revision{
+			mergedRev, cerr := o.store.CommitRevisionWithLockCheck(ctx, store.Revision{
 				TenantID:         run.TenantID,
 				AssetID:          run.AssetID,
 				ParentRevisionID: currentHeadRev.ID,
 				AuthorType:       "merge",
 				RecipeJSON:       string(mRecJSON),
-				LockedFieldsJSON: string(locksJSON),
+				LockedFieldsJSON: string(mergeLocksJSON),
 				CriticJSON:       string(mCritJSON),
 				Summary:          summary + "（与手调自动合并）",
 				DiffChipsJSON:    string(mChipsJSON),
-			}, currentHeadRev.ID)
+			}, currentHeadRev.ID, mergeLocksSnapshot)
 			if cerr == nil {
 				cand.Recipe = mergedCand.Recipe
 				cand.Critic = mergedCand.Critic
@@ -1497,6 +1537,10 @@ func (o *Orchestrator) commitWithThreeWayMerge(
 				})
 				return "committed", mergedRev.ID, nil
 			}
+			if errors.Is(cerr, store.ErrLockChanged) && mergeAttempt == 0 {
+				continue
+			}
+			break
 		}
 	}
 

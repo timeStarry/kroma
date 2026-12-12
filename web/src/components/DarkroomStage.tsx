@@ -7,7 +7,13 @@
  */
 import { createSignal, For, Show } from "solid-js";
 import type { AssetSummary, RevisionNode, VariantCandidate } from "../api/client";
-import { clamp, REGION_LABELS, type GeometryRecipe, type RegionKind } from "../engine/recipe";
+import {
+  clamp,
+  computeAspectCropRect,
+  REGION_LABELS,
+  type GeometryRecipe,
+  type RegionKind,
+} from "../engine/recipe";
 import { BUILTIN_SAMPLES } from "../engine/samples";
 import type { MaskOverlayStyle, SplitMode } from "../engine/webgl";
 import { GradingSlider } from "./GradingSlider";
@@ -101,8 +107,10 @@ const ASPECT_PRESETS: { key: string | null; label: string; ratio: number | null 
   { key: null, label: "自由", ratio: null },
   { key: "1:1", label: "1:1", ratio: 1 },
   { key: "4:5", label: "4:5", ratio: 4 / 5 },
+  { key: "4:3", label: "4:3", ratio: 4 / 3 },
   { key: "3:2", label: "3:2", ratio: 3 / 2 },
   { key: "16:9", label: "16:9", ratio: 16 / 9 },
+  { key: "9:16", label: "9:16", ratio: 9 / 16 },
 ];
 
 export function DarkroomStage(props: DarkroomStageProps) {
@@ -148,20 +156,32 @@ export function DarkroomStage(props: DarkroomStageProps) {
     return rev.is_branch_conflict ? "↳ 分支" : null;
   };
 
+  const activeAssetDims = () => {
+    const cur = props.assets.find((a) => a.id === props.activeAssetId);
+    return {
+      w: cur && cur.width > 0 ? cur.width : 1500,
+      h: cur && cur.height > 0 ? cur.height : 1000,
+    };
+  };
+
   const applyAspectPreset = (presetKey: string | null, ratio: number | null) => {
     const g = structuredClone(props.geometry);
     g.aspect_preset = presetKey;
-    if (ratio !== null) {
-      const w = ratio >= 1 ? 0.9 : 0.9 * ratio;
-      const h = ratio >= 1 ? 0.9 / ratio : 0.9;
-      g.crop = {
-        x: clamp((1 - w) * 0.5, 0, 1 - w),
-        y: clamp((1 - h) * 0.5, 0, 1 - h),
-        width: clamp(w, 0.1, 1),
-        height: clamp(h, 0.1, 1),
-      };
-    } else {
-      g.crop = { x: 0, y: 0, width: 1, height: 1 };
+    const { w, h } = activeAssetDims();
+    g.crop = computeAspectCropRect(w, h, g.rotate_90, ratio);
+    props.onChangeGeometry(g);
+    props.onCommitGeometry();
+  };
+
+  const applyRotate90 = (delta: -90 | 90) => {
+    const g = structuredClone(props.geometry);
+    g.rotate_90 = (((g.rotate_90 + delta) % 360) + 360) % 360 as 0 | 90 | 180 | 270;
+    if (g.aspect_preset) {
+      const preset = ASPECT_PRESETS.find((p) => p.key === g.aspect_preset);
+      if (preset) {
+        const { w, h } = activeAssetDims();
+        g.crop = computeAspectCropRect(w, h, g.rotate_90, preset.ratio);
+      }
     }
     props.onChangeGeometry(g);
     props.onCommitGeometry();
@@ -499,12 +519,7 @@ export function DarkroomStage(props: DarkroomStageProps) {
                   class="kr-icon-btn"
                   title="逆时针旋转 90°"
                   aria-label="逆时针旋转 90 度"
-                  onClick={() => {
-                    const g = structuredClone(props.geometry);
-                    g.rotate_90 = (((g.rotate_90 - 90) + 360) % 360) as 0 | 90 | 180 | 270;
-                    props.onChangeGeometry(g);
-                    props.onCommitGeometry();
-                  }}
+                  onClick={() => applyRotate90(-90)}
                 >
                   <RotateCcwIcon size={14} />
                 </button>
@@ -513,12 +528,7 @@ export function DarkroomStage(props: DarkroomStageProps) {
                   class="kr-icon-btn"
                   title="顺时针旋转 90°"
                   aria-label="顺时针旋转 90 度"
-                  onClick={() => {
-                    const g = structuredClone(props.geometry);
-                    g.rotate_90 = ((g.rotate_90 + 90) % 360) as 0 | 90 | 180 | 270;
-                    props.onChangeGeometry(g);
-                    props.onCommitGeometry();
-                  }}
+                  onClick={() => applyRotate90(90)}
                 >
                   <RotateCwIcon size={14} />
                 </button>

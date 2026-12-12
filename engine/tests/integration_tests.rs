@@ -347,6 +347,24 @@ fn critic_v2_relative_baseline_mask_halo_and_no_exif_shadow_noise() {
     );
 }
 
+fn send_rpc(
+    stdin: &mut std::process::ChildStdin,
+    stdout: &mut BufReader<std::process::ChildStdout>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let req = json!({ "id": id, "method": method, "params": params });
+    writeln!(stdin, "{req}").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let resp: Value = serde_json::from_str(line.trim())
+        .unwrap_or_else(|e| panic!("Invalid JSON on stdout for {method}: {e} (line={line:?})"));
+    assert_eq!(resp["id"], id, "Response id mismatch for {method}");
+    resp
+}
+
 #[test]
 fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     let dir = tempfile::tempdir().unwrap();
@@ -437,24 +455,6 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
 
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
-
-    fn send_rpc(
-        stdin: &mut std::process::ChildStdin,
-        stdout: &mut BufReader<std::process::ChildStdout>,
-        id: u64,
-        method: &str,
-        params: Value,
-    ) -> Value {
-        let req = json!({ "id": id, "method": method, "params": params });
-        writeln!(stdin, "{req}").unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        let resp: Value = serde_json::from_str(line.trim())
-            .unwrap_or_else(|e| panic!("Invalid JSON on stdout for {method}: {e} (line={line:?})"));
-        assert_eq!(resp["id"], id, "Response id mismatch for {method}");
-        resp
-    }
 
     // 1. ping
     let r1 = send_rpc(&mut stdin, &mut stdout, 1, "ping", json!({}));
@@ -969,6 +969,177 @@ fn worker_ndjson_end_to_end_all_16_methods_and_error_resilience() {
     // Worker still healthy after all errors!
     let r_after = send_rpc(&mut stdin, &mut stdout, 18, "ping", json!({}));
     assert_eq!(r_after["ok"], true);
+
+    // render_export with max_edge scales cleanly at Stage 2 before Stages 3..=14
+    let capped_out = dir.path().join("export_capped.jpg");
+    let r_cap = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        19,
+        "render_export",
+        json!({
+            "src_path": src_path,
+            "masks_dir": masks_dir,
+            "recipe": recipe,
+            "out_path": capped_out,
+            "format": "jpeg",
+            "quality": 92,
+            "max_edge": 64,
+            "color_space": "srgb",
+            "preserve_exif": false
+        }),
+    );
+    assert_eq!(r_cap["ok"], true, "{r_cap}");
+    assert_eq!(
+        r_cap["result"]["width"]
+            .as_u64()
+            .unwrap()
+            .max(r_cap["result"]["height"].as_u64().unwrap()),
+        64
+    );
+    assert!(capped_out.is_file());
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn validate_cube_rpc_enforces_authoritative_cube_validation() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut child = Command::new(engine_bin())
+        .arg("--worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn kroma-engine --worker");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Valid 17^3 with title + custom domain
+    let valid17_path = dir.path().join("valid17.cube");
+    let mut lut17 = kroma_engine::lut::Lut3D::identity(17).unwrap();
+    lut17.domain_min = [-0.05, 0.0, 0.02];
+    lut17.domain_max = [1.15, 1.05, 1.0];
+    lut17
+        .write_cube_file(Some("Kodak Warm 17"), &valid17_path)
+        .unwrap();
+
+    let r1 = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "validate_cube",
+        json!({ "cube_path": valid17_path }),
+    );
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["result"]["size"], 17);
+    assert_eq!(r1["result"]["title"], "Kodak Warm 17");
+    let dmin = r1["result"]["domain_min"].as_array().unwrap();
+    let dmax = r1["result"]["domain_max"].as_array().unwrap();
+    assert!((dmin[0].as_f64().unwrap() - (-0.05)).abs() < 1e-5);
+    assert!((dmax[0].as_f64().unwrap() - 1.15).abs() < 1e-5);
+
+    // 2. Valid 33^3 without TITLE header -> returns empty string title ""
+    let valid33_path = dir.path().join("valid33_notitle.cube");
+    let lut33 = kroma_engine::lut::Lut3D::identity(33).unwrap();
+    let no_title_text: String = lut33
+        .to_cube_string(Some("Temp"))
+        .lines()
+        .filter(|l| !l.starts_with("TITLE"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&valid33_path, &no_title_text).unwrap();
+
+    let r2 = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "validate_cube",
+        json!({ "cube_path": valid33_path }),
+    );
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["result"]["size"], 33);
+    assert_eq!(r2["result"]["title"], "");
+    assert_eq!(r2["result"]["domain_min"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(r2["result"]["domain_max"], json!([1.0, 1.0, 1.0]));
+
+    // 3. Bad second column (malformed G float) -> E_INVALID
+    let base17_text = lut17.to_cube_string(Some("Base17"));
+    let bad_col2_path = dir.path().join("bad_col2.cube");
+    fs::write(
+        &bad_col2_path,
+        base17_text.replacen("0.000000 0.000000 0.000000", "0.000000 bad_g 0.000000", 1),
+    )
+    .unwrap();
+    let r3 = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "validate_cube",
+        json!({ "cube_path": bad_col2_path }),
+    );
+    assert_eq!(r3["ok"], false, "{r3}");
+    assert_eq!(r3["error"]["code"], "E_INVALID");
+
+    // 4. Unsupported LUT_3D_INPUT_RANGE -> E_INVALID
+    let input_range_path = dir.path().join("input_range.cube");
+    fs::write(
+        &input_range_path,
+        format!("LUT_3D_INPUT_RANGE 0.0 1.0\n{base17_text}"),
+    )
+    .unwrap();
+    let r4 = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "validate_cube",
+        json!({ "cube_path": input_range_path }),
+    );
+    assert_eq!(r4["ok"], false, "{r4}");
+    assert_eq!(r4["error"]["code"], "E_INVALID");
+
+    // 5. Inverted domain (DOMAIN_MIN > DOMAIN_MAX) -> E_INVALID
+    let inv_domain_path = dir.path().join("inverted_domain.cube");
+    let inv_text = base17_text
+        .replace(
+            "DOMAIN_MIN -0.050000 0.000000 0.020000",
+            "DOMAIN_MIN 1.000000 0.000000 0.000000",
+        )
+        .replace(
+            "DOMAIN_MAX 1.150000 1.050000 1.000000",
+            "DOMAIN_MAX 0.200000 1.000000 1.000000",
+        );
+    fs::write(&inv_domain_path, inv_text).unwrap();
+    let r5 = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "validate_cube",
+        json!({ "cube_path": inv_domain_path }),
+    );
+    assert_eq!(r5["ok"], false, "{r5}");
+    assert_eq!(r5["error"]["code"], "E_INVALID");
+
+    // 6. Oversized > 4 MiB .cube file -> E_LIMIT
+    let huge_cube_path = dir.path().join("oversized.cube");
+    fs::write(
+        &huge_cube_path,
+        vec![b' '; kroma_engine::lut::MAX_CUBE_BYTES + 64],
+    )
+    .unwrap();
+    let r6 = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        6,
+        "validate_cube",
+        json!({ "cube_path": huge_cube_path }),
+    );
+    assert_eq!(r6["ok"], false, "{r6}");
+    assert_eq!(r6["error"]["code"], "E_LIMIT");
 
     drop(stdin);
     let status = child.wait().unwrap();

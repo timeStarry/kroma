@@ -192,6 +192,12 @@ func (p *Pool) ExportCube(ctx context.Context, params ExportCubeParams) (*Export
 	return &out, err
 }
 
+func (p *Pool) ValidateCube(ctx context.Context, params ValidateCubeParams) (*ValidateCubeResult, error) {
+	var out ValidateCubeResult
+	err := p.interactivePool.call(ctx, "validate_cube", params, &out)
+	return &out, err
+}
+
 func (p *Pool) ClusterBatch(ctx context.Context, params ClusterBatchParams) (*ClusterBatchResult, error) {
 	var out ClusterBatchResult
 	err := p.interactivePool.call(ctx, "cluster_batch", params, &out)

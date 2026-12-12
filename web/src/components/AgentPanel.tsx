@@ -10,7 +10,7 @@
  * - IME composition-safe Enter handling (`!e.isComposing`)
  */
 import { createEffect, createSignal, For, Show } from "solid-js";
-import type { AgentRunMode, CriticReport, VariantCandidate } from "../api/client";
+import type { AgentRunMode, CriticReport, QuotaStatus, VariantCandidate } from "../api/client";
 import {
   formatLockLabel,
   type DiffChip,
@@ -70,6 +70,7 @@ export interface AgentTurn {
   baseRecipe?: EditRecipe | null;
   committedRecipe?: EditRecipe | null;
   isError?: boolean;
+  isQuotaError?: boolean;
   isSafeAbort?: boolean;
 }
 
@@ -80,6 +81,8 @@ export interface AgentPanelProps {
   tasteSummary: string;
   lockedFields: readonly string[];
   localOps: readonly LocalOp[];
+  serverOnline: boolean;
+  quota: QuotaStatus | null;
   isRunning: boolean;
   showRunningVisual: boolean;
   activeVariantIndex: number | null;
@@ -305,8 +308,14 @@ export function AgentPanel(props: AgentPanelProps) {
 
                     <p class="kr-assistant-text">{turn.text}</p>
 
+                    <Show when={turn.isQuotaError}>
+                      <div class="kr-quota-error-hint">
+                        月度额度已用尽（HTTP 402）。您仍可零额度使用单维规则指令（Tier 0a）或右侧全部实时 WebGL2 手调控件。
+                      </div>
+                    </Show>
+
                     {/* Retry Action on Failed / Safe-Aborted Turns */}
-                    <Show when={(turn.isError || turn.isSafeAbort) && turn.sourcePrompt}>
+                    <Show when={(turn.isError || turn.isSafeAbort) && !turn.isQuotaError && turn.sourcePrompt}>
                       <div class="kr-retry-row">
                         <button
                           type="button"
@@ -730,6 +739,21 @@ export function AgentPanel(props: AgentPanelProps) {
                 <StopIcon size={12} />
                 <span>停止 (Esc)</span>
               </button>
+            </Show>
+          </div>
+          <div class="kr-composer-cost-hint">
+            <Show
+              when={props.serverOnline}
+              fallback={<span>本地暗房模式：规则直通 Tier 0a 与全部 WebGL2 控件均消耗 0 额度</span>}
+            >
+              <span>单维规则 Tier 0a 消耗 0 额度 · 视觉精修 / 多方案 / 参考迁移按次计费</span>
+              <Show when={props.quota}>
+                {(q) => (
+                  <span class="kr-num">
+                    余 {new Intl.NumberFormat("en-US").format(q().remaining_quota_units)}
+                  </span>
+                )}
+              </Show>
             </Show>
           </div>
         </div>

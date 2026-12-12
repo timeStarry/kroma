@@ -257,7 +257,7 @@ pub fn parse_cube_bytes(bytes: &[u8]) -> Result<Lut3D> {
     );
     let text = std::str::from_utf8(bytes).context("E_INVALID: .cube file must be valid UTF-8")?;
 
-    let mut title = "Custom Look".to_owned();
+    let mut title = String::new();
     let mut size: Option<usize> = None;
     let mut domain_min: Option<[f32; 3]> = None;
     let mut domain_max: Option<[f32; 3]> = None;
@@ -268,59 +268,60 @@ pub fn parse_cube_bytes(bytes: &[u8]) -> Result<Lut3D> {
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("TITLE") {
-            let trimmed = rest.trim().trim_matches('"');
-            if !trimmed.is_empty() {
-                title = trimmed.chars().take(96).collect();
+        let (kw, rest) = match line.split_once(char::is_whitespace) {
+            Some((k, r)) => (k, r.trim()),
+            None => (line, ""),
+        };
+        match kw {
+            "TITLE" => {
+                let trimmed = rest.trim_matches('"').trim();
+                if !trimmed.is_empty() {
+                    title = trimmed.chars().take(96).collect();
+                }
+                continue;
             }
-            continue;
-        }
-        if line.starts_with("LUT_1D_SIZE") || line.starts_with("LUT_1D_INPUT_RANGE") {
-            bail!("E_INVALID: 1D .cube LUT directives are not supported; expected LUT_3D_SIZE");
-        }
-        if line.starts_with("LUT_3D_INPUT_RANGE") {
-            bail!("E_INVALID: Unsupported LUT_3D_INPUT_RANGE directive in .cube LUT");
-        }
-        if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
-            ensure!(
-                size.is_none(),
-                "E_INVALID: Duplicate LUT_3D_SIZE header in .cube file"
-            );
-            let parsed: usize = rest
-                .trim()
-                .parse()
-                .context("E_INVALID: Invalid LUT_3D_SIZE integer")?;
-            ensure!(
-                ALLOWED_LUT_SIZES.contains(&parsed),
-                "E_LIMIT: LUT_3D_SIZE {parsed} is not in allowed set {{17, 33, 65}}"
-            );
-            size = Some(parsed);
-            data.reserve(parsed * parsed * parsed);
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("DOMAIN_MIN") {
-            ensure!(
-                domain_min.is_none(),
-                "E_INVALID: Duplicate DOMAIN_MIN header in .cube file"
-            );
-            domain_min = Some(parse_rgb_triple(rest)?);
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("DOMAIN_MAX") {
-            ensure!(
-                domain_max.is_none(),
-                "E_INVALID: Duplicate DOMAIN_MAX header in .cube file"
-            );
-            domain_max = Some(parse_rgb_triple(rest)?);
-            continue;
-        }
-        // Reject unknown LUT_* directives rather than silently ignoring them.
-        if line.starts_with("LUT_") {
-            bail!("E_INVALID: Unsupported directive in .cube LUT: {line}");
-        }
-        // Skip benign non-LUT metadata headers if present.
-        if line.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-            continue;
+            "LUT_1D_SIZE" | "LUT_1D_INPUT_RANGE" => {
+                bail!("E_INVALID: 1D .cube LUT directives are not supported; expected LUT_3D_SIZE");
+            }
+            "LUT_3D_INPUT_RANGE" => {
+                bail!("E_INVALID: Unsupported LUT_3D_INPUT_RANGE directive in .cube LUT");
+            }
+            "LUT_3D_SIZE" => {
+                ensure!(
+                    size.is_none(),
+                    "E_INVALID: Duplicate LUT_3D_SIZE header in .cube file"
+                );
+                let parsed: usize = rest
+                    .parse()
+                    .context("E_INVALID: Invalid LUT_3D_SIZE integer")?;
+                ensure!(
+                    ALLOWED_LUT_SIZES.contains(&parsed),
+                    "E_LIMIT: LUT_3D_SIZE {parsed} is not in allowed set {{17, 33, 65}}"
+                );
+                size = Some(parsed);
+                data.reserve(parsed * parsed * parsed);
+                continue;
+            }
+            "DOMAIN_MIN" => {
+                ensure!(
+                    domain_min.is_none(),
+                    "E_INVALID: Duplicate DOMAIN_MIN header in .cube file"
+                );
+                domain_min = Some(parse_rgb_triple(rest)?);
+                continue;
+            }
+            "DOMAIN_MAX" => {
+                ensure!(
+                    domain_max.is_none(),
+                    "E_INVALID: Duplicate DOMAIN_MAX header in .cube file"
+                );
+                domain_max = Some(parse_rgb_triple(rest)?);
+                continue;
+            }
+            other if other.starts_with("LUT_") => {
+                bail!("E_INVALID: Unsupported directive in .cube LUT: {other}");
+            }
+            _ => {}
         }
         let rgb = parse_rgb_triple(line)?;
         data.push(rgb);
@@ -355,6 +356,10 @@ fn parse_rgb_triple(line: &str) -> Result<[f32; 3]> {
         .context("E_INVALID: Missing B value in .cube")?
         .parse()
         .context("E_INVALID: Invalid B float in .cube")?;
+    ensure!(
+        parts.next().is_none(),
+        "E_INVALID: Unexpected extra column in .cube RGB triple"
+    );
     ensure!(
         r.is_finite() && g.is_finite() && b.is_finite(),
         "E_INVALID: Non-finite float value in .cube LUT"
@@ -980,6 +985,29 @@ mod tests {
             dom_err.to_string().contains("E_INVALID"),
             "unexpected domain error: {dom_err}"
         );
+
+        // Reject bad 2nd column, extra 4th column, and NaN/unrecognized rows
+        let bad_col2 = text.replacen("0.000000 0.000000 0.000000", "0.000000 bogus 0.000000", 1);
+        assert!(parse_cube_bytes(bad_col2.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("E_INVALID"));
+
+        let extra_col = text.replacen(
+            "0.000000 0.000000 0.000000",
+            "0.000000 0.000000 0.000000 1.000000",
+            1,
+        );
+        assert!(parse_cube_bytes(extra_col.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("E_INVALID"));
+
+        let nan_col1 = text.replacen("0.000000 0.000000 0.000000", "NaN 0.000000 0.000000", 1);
+        assert!(parse_cube_bytes(nan_col1.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("E_INVALID"));
 
         // Narrow valid domain span (< 1e-6) must normalize accurately without 1e-6 clamping distortion
         let mut narrow = Lut3D::identity(17).unwrap();

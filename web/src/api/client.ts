@@ -27,12 +27,54 @@ export class ApiError extends Error {
   }
 }
 
+export interface QuotaStatus {
+  monthly_quota_units: number;
+  used_quota_units: number;
+  reserved_quota_units: number;
+  remaining_quota_units: number;
+}
+
 export interface AuthSession {
   token: string;
   user_id: string;
   tenant_id: string;
   email?: string;
   name?: string;
+  quota?: QuotaStatus | null;
+}
+
+export function normalizeQuota(raw: unknown): QuotaStatus | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const candidate =
+    obj.quota && typeof obj.quota === "object"
+      ? (obj.quota as Record<string, unknown>)
+      : obj.monthly_quota_units !== undefined || obj.remaining_quota_units !== undefined
+        ? obj
+        : obj.tenant && typeof obj.tenant === "object"
+          ? (obj.tenant as Record<string, unknown>)
+          : null;
+  if (!candidate) return null;
+
+  const monthly = Number(candidate.monthly_quota_units);
+  const used = Number(candidate.used_quota_units ?? 0);
+  const reserved = Number(candidate.reserved_quota_units ?? 0);
+  if (!Number.isFinite(monthly) || monthly < 0 || !Number.isFinite(used) || used < 0) {
+    return null;
+  }
+  const safeReserved = Number.isFinite(reserved) && reserved >= 0 ? reserved : 0;
+  const rawRemaining = Number(candidate.remaining_quota_units);
+  const remaining =
+    Number.isFinite(rawRemaining) && rawRemaining >= 0
+      ? rawRemaining
+      : Math.max(0, monthly - used - safeReserved);
+
+  return {
+    monthly_quota_units: Math.round(monthly),
+    used_quota_units: Math.round(used),
+    reserved_quota_units: Math.round(safeReserved),
+    remaining_quota_units: Math.round(remaining),
+  };
 }
 
 export interface AuthModeInfo {
@@ -335,6 +377,24 @@ export class KromaApiClient {
     };
   }
 
+  public async getMe(): Promise<AuthSession> {
+    const raw = await this.requestJson<Record<string, unknown>>("/api/v1/me");
+    const userObj = (raw.user as Record<string, unknown> | undefined) ?? raw;
+    return {
+      token: this.token ?? "",
+      user_id: String(raw.user_id ?? userObj.id ?? ""),
+      tenant_id: String(raw.tenant_id ?? userObj.tenant_id ?? ""),
+      email: typeof raw.email === "string" ? raw.email : typeof userObj.email === "string" ? userObj.email : undefined,
+      name:
+        typeof raw.name === "string"
+          ? raw.name
+          : typeof userObj.display_name === "string"
+            ? userObj.display_name
+            : undefined,
+      quota: normalizeQuota(raw),
+    };
+  }
+
   public async loginWithPassword(email: string, password: string): Promise<AuthSession> {
     const raw = await this.requestJson<Record<string, unknown>>("/api/v1/auth/login", {
       method: "POST",
@@ -348,7 +408,7 @@ export class KromaApiClient {
     }
     this.setToken(token);
     this.online = true;
-    return {
+    const baseSession: AuthSession = {
       token,
       user_id: String(raw.user_id ?? userObj.id ?? sessObj.user_id ?? ""),
       tenant_id: String(raw.tenant_id ?? userObj.tenant_id ?? sessObj.tenant_id ?? ""),
@@ -361,7 +421,13 @@ export class KromaApiClient {
             : typeof raw.name === "string"
               ? raw.name
               : undefined,
+      quota: normalizeQuota(raw),
     };
+    if (!baseSession.quota) {
+      const me = await this.getMe().catch(() => null);
+      if (me?.quota) baseSession.quota = me.quota;
+    }
+    return baseSession;
   }
 
   public async logoutSession(): Promise<void> {
@@ -414,7 +480,7 @@ export class KromaApiClient {
 
     if (this.token) {
       try {
-        const me = await this.requestJson<AuthSession>("/api/v1/me");
+        const me = await this.getMe();
         this.online = true;
         return {
           authenticated: true,
@@ -442,18 +508,31 @@ export class KromaApiClient {
 
     if (authMode.dev_auth_enabled) {
       try {
-        const login = await this.requestJson<AuthSession>("/api/v1/auth/dev-login", {
+        const rawLogin = await this.requestJson<Record<string, unknown>>("/api/v1/auth/dev-login", {
           method: "POST",
           body: JSON.stringify({}),
         });
-        if (login.token) {
-          this.setToken(login.token);
+        const tok = String(rawLogin.token ?? "");
+        if (tok) {
+          this.setToken(tok);
         }
         this.online = true;
+        const loginSess: AuthSession = {
+          token: tok,
+          user_id: String(rawLogin.user_id ?? ""),
+          tenant_id: String(rawLogin.tenant_id ?? ""),
+          email: typeof rawLogin.email === "string" ? rawLogin.email : undefined,
+          name: typeof rawLogin.name === "string" ? rawLogin.name : undefined,
+          quota: normalizeQuota(rawLogin),
+        };
+        if (!loginSess.quota) {
+          const me = await this.getMe().catch(() => null);
+          if (me?.quota) loginSess.quota = me.quota;
+        }
         return {
           authenticated: true,
           serverReachable: true,
-          session: login,
+          session: loginSess,
           authMode,
         };
       } catch (err) {
@@ -813,7 +892,8 @@ export class KromaApiClient {
 
   /**
    * Fetch-based SSE stream with Authorization header, AbortController cancellation,
-   * and Last-Event-ID resume support.
+   * strict EOF framing (NEVER synthesizes `\n\n` on truncated tails or wraps corrupt JSON),
+   * and automatic cursor-driven `Last-Event-ID` reconnect (up to 3 retries: 400ms / 800ms / 1500ms).
    */
   public async streamAgentRun(
     runId: string,
@@ -821,48 +901,137 @@ export class KromaApiClient {
       onEvent: (ev: AgentSseEvent) => void;
       signal?: AbortSignal;
       lastEventId?: string;
+      retryDelaysMs?: readonly number[];
     },
   ): Promise<void> {
-    const hdrs = this.headers({ Accept: "text/event-stream" });
-    if (opts.lastEventId) {
-      hdrs["Last-Event-ID"] = opts.lastEventId;
-    }
+    const delays = opts.retryDelaysMs ?? [400, 800, 1500];
+    const maxRetries = delays.length;
+    let cursor = opts.lastEventId ?? "";
+    let receivedDone = false;
+    let lastError: Error | null = null;
 
-    const res = await fetch(
-      `${this.baseUrl}/api/v1/agent/runs/${encodeURIComponent(runId)}/stream`,
-      {
-        method: "GET",
-        headers: hdrs,
-        signal: opts.signal,
-      },
-    );
+    const sleepAbortable = (ms: number, signal?: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+          return;
+        }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
 
-    if (!res.ok || !res.body) {
-      throw new ApiError(`SSE 连接失败 (HTTP ${res.status})`, res.status);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
-    const emitParsed = (rawText: string) => {
-      const { events, remainder } = parseSseChunkBuffer(rawText);
-      for (const ev of events) opts.onEvent(ev);
-      return remainder;
-    };
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer = emitParsed(buffer + decoder.decode(value, { stream: true }));
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (opts.signal?.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
       }
-      if (buffer.trim()) {
-        emitParsed(buffer + "\n\n");
+
+      const hdrs = this.headers({ Accept: "text/event-stream" });
+      if (cursor) {
+        hdrs["Last-Event-ID"] = cursor;
       }
-    } finally {
-      reader.releaseLock();
+
+      try {
+        const res = await fetch(
+          `${this.baseUrl}/api/v1/agent/runs/${encodeURIComponent(runId)}/stream`,
+          {
+            method: "GET",
+            headers: hdrs,
+            signal: opts.signal,
+          },
+        );
+
+        if (!res.ok) {
+          let detail = `SSE 连接失败 (HTTP ${res.status})`;
+          try {
+            const errBody = (await res.json()) as { error?: string; message?: string };
+            detail = errBody.message ?? errBody.error ?? detail;
+          } catch {
+            // keep default status text
+          }
+          throw new ApiError(detail, res.status);
+        }
+        if (!res.body) {
+          throw new ApiError("SSE 响应体为空", 502);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+
+        const consumeCompleteFrames = (rawText: string) => {
+          const { events, remainder } = parseSseChunkBuffer(rawText);
+          for (const ev of events) {
+            // Track cursor strictly from complete, successfully parsed frames
+            if (ev.id && ev.id.trim()) {
+              cursor = ev.id.trim();
+            }
+            opts.onEvent(ev);
+            if (ev.event === "done") {
+              receivedDone = true;
+            }
+          }
+          return remainder;
+        };
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer = consumeCompleteFrames(buffer + decoder.decode(value, { stream: true }));
+          }
+          // Flush UTF-8 multi-byte decoder tail without synthesizing fake `\n\n` delimiters!
+          const flushTail = decoder.decode();
+          if (flushTail) {
+            buffer = consumeCompleteFrames(buffer + flushTail);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+
+        if (receivedDone) {
+          return;
+        }
+
+        // Stream hit EOF (possibly with truncated trailing frame) before `done` -> retry via Last-Event-ID!
+        lastError = new ApiError(
+          buffer.trim()
+            ? "SSE 流在传输不完整帧时意外断开"
+            : "SSE 流在收到任务完成信号前意外断开",
+          502,
+        );
+      } catch (err) {
+        if (
+          opts.signal?.aborted ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          throw err;
+        }
+        // Never retry non-transient 4xx client/auth/quota errors
+        if (
+          err instanceof ApiError &&
+          err.status >= 400 &&
+          err.status < 500 &&
+          err.status !== 408 &&
+          err.status !== 429
+        ) {
+          throw err;
+        }
+        lastError = err instanceof Error ? err : new ApiError("SSE 连接中断", 502);
+      }
+
+      if (attempt < maxRetries) {
+        await sleepAbortable(delays[attempt], opts.signal);
+      }
     }
+
+    throw lastError ?? new ApiError("SSE 流中断且重连失败，未收到任务完成确认", 502);
   }
 
   public async downloadSignedUrl(url: string): Promise<Blob> {
@@ -1171,14 +1340,17 @@ function buildBatchCard(
 }
 
 /**
- * Pure SSE parser helper exported for unit testing.
+ * Strict pure SSE parser helper exported for unit testing.
+ * - Only emits complete `\r?\n\r?\n`-delimited frames whose JSON payload is a valid plain object.
+ * - NEVER wraps corrupt JSON into fake `{ raw }` events; skips corrupt frames and reports `invalidFrames`.
  */
 export function parseSseChunkBuffer(
   chunkText: string,
-): { events: AgentSseEvent[]; remainder: string } {
+): { events: AgentSseEvent[]; remainder: string; invalidFrames: number } {
   const parts = chunkText.split(/\r?\n\r?\n/);
   const remainder = parts.pop() ?? "";
   const events: AgentSseEvent[] = [];
+  let invalidFrames = 0;
 
   for (const frame of parts) {
     if (!frame.trim()) continue;
@@ -1195,16 +1367,19 @@ export function parseSseChunkBuffer(
       else if (field === "data") dataLines.push(val);
     }
     if (dataLines.length > 0) {
-      let parsed: Record<string, unknown>;
       try {
-        parsed = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+        const parsed: unknown = JSON.parse(dataLines.join("\n"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          events.push({ id, event, data: parsed as Record<string, unknown> });
+        } else {
+          invalidFrames++;
+        }
       } catch {
-        parsed = { raw: dataLines.join("\n") };
+        invalidFrames++;
       }
-      events.push({ id, event, data: parsed });
     }
   }
-  return { events, remainder };
+  return { events, remainder, invalidFrames };
 }
 
 function normalizeRevision(raw: Record<string, unknown>): RevisionNode {

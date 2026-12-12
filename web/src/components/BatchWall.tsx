@@ -90,6 +90,9 @@ export function BatchWall(props: BatchWallProps) {
               按偏差排序
             </button>
           </div>
+          <Show when={filter() === "outliers"}>
+            <span class="kr-anchor-pinned-note">已固定保留每组锚点作对照</span>
+          </Show>
         </div>
 
         <div class="kr-batch-toolbar-right">
@@ -205,7 +208,9 @@ export function BatchWall(props: BatchWallProps) {
                     <For each={cards()}>
                       {(card) => {
                         const devPct = () =>
-                          Math.min(100, Math.max(4, Math.round(card.deviation_score * 100)));
+                          card.deviation_score <= 0
+                            ? 0
+                            : Math.min(100, Math.max(2, Math.round(card.deviation_score * 100)));
                         const isSelected = () => selectedAssetId() === card.asset_id;
                         return (
                           <article
@@ -232,7 +237,7 @@ export function BatchWall(props: BatchWallProps) {
                               <Show when={card.is_anchor}>
                                 <span class="kr-anchor-badge">
                                   <PinIcon size={11} />
-                                  <span>锚点</span>
+                                  <span>{filter() === "outliers" ? "锚点固定显示" : "锚点"}</span>
                                 </span>
                               </Show>
                             </button>

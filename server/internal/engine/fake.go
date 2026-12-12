@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -12,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -156,6 +158,113 @@ func (f *FakeEngine) ExportLookTexture(ctx context.Context, p ExportLookTextureP
 		Format:    "rgba32f_flat",
 		DomainMin: [3]float32{0, 0, 0},
 		DomainMax: [3]float32{1, 1, 1},
+	}, nil
+}
+
+func (f *FakeEngine) ValidateCube(ctx context.Context, p ValidateCubeParams) (*ValidateCubeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(p.CubePath)
+	if err != nil {
+		return nil, &RPCError{Code: "E_IO", Message: "unable to stat cube file: " + err.Error()}
+	}
+	if info.Size() > 4<<20 {
+		return nil, &RPCError{Code: "E_LIMIT", Message: ".cube file exceeds 4MB limit"}
+	}
+	file, err := os.Open(p.CubePath)
+	if err != nil {
+		return nil, &RPCError{Code: "E_IO", Message: "unable to open cube file: " + err.Error()}
+	}
+	defer file.Close()
+
+	sc := bufio.NewScanner(file)
+	sc.Buffer(make([]byte, 4096), 256*1024)
+	lutSize := 0
+	triplets := 0
+	title := ""
+	domainMin := [3]float32{0, 0, 0}
+	domainMax := [3]float32{1, 1, 1}
+
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch strings.ToUpper(fields[0]) {
+		case "TITLE":
+			rest := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+			title = strings.Trim(rest, `"`)
+		case "LUT_3D_SIZE":
+			if len(fields) != 2 {
+				return nil, &RPCError{Code: "E_INVALID", Message: "malformed LUT_3D_SIZE directive"}
+			}
+			n, perr := strconv.Atoi(fields[1])
+			if perr != nil || (n != 17 && n != 33 && n != 65) {
+				return nil, &RPCError{Code: "E_INVALID", Message: fmt.Sprintf("unsupported LUT_3D_SIZE %q: only {17, 33, 65} allowed", fields[1])}
+			}
+			lutSize = n
+		case "DOMAIN_MIN":
+			if len(fields) != 4 {
+				return nil, &RPCError{Code: "E_INVALID", Message: "malformed DOMAIN_MIN directive"}
+			}
+			for i := 0; i < 3; i++ {
+				v, perr := strconv.ParseFloat(fields[i+1], 64)
+				if perr != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+					return nil, &RPCError{Code: "E_INVALID", Message: "invalid DOMAIN_MIN value"}
+				}
+				domainMin[i] = float32(v)
+			}
+		case "DOMAIN_MAX":
+			if len(fields) != 4 {
+				return nil, &RPCError{Code: "E_INVALID", Message: "malformed DOMAIN_MAX directive"}
+			}
+			for i := 0; i < 3; i++ {
+				v, perr := strconv.ParseFloat(fields[i+1], 64)
+				if perr != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+					return nil, &RPCError{Code: "E_INVALID", Message: "invalid DOMAIN_MAX value"}
+				}
+				domainMax[i] = float32(v)
+			}
+		case "LUT_1D_SIZE":
+			return nil, &RPCError{Code: "E_INVALID", Message: "1D LUTs are not supported; expected 3D .cube LUT"}
+		default:
+			if len(fields) != 3 {
+				return nil, &RPCError{Code: "E_INVALID", Message: "invalid .cube data row"}
+			}
+			for i := 0; i < 3; i++ {
+				v, perr := strconv.ParseFloat(fields[i], 64)
+				if perr != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+					return nil, &RPCError{Code: "E_INVALID", Message: "non-finite .cube triplet value"}
+				}
+			}
+			triplets++
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, &RPCError{Code: "E_IO", Message: "failed reading .cube file: " + err.Error()}
+	}
+	if lutSize == 0 {
+		return nil, &RPCError{Code: "E_INVALID", Message: "missing LUT_3D_SIZE header in .cube file"}
+	}
+	for i := 0; i < 3; i++ {
+		if domainMax[i] <= domainMin[i] {
+			return nil, &RPCError{Code: "E_INVALID", Message: "DOMAIN_MAX must be greater than DOMAIN_MIN"}
+		}
+	}
+	expected := lutSize * lutSize * lutSize
+	if triplets != expected {
+		return nil, &RPCError{Code: "E_INVALID", Message: fmt.Sprintf(".cube LUT has %d entries, expected %d (%d^3)", triplets, expected, lutSize)}
+	}
+	return &ValidateCubeResult{
+		Size:      lutSize,
+		DomainMin: domainMin,
+		DomainMax: domainMax,
+		Title:     title,
 	}, nil
 }
 

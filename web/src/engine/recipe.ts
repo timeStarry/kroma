@@ -387,6 +387,39 @@ export function parseStrictSliderNumber(raw: string): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/**
+ * Compute aspect-ratio-compensated normalized `[0..1]` crop rectangle relative to the
+ * rotated source image `(rotW, rotH)`, matching Rust `pipeline.rs` and WebGL2 `webgl.ts`.
+ */
+export function computeAspectCropRect(
+  imgW: number,
+  imgH: number,
+  rotate90: 0 | 90 | 180 | 270,
+  targetAspect: number | null,
+): CropRect {
+  if (targetAspect === null || !Number.isFinite(targetAspect) || targetAspect <= 0) {
+    return { x: 0, y: 0, width: 1, height: 1 };
+  }
+  const safeW = Math.max(1, Number.isFinite(imgW) && imgW > 0 ? imgW : 1);
+  const safeH = Math.max(1, Number.isFinite(imgH) && imgH > 0 ? imgH : 1);
+  const imgAspect = rotate90 % 180 === 0 ? safeW / safeH : safeH / safeW;
+
+  let cw: number;
+  let ch: number;
+  if (targetAspect >= imgAspect) {
+    cw = 1.0;
+    ch = imgAspect / targetAspect;
+  } else {
+    ch = 1.0;
+    cw = targetAspect / imgAspect;
+  }
+  cw = clamp(cw, 0.05, 1.0);
+  ch = clamp(ch, 0.05, 1.0);
+  const x = clamp((1 - cw) * 0.5, 0, 1 - cw);
+  const y = clamp((1 - ch) * 0.5, 0, 1 - ch);
+  return { x, y, width: cw, height: ch };
+}
+
 function asNum(v: unknown, fallback: number): number {
   return typeof v === "number" && Number.isFinite(v) ? v : fallback;
 }

@@ -1,25 +1,103 @@
 #!/usr/bin/env node
 /**
- * Kroma Design System 8-Gate Automated Linter (`DESIGN.md` v1.1 Section 5 · Hardened R2)
+ * Kroma Design System 8-Gate Automated Linter (`DESIGN.md` v1.1 Section 5 · R5 Structured CSS & TS AST)
+ *
+ * Uses a structured CSS tokenizer/declaration parser (zero raw-regex false positives on `#id` selectors,
+ * catches multi-line transitions/shadows & implicit `transition: 180ms` = `all`) and TypeScript's real
+ * TSX AST parser (`ts.createSourceFile`) for `<select>` and clickable non-semantic `<div>`/`<span>` checks.
  *
  * Gates:
- *  1. Disallow raw hex (`#...`) and `rgb(` in view CSS (all CSS except `src/design/tokens.css`)
- *  2. Disallow raw `rgba(`, `hsl(`, `hsla(`, `oklch(`, `oklab(` in view CSS (only `tokens.css` allowed)
- *  3. Enforce equal-channel neutral gray (`R === G === B`) on ALL `--kr-bg-*` and `--kr-text-*`
- *     hex (#RGB / #RRGGBB) or rgb()/rgba() values in `tokens.css`
- *  4. Disallow `transition: all` or transitions on layout properties (`width|height|top|left|right|bottom|margin|padding`)
- *  5. Disallow raw native `<select>` elements in TSX/HTML
- *  6. Disallow Emoji characters in UI source files (`src/**`)
- *  7. Disallow heavy box-shadows with blur radius > 20px (including multi-line rules and `--kr-shadow-*` tokens)
- *  8. Disallow raw `<div onClick>` or `<span onClick>` masquerading as buttons (correctly tracks `{...}` JSX braces so `=>` arrows never hide `onClick=`)
+ *  1. Disallow raw hex (`#...`) and `rgb(` in view CSS declaration values (all CSS except `src/design/tokens.css`)
+ *  2. Disallow raw `rgba(`, `hsl(`, `hsla(`, `oklch(`, `oklab(`, `color-mix(` in view CSS declaration values
+ *  3. Enforce equal-channel 6-digit hex `#RRGGBB` (`R === G === B`) or neutral `var(--kr-bg-… / --kr-text-…)` alias
+ *     on ALL `--kr-bg-*` and `--kr-text-*` declarations in ANY CSS file
+ *  4. Disallow `transition: all`, implicit-all (`transition: 180ms`), and layout-property transitions (multi-line safe)
+ *  5. Disallow raw native `<select>` JSX/HTML elements (AST-verified, ignores comments & string literals)
+ *  6. Disallow Emoji pictographs, regional flags, and keycap sequences in `src/**` and `index.html`
+ *  7. Disallow heavy box-shadows with blur radius > 20px or unapproved `var(--...)` shadow/blur tokens
+ *  8. Disallow clickable `<div>`/`<span>` (`onClick` / `onclick` / `on:click`) lacking interactive ARIA role + tabIndex
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
+
+const FORBIDDEN_TRANSITION_PROPS = new Set([
+  "all",
+  "width",
+  "height",
+  "min-width",
+  "max-width",
+  "min-height",
+  "max-height",
+  "top",
+  "left",
+  "right",
+  "bottom",
+  "inset",
+  "inset-inline",
+  "inset-block",
+  "margin",
+  "margin-top",
+  "margin-right",
+  "margin-bottom",
+  "margin-left",
+  "margin-inline",
+  "margin-block",
+  "padding",
+  "padding-top",
+  "padding-right",
+  "padding-bottom",
+  "padding-left",
+  "padding-inline",
+  "padding-block",
+  "grid-template-columns",
+  "grid-template-rows",
+  "flex",
+  "flex-basis",
+  "flex-grow",
+  "flex-shrink",
+  "gap",
+  "row-gap",
+  "column-gap",
+  "border-width",
+  "font-size",
+  "line-height",
+]);
+
+const TRANSITION_NON_PROP_KEYWORDS = new Set([
+  "ease",
+  "ease-in",
+  "ease-out",
+  "ease-in-out",
+  "linear",
+  "step-start",
+  "step-end",
+  "normal",
+  "allow-discrete",
+]);
+
+const GLOBAL_CSS_KEYWORDS = new Set(["none", "inherit", "initial", "unset", "revert"]);
+
+const ALLOWED_INTERACTIVE_ROLES = new Set([
+  "button",
+  "slider",
+  "separator",
+  "option",
+  "tab",
+  "menuitem",
+  "switch",
+  "checkbox",
+  "radio",
+  "combobox",
+  "listbox",
+  "textbox",
+  "application",
+]);
 
 function walkFiles(dir, exts, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -38,79 +116,377 @@ function stripCssComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
 }
 
+function stripHtmlComments(text) {
+  return text.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
+}
+
 function lineOfOffset(text, offset) {
-  return text.slice(0, offset).split(/\r?\n/).length;
+  let line = 1;
+  for (let i = 0; i < offset && i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) line++;
+  }
+  return line;
 }
 
 /**
- * Extract opening JSX tags (`<div ...>` / `<span ...>`) safely ignoring `>` inside `{...}` expressions
- * (such as `onMouseEnter={() => ...}`) and quoted strings.
+ * Structured CSS declaration parser.
+ * Strips comments preserving line offsets, skips selector/at-rule preludes at `{`,
+ * and emits complete single-line or multi-line `{ prop, value, line }` declarations.
  */
-function findOpeningTags(content, tagNames) {
-  const results = [];
-  const tagStartRe = new RegExp(`<(${tagNames.join("|")})(?=[\\s/>])`, "g");
-  let match;
-  while ((match = tagStartRe.exec(content)) !== null) {
-    const startIdx = match.index;
-    let i = startIdx + match[0].length;
-    let braceDepth = 0;
-    let quote = null;
-    while (i < content.length) {
-      const ch = content[i];
-      if (quote) {
-        if (ch === "\\" && i + 1 < content.length) {
-          i += 2;
+function parseCssDeclarations(rawText) {
+  const text = stripCssComments(rawText);
+  const decls = [];
+  let stmtStart = 0;
+  let quote = null;
+  let parenDepth = 0;
+
+  const flushStatement = (endIdx) => {
+    const rawStmt = text.slice(stmtStart, endIdx);
+    // Find top-level colon outside strings and parens
+    let colonIdx = -1;
+    let q = null;
+    let pd = 0;
+    for (let j = 0; j < rawStmt.length; j++) {
+      const ch = rawStmt[j];
+      if (q) {
+        if (ch === "\\" && j + 1 < rawStmt.length) {
+          j++;
           continue;
         }
-        if (ch === quote) quote = null;
-      } else {
-        if (ch === '"' || ch === "'" || ch === "`") {
-          quote = ch;
-        } else if (ch === "{") {
-          braceDepth++;
-        } else if (ch === "}") {
-          braceDepth = Math.max(0, braceDepth - 1);
-        } else if (ch === ">" && braceDepth === 0) {
-          results.push({
-            tag: match[1],
-            start: startIdx,
-            snippet: content.slice(startIdx, i + 1),
-          });
-          break;
-        }
+        if (ch === q) q = null;
+      } else if (ch === '"' || ch === "'") {
+        q = ch;
+      } else if (ch === "(") {
+        pd++;
+      } else if (ch === ")") {
+        pd = Math.max(0, pd - 1);
+      } else if (ch === ":" && pd === 0) {
+        colonIdx = j;
+        break;
       }
-      i++;
+    }
+    if (colonIdx === -1) return;
+
+    const rawPropPart = rawStmt.slice(0, colonIdx);
+    const prop = rawPropPart.trim();
+    if (!prop || !/^(?:--[a-zA-Z0-9_-]+|[a-zA-Z-]+)$/.test(prop)) return;
+
+    const value = rawStmt.slice(colonIdx + 1).trim();
+    const leadWs = rawPropPart.length - rawPropPart.trimStart().length;
+    decls.push({
+      prop: prop.toLowerCase(),
+      rawProp: prop,
+      value,
+      line: lineOfOffset(text, stmtStart + leadWs),
+    });
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (parenDepth === 0) {
+      if (ch === "{") {
+        // Prelude before `{` is a selector or @-rule header — never a declaration!
+        stmtStart = i + 1;
+      } else if (ch === ";" || ch === "}") {
+        flushStatement(i);
+        stmtStart = i + 1;
+      }
     }
   }
-  return results;
+
+  return decls;
 }
 
-function checkHeavyShadowDeclaration(valStr) {
-  const layers = valStr.split(",");
-  const badBlurs = [];
-  for (const layer of layers) {
-    const cleanLayer = layer.replace(/\b(?:rgba?|hsla?|oklch|oklab|var)\s*\([^)]*\)/gi, "");
-    const lenMatches = [
-      ...cleanLayer.matchAll(/(?:^|\s)(-?\d+(?:\.\d+)?)(?:px)?(?=\s|$|,)/g),
-    ].map((x) => Number.parseFloat(x[1]));
-    if (lenMatches.length >= 3 && lenMatches[2] > 20) {
-      badBlurs.push(lenMatches[2]);
+function splitTopLevelCommas(str) {
+  const parts = [];
+  let start = 0;
+  let quote = null;
+  let pd = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < str.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      pd++;
+    } else if (ch === ")") {
+      pd = Math.max(0, pd - 1);
+    } else if (ch === "," && pd === 0) {
+      parts.push(str.slice(start, i).trim());
+      start = i + 1;
     }
   }
-  return badBlurs;
+  const tail = str.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function splitTopLevelWhitespace(str) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  let pd = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && i + 1 < str.length) {
+        cur += str[++i];
+        continue;
+      }
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === "(") {
+      pd++;
+      cur += ch;
+    } else if (ch === ")") {
+      pd = Math.max(0, pd - 1);
+      cur += ch;
+    } else if (/\s/.test(ch) && pd === 0) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function stripImportant(val) {
+  return val.replace(/\s*!important\s*$/i, "").trim();
+}
+
+function checkNeutralTokenValue(tokenName, rawVal) {
+  const val = stripImportant(rawVal);
+  // Strict Option 1: exact 6-digit equal-channel hex `#RRGGBB` (R === G === B)
+  const hex6 = val.match(/^#([0-9a-fA-F]{6})$/);
+  if (hex6) {
+    const h = hex6[1].toLowerCase();
+    const r = h.slice(0, 2);
+    const g = h.slice(2, 4);
+    const b = h.slice(4, 6);
+    if (r === g && g === b) return null;
+    return `${tokenName}: #${hex6[1]} violates zero-chroma neutral gray rule (R=${r}, G=${g}, B=${b})`;
+  }
+  // Strict Option 2: alias strictly referencing another `--kr-bg-*` or `--kr-text-*` neutral token
+  if (/^var\(\s*--kr-(?:bg|text)-[a-z0-9-]+\s*\)$/i.test(val)) {
+    return null;
+  }
+  return `${tokenName}: '${val}' must be an equal-channel 6-digit hex #RRGGBB (R===G===B) or var(--kr-bg-*/--kr-text-*) alias`;
+}
+
+function checkTransitionDeclaration(prop, rawVal) {
+  const val = stripImportant(rawVal);
+  if (GLOBAL_CSS_KEYWORDS.has(val.toLowerCase())) return [];
+  const items = splitTopLevelCommas(val);
+  const errors = [];
+
+  if (prop === "transition-property") {
+    for (const item of items) {
+      const p = item.toLowerCase();
+      if (GLOBAL_CSS_KEYWORDS.has(p)) continue;
+      if (FORBIDDEN_TRANSITION_PROPS.has(p)) {
+        errors.push(`Forbidden transition-property '${p}'`);
+      }
+    }
+    return errors;
+  }
+
+  // `transition` shorthand
+  for (const item of items) {
+    const lowerItem = item.toLowerCase();
+    if (!lowerItem || GLOBAL_CSS_KEYWORDS.has(lowerItem)) continue;
+
+    const tokens = splitTopLevelWhitespace(item);
+    let foundProp = null;
+    for (const tok of tokens) {
+      const low = tok.toLowerCase();
+      if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:m?s)$/i.test(low)) continue;
+      if (TRANSITION_NON_PROP_KEYWORDS.has(low)) continue;
+      if (/^(?:cubic-bezier|steps|linear|var)\s*\(/i.test(low)) continue;
+      foundProp = low;
+      break;
+    }
+
+    if (!foundProp) {
+      errors.push(`Implicit 'transition: all' (missing explicit property name in '${item}')`);
+    } else if (FORBIDDEN_TRANSITION_PROPS.has(foundProp)) {
+      errors.push(`Forbidden transition on '${foundProp}'`);
+    }
+  }
+  return errors;
+}
+
+function checkShadowDeclaration(rawVal) {
+  const val = stripImportant(rawVal);
+  if (GLOBAL_CSS_KEYWORDS.has(val.toLowerCase())) return [];
+  const layers = splitTopLevelCommas(val);
+  const errors = [];
+
+  for (const layer of layers) {
+    const lowLayer = layer.toLowerCase();
+    if (!lowLayer || GLOBAL_CSS_KEYWORDS.has(lowLayer)) continue;
+
+    // Single var(--...) reference as entire box-shadow layer
+    if (/^var\s*\([^)]+\)$/i.test(layer)) {
+      if (!/^var\(\s*--kr-(?:focus-ring|shadow-[a-z0-9-]+)\s*\)$/i.test(layer)) {
+        errors.push(`Unapproved shadow token '${layer}' (only --kr-focus-ring / --kr-shadow-* allowed)`);
+      }
+      continue;
+    }
+
+    const tokens = splitTopLevelWhitespace(layer);
+    const lengthTokens = [];
+    for (const tok of tokens) {
+      const low = tok.toLowerCase();
+      if (low === "inset") continue;
+      if (/^#[0-9a-f]{3,8}$/i.test(low)) continue;
+      if (/^(?:rgba?|hsla?|oklch|oklab|color-mix)\s*\(/i.test(low)) continue;
+      if (/^(?:transparent|currentcolor|black|white)$/i.test(low)) continue;
+      if (
+        /^var\(\s*--kr-(?:bg|text|accent|border|status|backdrop|clip|mask|stage|crop|slider|scrollbar|hist|curve|hsl)[a-z0-9-]*\s*\)$/i.test(
+          low,
+        )
+      ) {
+        continue;
+      }
+      lengthTokens.push(tok);
+    }
+
+    for (const lt of lengthTokens) {
+      if (/^var\s*\(/i.test(lt)) {
+        errors.push(`Unresolved var() length/blur token '${lt}' in box-shadow`);
+      }
+    }
+
+    if (lengthTokens.length >= 3) {
+      const blurMatch = lengthTokens[2].match(/^(-?\d+(?:\.\d+)?)(px|rem|em)?$/i);
+      if (blurMatch) {
+        const num = Number.parseFloat(blurMatch[1]);
+        const unit = (blurMatch[2] || "px").toLowerCase();
+        const blurPx = unit === "rem" || unit === "em" ? num * 16 : num;
+        if (blurPx > 20) {
+          errors.push(`Heavy box-shadow blur (${blurPx}px > 20px)`);
+        }
+      }
+    }
+  }
+
+  return errors;
+}
+
+function getJsxAttrName(attr, sf) {
+  if (ts.isJsxAttribute(attr)) {
+    return attr.name.getText(sf);
+  }
+  return null;
+}
+
+function getJsxAttrStringValue(attr) {
+  if (!ts.isJsxAttribute(attr) || !attr.initializer) return null;
+  if (ts.isStringLiteral(attr.initializer)) return attr.initializer.text;
+  if (
+    ts.isJsxExpression(attr.initializer) &&
+    attr.initializer.expression &&
+    ts.isStringLiteral(attr.initializer.expression)
+  ) {
+    return attr.initializer.expression.text;
+  }
+  return null;
+}
+
+function checkTsxAst(file, content, relFile, violations) {
+  const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+  const visit = (node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const tagName = node.tagName.getText(sf);
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+
+      if (tagName === "select") {
+        violations.push({
+          gate: 5,
+          file: relFile,
+          line,
+          message: "Forbidden raw native <select> JSX element found",
+        });
+      }
+
+      if (tagName === "div" || tagName === "span") {
+        let hasClickHandler = false;
+        let hasInteractiveRole = false;
+        let hasTabIndex = false;
+
+        for (const prop of node.attributes.properties) {
+          if (!ts.isJsxAttribute(prop)) continue;
+          const name = getJsxAttrName(prop, sf);
+          if (!name) continue;
+          const lower = name.toLowerCase();
+
+          if (lower === "onclick" || lower === "on:click") {
+            hasClickHandler = true;
+          } else if (lower === "role") {
+            const roleVal = getJsxAttrStringValue(prop)?.toLowerCase() ?? "";
+            if (ALLOWED_INTERACTIVE_ROLES.has(roleVal)) {
+              hasInteractiveRole = true;
+            }
+          } else if (lower === "tabindex") {
+            hasTabIndex = true;
+          }
+        }
+
+        if (hasClickHandler && !(hasInteractiveRole && hasTabIndex)) {
+          violations.push({
+            gate: 8,
+            file: relFile,
+            line,
+            message: `Forbidden clickable <${tagName} onClick> without semantic interactive role + tabIndex (use <button>)`,
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
 }
 
 export function runDesignChecks(rootDir = WEB_ROOT) {
   const srcDir = path.join(rootDir, "src");
   const tokensPath = path.normalize(path.join(srcDir, "design", "tokens.css"));
+  const htmlFile = path.join(rootDir, "index.html");
   const violations = [];
   const rel = (p) => path.relative(rootDir, p).replace(/\\/g, "/");
 
   const cssFiles = walkFiles(srcDir, [".css"]);
-  const codeFiles = walkFiles(srcDir, [".ts", ".tsx", ".css"]);
   const tsxFiles = walkFiles(srcDir, [".tsx"]);
+  const codeFiles = walkFiles(srcDir, [".ts", ".tsx", ".css"]);
+  if (fs.existsSync(htmlFile)) codeFiles.push(htmlFile);
 
-  // Gate 3: tokens.css strict neutral gray guard (R === G === B for ALL --kr-bg-* and --kr-text-*)
   if (!fs.existsSync(tokensPath)) {
     violations.push({
       gate: 3,
@@ -118,170 +494,119 @@ export function runDesignChecks(rootDir = WEB_ROOT) {
       line: 1,
       message: "Missing src/design/tokens.css",
     });
-  } else {
-    const rawTokens = stripCssComments(fs.readFileSync(tokensPath, "utf8"));
-    const lines = rawTokens.split(/\r?\n/);
-    const neutralDeclRe = /--(kr-(?:bg|text)-[a-z0-9-]+)\s*:\s*([^;]+)/gi;
-    lines.forEach((line, idx) => {
-      let m;
-      while ((m = neutralDeclRe.exec(line)) !== null) {
-        const [, tokenName, val] = m;
-        const hex6 = val.match(/#([0-9a-fA-F]{6})\b/);
-        if (hex6) {
-          const h = hex6[1].toLowerCase();
-          const r = h.slice(0, 2);
-          const g = h.slice(2, 4);
-          const b = h.slice(4, 6);
-          if (r !== g || g !== b) {
-            violations.push({
-              gate: 3,
-              file: rel(tokensPath),
-              line: idx + 1,
-              message: `--${tokenName}: #${hex6[1]} violates zero-chroma neutral gray rule (R=${r}, G=${g}, B=${b})`,
-            });
-          }
-          continue;
-        }
-        const hex3 = val.match(/#([0-9a-fA-F]{3})\b/);
-        if (hex3) {
-          const [r, g, b] = hex3[1].toLowerCase().split("");
-          if (r !== g || g !== b) {
-            violations.push({
-              gate: 3,
-              file: rel(tokensPath),
-              line: idx + 1,
-              message: `--${tokenName}: #${hex3[1]} violates zero-chroma neutral gray rule`,
-            });
-          }
-          continue;
-        }
-        const rgb = val.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
-        if (rgb && (rgb[1] !== rgb[2] || rgb[2] !== rgb[3])) {
-          violations.push({
-            gate: 3,
-            file: rel(tokensPath),
-            line: idx + 1,
-            message: `--${tokenName}: ${rgb[0]} violates zero-chroma neutral gray rule`,
-          });
-        }
-      }
-      neutralDeclRe.lastIndex = 0;
-    });
   }
 
-  // CSS Gates (1, 2, 4, 7)
-  const hexRe = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g;
-  const rgbRe = /\brgb\s*\(/gi;
-  const colorFnRe = /\b(?:rgba|hsla?|oklch|oklab)\s*\(/gi;
-  const transitionAllRe = /\btransition(?:-property)?\s*:[^;]*\ball\b/i;
-  const layoutTransitionRe =
-    /\btransition(?:-property)?\s*:[^;]*\b(?:width|height|top|left|right|bottom|margin(?:-[a-z]+)?|padding(?:-[a-z]+)?)\b/i;
+  // ---- Structured CSS Gates (1, 2, 3, 4, 7) ----
+  const hexColorRe = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/;
+  const rgbFnRe = /\brgb\s*\(/i;
+  const colorFnRe = /\b(?:rgba|hsla?|oklch|oklab|color-mix)\s*\(/i;
 
   for (const file of cssFiles) {
     const isTokens = path.normalize(file) === tokensPath;
-    const content = stripCssComments(fs.readFileSync(file, "utf8"));
-    const lines = content.split(/\r?\n/);
+    const rawCss = fs.readFileSync(file, "utf8");
+    const decls = parseCssDeclarations(rawCss);
 
-    lines.forEach((line, idx) => {
-      const lineNo = idx + 1;
-
+    for (const d of decls) {
+      // Gate 1 & Gate 2: View CSS declaration values ONLY (selectors like `#root` never false-positive!)
       if (!isTokens) {
-        if (hexRe.test(line)) {
+        if (hexColorRe.test(d.value)) {
           violations.push({
             gate: 1,
             file: rel(file),
-            line: lineNo,
-            message: `Raw hex color found in view CSS: ${line.trim()}`,
+            line: d.line,
+            message: `Raw hex color in view CSS declaration '${d.rawProp}: ${d.value}'`,
           });
         }
-        hexRe.lastIndex = 0;
-
-        if (rgbRe.test(line)) {
+        if (rgbFnRe.test(d.value)) {
           violations.push({
             gate: 1,
             file: rel(file),
-            line: lineNo,
-            message: `Raw rgb() found in view CSS: ${line.trim()}`,
+            line: d.line,
+            message: `Raw rgb() in view CSS declaration '${d.rawProp}: ${d.value}'`,
           });
         }
-        rgbRe.lastIndex = 0;
-
-        if (colorFnRe.test(line)) {
+        if (colorFnRe.test(d.value)) {
           violations.push({
             gate: 2,
             file: rel(file),
-            line: lineNo,
-            message: `Raw color function (rgba/hsl/oklch) found in view CSS: ${line.trim()}`,
+            line: d.line,
+            message: `Raw color function (rgba/hsl/oklch/color-mix) in view CSS '${d.rawProp}: ${d.value}'`,
           });
         }
-        colorFnRe.lastIndex = 0;
       }
 
-      if (transitionAllRe.test(line)) {
-        violations.push({
-          gate: 4,
-          file: rel(file),
-          line: lineNo,
-          message: `Forbidden 'transition: all' found: ${line.trim()}`,
-        });
+      // Gate 3: Strict equal-channel neutral gray on ALL `--kr-bg-*` and `--kr-text-*` declarations in ANY CSS file
+      if (/^--kr-(?:bg|text)-[a-z0-9-]+$/.test(d.prop)) {
+        const neutralErr = checkNeutralTokenValue(d.rawProp, d.value);
+        if (neutralErr) {
+          violations.push({
+            gate: 3,
+            file: rel(file),
+            line: d.line,
+            message: neutralErr,
+          });
+        }
       }
-      if (layoutTransitionRe.test(line)) {
-        violations.push({
-          gate: 4,
-          file: rel(file),
-          line: lineNo,
-          message: `Forbidden layout-property transition found: ${line.trim()}`,
-        });
-      }
-    });
 
-    // Gate 7 across full file content (catches single-line AND multi-line box-shadow / --kr-shadow-*)
-    const shadowDeclRe = /(?:box-shadow|--kr-shadow-[a-z0-9-]+)\s*:\s*([^;{}]+)/gi;
-    let sm;
-    while ((sm = shadowDeclRe.exec(content)) !== null) {
-      for (const blur of checkHeavyShadowDeclaration(sm[1])) {
-        violations.push({
-          gate: 7,
-          file: rel(file),
-          line: lineOfOffset(content, sm.index),
-          message: `Heavy box-shadow blur (${blur}px > 20px)`,
-        });
+      // Gate 4: Structured multi-line transition & implicit-all guard
+      if (d.prop === "transition" || d.prop === "transition-property") {
+        for (const tErr of checkTransitionDeclaration(d.prop, d.value)) {
+          violations.push({
+            gate: 4,
+            file: rel(file),
+            line: d.line,
+            message: tErr,
+          });
+        }
+      }
+
+      // Gate 7: Structured box-shadow / --kr-shadow-* blur > 20px & unapproved var() guard
+      if (d.prop === "box-shadow" || d.prop.startsWith("--kr-shadow-")) {
+        for (const sErr of checkShadowDeclaration(d.value)) {
+          violations.push({
+            gate: 7,
+            file: rel(file),
+            line: d.line,
+            message: sErr,
+          });
+        }
       }
     }
   }
 
-  // Gate 5 (native <select>) and Gate 8 (brace-aware <div onClick> / <span onClick>)
-  const selectTagRe = /<select\b/gi;
-  const htmlFile = path.join(rootDir, "index.html");
-  const markupFiles = fs.existsSync(htmlFile) ? [...tsxFiles, htmlFile] : [...tsxFiles];
-
-  for (const file of markupFiles) {
+  // ---- TypeScript AST Gates (5, 8) for TSX ----
+  for (const file of tsxFiles) {
     const content = fs.readFileSync(file, "utf8");
-    let m;
-    while ((m = selectTagRe.exec(content)) !== null) {
+    checkTsxAst(file, content, rel(file), violations);
+  }
+
+  // ---- HTML Gates (5, 8) for index.html ----
+  if (fs.existsSync(htmlFile)) {
+    const cleanHtml = stripHtmlComments(fs.readFileSync(htmlFile, "utf8"));
+    const selectRe = /<select\b/gi;
+    let sm;
+    while ((sm = selectRe.exec(cleanHtml)) !== null) {
       violations.push({
         gate: 5,
-        file: rel(file),
-        line: lineOfOffset(content, m.index),
-        message: `Forbidden raw native <select> found`,
+        file: rel(htmlFile),
+        line: lineOfOffset(cleanHtml, sm.index),
+        message: "Forbidden raw native <select> in index.html",
       });
     }
-    selectTagRe.lastIndex = 0;
-
-    for (const tag of findOpeningTags(content, ["div", "span"])) {
-      if (/\bonClick\s*=/.test(tag.snippet)) {
-        violations.push({
-          gate: 8,
-          file: rel(file),
-          line: lineOfOffset(content, tag.start),
-          message: `Forbidden clickable <${tag.tag} onClick> found (use semantic <button>)`,
-        });
-      }
+    const htmlClickRe = /<(div|span)\b[^>]*\bonclick\s*=/gi;
+    let cm;
+    while ((cm = htmlClickRe.exec(cleanHtml)) !== null) {
+      violations.push({
+        gate: 8,
+        file: rel(htmlFile),
+        line: lineOfOffset(cleanHtml, cm.index),
+        message: `Forbidden clickable <${cm[1]} onclick> in index.html`,
+      });
     }
   }
 
-  // Gate 6: Emoji check across all UI source files
-  const emojiRe = /\p{Extended_Pictographic}/u;
+  // ---- Gate 6: Emoji pictographs, regional flags & keycaps across src/** AND index.html ----
+  const emojiRe = /\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}]{2}|[0-9#*]\uFE0F?\u20E3/u;
   for (const file of codeFiles) {
     const content = fs.readFileSync(file, "utf8");
     const lines = content.split(/\r?\n/);
@@ -292,7 +617,7 @@ export function runDesignChecks(rootDir = WEB_ROOT) {
           gate: 6,
           file: rel(file),
           line: idx + 1,
-          message: `Forbidden Emoji character '${m[0]}' found: ${line.trim()}`,
+          message: `Forbidden Emoji sequence '${m[0]}' found: ${line.trim()}`,
         });
       }
     });

@@ -4,7 +4,9 @@ import {
   KromaApiClient,
   normalizeBatchEnvelope,
   normalizeCritic,
+  normalizeQuota,
   parseSseChunkBuffer,
+  type AgentSseEvent,
 } from "../src/api/client";
 import { runLocalDeterministicAgent } from "../src/engine/localAgent";
 import {
@@ -15,6 +17,7 @@ import {
 } from "../src/engine/looks";
 import {
   cloneRecipe,
+  computeAspectCropRect,
   createDefaultLocalAdjust,
   createDefaultRecipe,
   enforceFieldLocks,
@@ -80,18 +83,58 @@ describe("Anti-AI-Overwrite Lock Gate & Local Agent", () => {
   });
 });
 
-describe("Fetch SSE Frame Parser", () => {
-  it("parses multiple SSE frames and retains incomplete tail remainder", () => {
+describe("Fetch SSE Frame Parser & Aspect Crop Compensation", () => {
+  it("parses multiple SSE frames, retains incomplete tail remainder, and skips corrupt JSON without wrapping fake events", () => {
     const raw =
       `id: 1\nevent: route\ndata: {"tier":"tier_1"}\n\n` +
-      `id: 2\nevent: preview_candidate\ndata: {"recipe":{"tone":{"exposure":0.35}}}\n\n` +
-      `id: 3\nevent: tool_start\ndata: {"tool":"propose`;
+      `id: 2\nevent: preview_candidate\ndata: {broken_json\n\n` +
+      `id: 3\nevent: preview_candidate\ndata: {"recipe":{"tone":{"exposure":0.35}}}\n\n` +
+      `id: 4\nevent: tool_start\ndata: {"tool":"propose`;
 
-    const { events, remainder } = parseSseChunkBuffer(raw);
+    const { events, remainder, invalidFrames } = parseSseChunkBuffer(raw);
     expect(events).toHaveLength(2);
+    expect(invalidFrames).toBe(1);
     expect(events[0]).toEqual({ id: "1", event: "route", data: { tier: "tier_1" } });
-    expect(events[1].event).toBe("preview_candidate");
+    expect(events[1]).toEqual({
+      id: "3",
+      event: "preview_candidate",
+      data: { recipe: { tone: { exposure: 0.35 } } },
+    });
     expect(remainder).toContain("tool_start");
+  });
+
+  it("computes aspect-ratio-compensated normalized crop rects across rotations", () => {
+    // 6000x4000 landscape -> 1:1 MUST produce 4000x4000 (cw=2/3, ch=1.0)
+    const sqLand = computeAspectCropRect(6000, 4000, 0, 1);
+    expect(sqLand.width).toBeCloseTo(2 / 3, 4);
+    expect(sqLand.height).toBeCloseTo(1.0, 5);
+    expect(sqLand.x).toBeCloseTo(1 / 6, 4);
+    expect(sqLand.y).toBeCloseTo(0, 5);
+    expect(6000 * sqLand.width).toBeCloseTo(4000, 1);
+    expect(4000 * sqLand.height).toBeCloseTo(4000, 1);
+
+    // 6000x4000 rotated 90° (4000x6000 portrait) -> 1:1 MUST produce 4000x4000 (cw=1.0, ch=2/3)
+    const sqRot = computeAspectCropRect(6000, 4000, 90, 1);
+    expect(sqRot.width).toBeCloseTo(1.0, 5);
+    expect(sqRot.height).toBeCloseTo(2 / 3, 4);
+    expect(sqRot.x).toBeCloseTo(0, 5);
+    expect(sqRot.y).toBeCloseTo(1 / 6, 4);
+    expect(4000 * sqRot.width).toBeCloseTo(4000, 1);
+    expect(6000 * sqRot.height).toBeCloseTo(4000, 1);
+
+    // 6000x4000 -> 16:9 yields full width 6000 and height 3375
+    const wide = computeAspectCropRect(6000, 4000, 0, 16 / 9);
+    expect(wide.width).toBeCloseTo(1.0, 5);
+    expect(wide.height).toBeCloseTo(27 / 32, 5);
+    expect(4000 * wide.height).toBeCloseTo(3375, 1);
+
+    // Free aspect resets to full frame
+    expect(computeAspectCropRect(6000, 4000, 0, null)).toEqual({
+      x: 0,
+      y: 0,
+      width: 1,
+      height: 1,
+    });
   });
 });
 
@@ -342,6 +385,109 @@ describe("KromaApiClient Auth, Error Status, Audit & Export Contracts", () => {
     expect(tp.tenant_content).toBe("全局偏胶片柔和");
     expect(tp.content).toBe("");
     expect(tp.merged_content).toBe("全局偏胶片柔和");
+  });
+
+  it("resumes SSE stream via Last-Event-ID on premature EOF without synthesizing truncated tails, and parses done quota", async () => {
+    const client = new KromaApiClient("http://localhost:8080");
+    client.setToken("tok_valid");
+
+    const encoder = new TextEncoder();
+    const makeStream = (chunks: string[]) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const c of chunks) controller.enqueue(encoder.encode(c));
+          controller.close();
+        },
+      });
+
+    const seenLastIds: (string | null)[] = [];
+    let attempt = 0;
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const hdrs = init?.headers as Record<string, string> | undefined;
+      seenLastIds.push(hdrs?.["Last-Event-ID"] ?? null);
+      attempt++;
+      if (attempt === 1) {
+        // Premature EOF with a truncated tail frame (must NOT be emitted!)
+        return new Response(
+          makeStream([
+            `id: 10\nevent: route\ndata: {"tier":"tier_1"}\n\n`,
+            `id: 11\nevent: tool_start\ndata: {"tool":"trunca`,
+          ]),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      // Second attempt replays from cursor `10` cleanly through `done` with quota!
+      return new Response(
+        makeStream([
+          `id: 11\nevent: tool_start\ndata: {"tool":"propose_recipe"}\n\n`,
+          `id: 12\nevent: done\ndata: {"status":"committed","quota":{"monthly_quota_units":10000,"used_quota_units":150,"reserved_quota_units":0,"remaining_quota_units":9850}}\n\n`,
+        ]),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    }) as typeof fetch;
+
+    const received: AgentSseEvent[] = [];
+    await client.streamAgentRun("run_99", {
+      onEvent: (ev) => received.push(ev),
+      retryDelaysMs: [1, 1, 1],
+    });
+
+    expect(seenLastIds).toEqual([null, "10"]);
+    expect(received.map((e) => e.id)).toEqual(["10", "11", "12"]);
+    const doneEv = received[2];
+    expect(normalizeQuota(doneEv.data)).toEqual({
+      monthly_quota_units: 10000,
+      used_quota_units: 150,
+      reserved_quota_units: 0,
+      remaining_quota_units: 9850,
+    });
+  });
+
+  it("throws stream-interrupted error when SSE never delivers done across all retries, and never retries HTTP 402", async () => {
+    const client = new KromaApiClient("http://localhost:8080");
+    client.setToken("tok_valid");
+
+    const encoder = new TextEncoder();
+    let calls = 0;
+    globalThis.fetch = vi.fn(async () => {
+      calls++;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`id: 1\nevent: route\ndata: {"tier":"tier_1"}\n\n`));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    }) as typeof fetch;
+
+    await expect(
+      client.streamAgentRun("run_drop", {
+        onEvent: () => {},
+        retryDelaysMs: [1, 1, 1],
+      }),
+    ).rejects.toBeInstanceOf(ApiError);
+    // 1 initial attempt + 3 reconnect retries = 4 total calls
+    expect(calls).toBe(4);
+
+    // HTTP 402 Payment Required / Quota Exceeded must fail immediately without retrying
+    let calls402 = 0;
+    globalThis.fetch = vi.fn(async () => {
+      calls402++;
+      return new Response(JSON.stringify({ error: "monthly quota exceeded" }), {
+        status: 402,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    await expect(
+      client.streamAgentRun("run_402", {
+        onEvent: () => {},
+        retryDelaysMs: [1, 1, 1],
+      }),
+    ).rejects.toMatchObject({ status: 402 });
+    expect(calls402).toBe(1);
   });
 
   it("honestly discloses unmapped 3D LUT and local masks in XMP export", () => {

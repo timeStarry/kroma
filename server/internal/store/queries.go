@@ -13,16 +13,52 @@ import (
 	"github.com/google/uuid"
 )
 
+const fixedISOFormat = "2006-01-02T15:04:05.000000000Z"
+
+// nowISO returns the current UTC time in zero-padded fixed-width RFC3339Nano format
+// so SQLite lexicographical ORDER BY and < / > comparisons are strictly monotonic.
+func nowISO() string {
+	return ts(time.Now().UTC())
+}
+
 func ts(t time.Time) string {
-	return t.UTC().Format(time.RFC3339Nano)
+	return t.UTC().Format(fixedISOFormat)
 }
 
 func parseTS(s string) time.Time {
-	t, err := time.Parse(time.RFC3339Nano, s)
+	t, err := time.Parse(fixedISOFormat, s)
 	if err != nil {
-		t, _ = time.Parse(time.RFC3339, s)
+		t, err = time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			t, _ = time.Parse(time.RFC3339, s)
+		}
 	}
 	return t
+}
+
+// nextMonthlyReset advances by one calendar month without Go's AddDate(0,1,0) overflow
+// (e.g., Jan 31 clamps cleanly to Feb 28/29 instead of overflowing into March 3).
+func nextMonthlyReset(now time.Time) time.Time {
+	u := now.UTC()
+	year, month, day := u.Date()
+	nextMonth := month + 1
+	nextYear := year
+	if nextMonth > time.December {
+		nextMonth = time.January
+		nextYear++
+	}
+	lastDay := time.Date(nextYear, nextMonth+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	if day > lastDay {
+		day = lastDay
+	}
+	return time.Date(nextYear, nextMonth, day, u.Hour(), u.Minute(), u.Second(), u.Nanosecond(), time.UTC)
+}
+
+func nullStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 func newID(prefix string) string {
@@ -43,7 +79,7 @@ func (s *Store) CreateTenant(ctx context.Context, t Tenant) (Tenant, error) {
 		t.MonthlyQuotaUnits = 10000
 	}
 	if t.QuotaResetAt.IsZero() {
-		t.QuotaResetAt = now.AddDate(0, 1, 0)
+		t.QuotaResetAt = nextMonthlyReset(now)
 	}
 	t.CreatedAt = now
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
@@ -150,7 +186,7 @@ func (s *Store) EnsureBootstrapAdmin(ctx context.Context, tenantID, email, displ
 	var usr User
 
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		resetAt := now.AddDate(0, 1, 0)
+		resetAt := nextMonthlyReset(now)
 		if _, err := conn.ExecContext(ctx,
 			`INSERT OR IGNORE INTO tenants(id, name, plan, monthly_quota_units, used_quota_units, reserved_quota_units, quota_reset_at, created_at)
 			 VALUES(?,?,?,?,0,0,?,?)`,
@@ -398,7 +434,7 @@ func (s *Store) ReserveQuota(ctx context.Context, tenantID, runID string, maxUni
 		// Monthly quota auto-rollover when quota_reset_at has elapsed
 		if resetAt := parseTS(resetAtStr); !resetAt.IsZero() && now.After(resetAt) {
 			used = 0
-			nextReset := now.AddDate(0, 1, 0)
+			nextReset := nextMonthlyReset(now)
 			if _, err := conn.ExecContext(ctx,
 				`UPDATE tenants SET used_quota_units = 0, quota_reset_at = ? WHERE id = ?`,
 				ts(nextReset), tenantID,
@@ -758,6 +794,13 @@ func (s *Store) UpdateAssetLocks(ctx context.Context, tenantID, assetID string, 
 // CommitRevision inserts a new revision and atomically advances assets.head_revision_id
 // iff expectedHeadID matches the current head (or expectedHeadID == "").
 func (s *Store) CommitRevision(ctx context.Context, rev Revision, expectedHeadID string) (Revision, error) {
+	return s.CommitRevisionWithLockCheck(ctx, rev, expectedHeadID, "")
+}
+
+// CommitRevisionWithLockCheck inserts a new revision and atomically verifies BOTH
+// head_revision_id (if expectedHeadID != "") AND locked_fields_json (if expectedLocksJSON != "")
+// inside a single BEGIN IMMEDIATE write transaction, returning ErrHeadConflict or ErrLockChanged on race.
+func (s *Store) CommitRevisionWithLockCheck(ctx context.Context, rev Revision, expectedHeadID, expectedLocksJSON string) (Revision, error) {
 	now := time.Now().UTC()
 	if rev.ID == "" {
 		rev.ID = newID("rev")
@@ -777,11 +820,11 @@ func (s *Store) CommitRevision(ctx context.Context, rev Revision, expectedHeadID
 	rev.CreatedAt = now
 
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		var currentHead string
+		var currentHead, currentLocks string
 		err := conn.QueryRowContext(ctx,
-			`SELECT head_revision_id FROM assets WHERE tenant_id = ? AND id = ?`,
+			`SELECT head_revision_id, locked_fields_json FROM assets WHERE tenant_id = ? AND id = ?`,
 			rev.TenantID, rev.AssetID,
-		).Scan(&currentHead)
+		).Scan(&currentHead, &currentLocks)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -790,6 +833,9 @@ func (s *Store) CommitRevision(ctx context.Context, rev Revision, expectedHeadID
 		}
 		if expectedHeadID != "" && currentHead != expectedHeadID {
 			return ErrHeadConflict{ExpectedHeadID: expectedHeadID, CurrentHeadID: currentHead}
+		}
+		if expectedLocksJSON != "" && currentLocks != expectedLocksJSON {
+			return ErrLockChanged
 		}
 		if rev.ParentRevisionID == "" {
 			rev.ParentRevisionID = currentHead
@@ -806,13 +852,65 @@ func (s *Store) CommitRevision(ctx context.Context, rev Revision, expectedHeadID
 		); err != nil {
 			return err
 		}
-		_, err = conn.ExecContext(ctx,
-			`UPDATE assets SET head_revision_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
-			rev.ID, ts(now), rev.TenantID, rev.AssetID,
-		)
-		return err
+		var res sql.Result
+		if expectedLocksJSON != "" {
+			res, err = conn.ExecContext(ctx,
+				`UPDATE assets SET head_revision_id = ?, updated_at = ?
+				 WHERE tenant_id = ? AND id = ? AND head_revision_id = ? AND locked_fields_json = ?`,
+				rev.ID, ts(now), rev.TenantID, rev.AssetID, currentHead, expectedLocksJSON,
+			)
+		} else {
+			res, err = conn.ExecContext(ctx,
+				`UPDATE assets SET head_revision_id = ?, updated_at = ?
+				 WHERE tenant_id = ? AND id = ? AND head_revision_id = ?`,
+				rev.ID, ts(now), rev.TenantID, rev.AssetID, currentHead,
+			)
+		}
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			if expectedLocksJSON != "" {
+				return ErrLockChanged
+			}
+			return ErrHeadConflict{ExpectedHeadID: expectedHeadID, CurrentHeadID: currentHead}
+		}
+		return nil
 	})
 	return rev, err
+}
+
+// GetRevisionByOrdinal fetches the 0-based chronological revision (v0=0, v1=1, ...) directly
+// via SQL OFFSET so rollback works reliably even past 100/200 revisions.
+func (s *Store) GetRevisionByOrdinal(ctx context.Context, tenantID, assetID string, ordinal int) (Revision, error) {
+	if ordinal < 0 {
+		return Revision{}, ErrNotFound
+	}
+	var r Revision
+	var conflict int
+	var createdAt string
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT id, tenant_id, asset_id, parent_revision_id, author_type,
+		        recipe_json, layer_meta_json, locked_fields_json, critic_json,
+		        summary, intent_tags_json, diff_chips_json, is_branch_conflict, created_at
+		 FROM revisions
+		 WHERE tenant_id = ? AND asset_id = ?
+		 ORDER BY created_at ASC, rowid ASC
+		 LIMIT 1 OFFSET ?`, tenantID, assetID, ordinal,
+	).Scan(
+		&r.ID, &r.TenantID, &r.AssetID, &r.ParentRevisionID, &r.AuthorType,
+		&r.RecipeJSON, &r.LayerMetaJSON, &r.LockedFieldsJSON, &r.CriticJSON,
+		&r.Summary, &r.IntentTagsJSON, &r.DiffChipsJSON, &conflict, &createdAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	if err != nil {
+		return r, err
+	}
+	r.IsBranchConflict = conflict != 0
+	r.CreatedAt = parseTS(createdAt)
+	return r, nil
 }
 
 // CreateBranchRevision inserts a parallel branch revision without moving assets.head_revision_id.
@@ -1078,6 +1176,10 @@ func (s *Store) MarkInterruptedJobsFailed(ctx context.Context) (runsAffected int
 			}
 			orphaned = append(orphaned, q)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
 		if err := rows.Close(); err != nil {
 			return err
 		}
@@ -1183,14 +1285,17 @@ func (s *Store) ListRecentAgentRuns(ctx context.Context, tenantID, assetID strin
 	out := make([]AgentRun, 0)
 	for rows.Next() {
 		var r AgentRun
+		var assetID, batchID sql.NullString
 		var createdAt, updatedAt string
 		if err := rows.Scan(
-			&r.ID, &r.TenantID, &r.AssetID, &r.BatchID, &r.BaseRevisionID, &r.Mode, &r.Route,
+			&r.ID, &r.TenantID, &assetID, &batchID, &r.BaseRevisionID, &r.Mode, &r.Route,
 			&r.Prompt, &r.RefAssetID, &r.Status, &r.ResultRevisionID, &r.UsageJSON, &r.ErrorMsg,
 			&createdAt, &updatedAt,
 		); err != nil {
 			return nil, err
 		}
+		r.AssetID = assetID.String
+		r.BatchID = batchID.String
 		r.CreatedAt = parseTS(createdAt)
 		r.UpdatedAt = parseTS(updatedAt)
 		out = append(out, r)
@@ -1311,10 +1416,10 @@ func (s *Store) UpsertTasteProfile(ctx context.Context, tenantID, projectID, con
 	}
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx,
-			`INSERT INTO taste_profiles(id, tenant_id, project_id, content, updated_at)
-			 VALUES(?,?,?,?,?)
-			 ON CONFLICT(tenant_id, project_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
-			tp.ID, tp.TenantID, tp.ProjectID, tp.Content, ts(tp.UpdatedAt),
+			`INSERT INTO taste_profiles(id, tenant_id, project_id, project_fk, content, updated_at)
+			 VALUES(?,?,?,?,?,?)
+			 ON CONFLICT(tenant_id, project_id) DO UPDATE SET project_fk = excluded.project_fk, content = excluded.content, updated_at = excluded.updated_at`,
+			tp.ID, tp.TenantID, tp.ProjectID, nullStr(tp.ProjectID), tp.Content, ts(tp.UpdatedAt),
 		)
 		return err
 	})
@@ -1341,6 +1446,15 @@ func (s *Store) GetTasteProfile(ctx context.Context, tenantID, projectID string)
 // --- Agent Runs, Events & Sandbox Candidates ---
 
 func (s *Store) CreateAgentRun(ctx context.Context, run AgentRun) (AgentRun, error) {
+	return s.CreateAgentRunWithQuota(ctx, run, 0)
+}
+
+// CreateAgentRunWithQuota atomically checks/rolls over tenant quota, reserves reserveUnits
+// (when > 0), and inserts the agent_runs row inside ONE BEGIN IMMEDIATE transaction.
+func (s *Store) CreateAgentRunWithQuota(ctx context.Context, run AgentRun, reserveUnits int64) (AgentRun, error) {
+	if reserveUnits < 0 {
+		reserveUnits = 0
+	}
 	now := time.Now().UTC()
 	if run.ID == "" {
 		run.ID = newID("run")
@@ -1354,13 +1468,54 @@ func (s *Store) CreateAgentRun(ctx context.Context, run AgentRun) (AgentRun, err
 	run.CreatedAt = now
 	run.UpdatedAt = now
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if reserveUnits > 0 {
+			var monthly, used, reserved int64
+			var resetAtStr string
+			err := conn.QueryRowContext(ctx,
+				`SELECT monthly_quota_units, used_quota_units, reserved_quota_units, quota_reset_at FROM tenants WHERE id = ?`,
+				run.TenantID,
+			).Scan(&monthly, &used, &reserved, &resetAtStr)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if resetAt := parseTS(resetAtStr); !resetAt.IsZero() && now.After(resetAt) {
+				used = 0
+				nextReset := nextMonthlyReset(now)
+				if _, err := conn.ExecContext(ctx,
+					`UPDATE tenants SET used_quota_units = 0, quota_reset_at = ? WHERE id = ?`,
+					ts(nextReset), run.TenantID,
+				); err != nil {
+					return err
+				}
+			}
+			if used+reserved+reserveUnits > monthly {
+				return ErrQuotaExceeded
+			}
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE tenants SET reserved_quota_units = reserved_quota_units + ? WHERE id = ?`,
+				reserveUnits, run.TenantID,
+			); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO quota_reservations(id, tenant_id, run_id, reserved_units, actual_units, status, created_at)
+				 VALUES(?,?,?,?,0,'reserved',?)`,
+				newID("qres"), run.TenantID, run.ID, reserveUnits, ts(now),
+			); err != nil {
+				return err
+			}
+		}
+
 		_, err := conn.ExecContext(ctx,
 			`INSERT INTO agent_runs(
 				id, tenant_id, asset_id, batch_id, base_revision_id, mode, route,
 				prompt, ref_asset_id, status, result_revision_id, usage_json, error_msg,
 				created_at, updated_at
 			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			run.ID, run.TenantID, run.AssetID, run.BatchID, run.BaseRevisionID, run.Mode, run.Route,
+			run.ID, run.TenantID, nullStr(run.AssetID), nullStr(run.BatchID), run.BaseRevisionID, run.Mode, run.Route,
 			run.Prompt, run.RefAssetID, run.Status, run.ResultRevisionID, run.UsageJSON, run.ErrorMsg,
 			ts(run.CreatedAt), ts(run.UpdatedAt),
 		)
@@ -1369,8 +1524,128 @@ func (s *Store) CreateAgentRun(ctx context.Context, run AgentRun) (AgentRun, err
 	return run, err
 }
 
+// FinalizeAgentRun atomically settles quota, updates agent_runs terminal status, injects the live
+// tenant quota snapshot into doneEventPayload, and persists the terminal "done" agent_events row
+// inside ONE BEGIN IMMEDIATE transaction. Caller broadcasts to SSE Broker ONLY after commit!
+func (s *Store) FinalizeAgentRun(
+	ctx context.Context,
+	tenantID, runID, route, status, resultRevID, usageJSON, errMsg string,
+	actualUnits int64,
+	doneEventPayload map[string]any,
+) (AgentEvent, Tenant, error) {
+	if actualUnits < 0 {
+		actualUnits = 0
+	}
+	now := time.Now().UTC()
+	nowStr := ts(now)
+	var doneEv AgentEvent
+	var ten Tenant
+
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		// 1. Settle quota reservation idempotently
+		var resID, qStatus string
+		var reserved int64
+		qerr := conn.QueryRowContext(ctx,
+			`SELECT id, reserved_units, status FROM quota_reservations WHERE tenant_id = ? AND run_id = ?`,
+			tenantID, runID,
+		).Scan(&resID, &reserved, &qStatus)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return qerr
+		}
+		if qerr == nil && qStatus == "reserved" {
+			newStatus := "settled"
+			if actualUnits == 0 {
+				newStatus = "released"
+			}
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE quota_reservations SET actual_units = ?, status = ?, settled_at = ? WHERE tenant_id = ? AND id = ?`,
+				actualUnits, newStatus, nowStr, tenantID, resID,
+			); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE tenants
+				 SET reserved_quota_units = MAX(0, reserved_quota_units - ?),
+				     used_quota_units = used_quota_units + ?
+				 WHERE id = ?`,
+				reserved, actualUnits, tenantID,
+			); err != nil {
+				return err
+			}
+		}
+
+		// 2. Read updated tenant quota snapshot
+		var tReset, tCreated string
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id, name, plan, monthly_quota_units, used_quota_units, reserved_quota_units, quota_reset_at, created_at
+			 FROM tenants WHERE id = ?`, tenantID,
+		).Scan(&ten.ID, &ten.Name, &ten.Plan, &ten.MonthlyQuotaUnits, &ten.UsedQuotaUnits, &ten.ReservedQuotaUnits, &tReset, &tCreated); err != nil {
+			return err
+		}
+		ten.QuotaResetAt = parseTS(tReset)
+		ten.CreatedAt = parseTS(tCreated)
+
+		// 3. Update agent_runs terminal record
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE agent_runs
+			 SET route = CASE WHEN ? != '' THEN ? ELSE route END,
+			     status = ?,
+			     result_revision_id = CASE WHEN ? != '' THEN ? ELSE result_revision_id END,
+			     usage_json = CASE WHEN ? != '' THEN ? ELSE usage_json END,
+			     error_msg = ?,
+			     updated_at = ?
+			 WHERE tenant_id = ? AND id = ?`,
+			route, route, status, resultRevID, resultRevID, usageJSON, usageJSON, errMsg, nowStr, tenantID, runID,
+		); err != nil {
+			return err
+		}
+
+		// 4. Persist terminal "done" event with live quota snapshot
+		payloadCopy := make(map[string]any, len(doneEventPayload)+1)
+		for k, v := range doneEventPayload {
+			payloadCopy[k] = v
+		}
+		remaining := ten.MonthlyQuotaUnits - ten.UsedQuotaUnits - ten.ReservedQuotaUnits
+		if remaining < 0 {
+			remaining = 0
+		}
+		payloadCopy["quota"] = map[string]any{
+			"monthly_quota_units":   ten.MonthlyQuotaUnits,
+			"used_quota_units":      ten.UsedQuotaUnits,
+			"reserved_quota_units":  ten.ReservedQuotaUnits,
+			"remaining_quota_units": remaining,
+		}
+		payloadBytes, merr := json.Marshal(payloadCopy)
+		if merr != nil {
+			payloadBytes = []byte(`{}`)
+		}
+		res, err := conn.ExecContext(ctx,
+			`INSERT INTO agent_events(tenant_id, run_id, event_type, payload_json, created_at)
+			 VALUES(?,?,?,?,?)`,
+			tenantID, runID, "done", string(payloadBytes), nowStr,
+		)
+		if err != nil {
+			return err
+		}
+		evID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		doneEv = AgentEvent{
+			ID:          evID,
+			TenantID:    tenantID,
+			RunID:       runID,
+			EventType:   "done",
+			PayloadJSON: string(payloadBytes),
+			CreatedAt:   now,
+		}
+		return nil
+	})
+	return doneEv, ten, err
+}
+
 func (s *Store) UpdateAgentRun(ctx context.Context, tenantID, runID, route, status, resultRevID, usageJSON, errMsg string) error {
-	now := ts(time.Now().UTC())
+	now := nowISO()
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx,
 			`UPDATE agent_runs
@@ -1389,6 +1664,7 @@ func (s *Store) UpdateAgentRun(ctx context.Context, tenantID, runID, route, stat
 
 func (s *Store) GetAgentRun(ctx context.Context, tenantID, runID string) (AgentRun, error) {
 	var r AgentRun
+	var assetID, batchID sql.NullString
 	var createdAt, updatedAt string
 	err := s.readDB.QueryRowContext(ctx,
 		`SELECT id, tenant_id, asset_id, batch_id, base_revision_id, mode, route,
@@ -1396,7 +1672,7 @@ func (s *Store) GetAgentRun(ctx context.Context, tenantID, runID string) (AgentR
 		        created_at, updated_at
 		 FROM agent_runs WHERE tenant_id = ? AND id = ?`, tenantID, runID,
 	).Scan(
-		&r.ID, &r.TenantID, &r.AssetID, &r.BatchID, &r.BaseRevisionID, &r.Mode, &r.Route,
+		&r.ID, &r.TenantID, &assetID, &batchID, &r.BaseRevisionID, &r.Mode, &r.Route,
 		&r.Prompt, &r.RefAssetID, &r.Status, &r.ResultRevisionID, &r.UsageJSON, &r.ErrorMsg,
 		&createdAt, &updatedAt,
 	)
@@ -1406,6 +1682,8 @@ func (s *Store) GetAgentRun(ctx context.Context, tenantID, runID string) (AgentR
 	if err != nil {
 		return r, err
 	}
+	r.AssetID = assetID.String
+	r.BatchID = batchID.String
 	r.CreatedAt = parseTS(createdAt)
 	r.UpdatedAt = parseTS(updatedAt)
 	return r, nil
@@ -1440,11 +1718,18 @@ func (s *Store) AppendAgentEvent(ctx context.Context, tenantID, runID, eventType
 }
 
 func (s *Store) ListAgentEventsAfter(ctx context.Context, tenantID, runID string, afterID int64) ([]AgentEvent, error) {
+	return s.ListAgentEventsAfterPaginated(ctx, tenantID, runID, afterID, 500)
+}
+
+func (s *Store) ListAgentEventsAfterPaginated(ctx context.Context, tenantID, runID string, afterID int64, limit int) ([]AgentEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
 	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT id, tenant_id, run_id, event_type, payload_json, created_at
 		 FROM agent_events
 		 WHERE tenant_id = ? AND run_id = ? AND id > ?
-		 ORDER BY id ASC`, tenantID, runID, afterID,
+		 ORDER BY id ASC LIMIT ?`, tenantID, runID, afterID, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -1533,6 +1818,48 @@ type ExpiredObject struct {
 	Key      string
 }
 
+// ListExpiredSandboxCandidates lists up to limit expired sandbox candidates so GC can
+// delete object blobs first and remove DB rows ONLY after object deletion succeeds.
+func (s *Store) ListExpiredSandboxCandidates(ctx context.Context, before time.Time, limit int) ([]SandboxCandidate, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	cutoff := ts(before)
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, tenant_id, run_id, asset_id, preview_key, compare_key, expires_at, created_at
+		 FROM sandbox_candidates
+		 WHERE expires_at < ?
+		 ORDER BY expires_at ASC LIMIT ?`, cutoff, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]SandboxCandidate, 0)
+	for rows.Next() {
+		var c SandboxCandidate
+		var expAt, createdAt string
+		if err := rows.Scan(&c.ID, &c.TenantID, &c.RunID, &c.AssetID, &c.PreviewKey, &c.CompareKey, &expAt, &createdAt); err != nil {
+			return nil, err
+		}
+		c.ExpiresAt = parseTS(expAt)
+		c.CreatedAt = parseTS(createdAt)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// DeleteSandboxCandidateByID deletes a single expired candidate row after its objects have been removed.
+func (s *Store) DeleteSandboxCandidateByID(ctx context.Context, tenantID, candidateID string) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx,
+			`DELETE FROM sandbox_candidates WHERE tenant_id = ? AND id = ?`,
+			tenantID, candidateID,
+		)
+		return err
+	})
+}
+
 func (s *Store) DeleteExpiredSandboxCandidates(ctx context.Context, before time.Time) ([]ExpiredObject, error) {
 	cutoff := ts(before)
 	var objs []ExpiredObject
@@ -1554,6 +1881,10 @@ func (s *Store) DeleteExpiredSandboxCandidates(ctx context.Context, before time.
 			if ck != "" {
 				objs = append(objs, ExpiredObject{TenantID: tid, Key: ck})
 			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
 		}
 		if err := rows.Close(); err != nil {
 			return err
@@ -1697,6 +2028,10 @@ func (s *Store) UpdateBatchClusters(ctx context.Context, tenantID, batchID, clus
 				return err
 			}
 			existingAssets[aid] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
 		}
 		if err := rows.Close(); err != nil {
 			return err
@@ -1861,7 +2196,7 @@ func (s *Store) CreateExportJob(ctx context.Context, j ExportJob) (ExportJob, er
 				total_items, done_items, output_key, output_filename, bytes, meta_json, error_msg,
 				created_at, updated_at
 			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			j.ID, j.TenantID, j.ProjectID, j.BatchID, j.AssetID, j.Format, j.Status,
+			j.ID, j.TenantID, nullStr(j.ProjectID), nullStr(j.BatchID), nullStr(j.AssetID), j.Format, j.Status,
 			j.TotalItems, j.DoneItems, j.OutputKey, j.OutputFilename, j.Bytes, j.MetaJSON, j.ErrorMsg,
 			ts(j.CreatedAt), ts(j.UpdatedAt),
 		)
@@ -1871,7 +2206,7 @@ func (s *Store) CreateExportJob(ctx context.Context, j ExportJob) (ExportJob, er
 }
 
 func (s *Store) UpdateExportJob(ctx context.Context, j ExportJob) error {
-	now := ts(time.Now().UTC())
+	now := nowISO()
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx,
 			`UPDATE export_jobs
@@ -1887,6 +2222,7 @@ func (s *Store) UpdateExportJob(ctx context.Context, j ExportJob) error {
 
 func (s *Store) GetExportJob(ctx context.Context, tenantID, jobID string) (ExportJob, error) {
 	var j ExportJob
+	var projID, batchID, assetID sql.NullString
 	var createdAt, updatedAt string
 	err := s.readDB.QueryRowContext(ctx,
 		`SELECT id, tenant_id, project_id, batch_id, asset_id, format, status,
@@ -1894,7 +2230,7 @@ func (s *Store) GetExportJob(ctx context.Context, tenantID, jobID string) (Expor
 		        created_at, updated_at
 		 FROM export_jobs WHERE tenant_id = ? AND id = ?`, tenantID, jobID,
 	).Scan(
-		&j.ID, &j.TenantID, &j.ProjectID, &j.BatchID, &j.AssetID, &j.Format, &j.Status,
+		&j.ID, &j.TenantID, &projID, &batchID, &assetID, &j.Format, &j.Status,
 		&j.TotalItems, &j.DoneItems, &j.OutputKey, &j.OutputFilename, &j.Bytes, &j.MetaJSON, &j.ErrorMsg,
 		&createdAt, &updatedAt,
 	)
@@ -1904,6 +2240,9 @@ func (s *Store) GetExportJob(ctx context.Context, tenantID, jobID string) (Expor
 	if err != nil {
 		return j, err
 	}
+	j.ProjectID = projID.String
+	j.BatchID = batchID.String
+	j.AssetID = assetID.String
 	j.CreatedAt = parseTS(createdAt)
 	j.UpdatedAt = parseTS(updatedAt)
 	return j, nil

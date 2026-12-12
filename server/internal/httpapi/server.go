@@ -212,6 +212,7 @@ func (s *Server) instrument(next http.Handler) http.Handler {
 		sr.Header().Set("X-Content-Type-Options", "nosniff")
 		sr.Header().Set("X-Frame-Options", "DENY")
 		sr.Header().Set("Referrer-Policy", "no-referrer")
+		sr.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 
 		// CORS headers emitted ONLY when explicitly configured or in local development mode (same-origin by default).
 		allowOrigin := strings.TrimSpace(s.cfg.CORSAllowedOrigin)
@@ -651,8 +652,7 @@ func (s *Server) handleCancelAgentRun(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStreamAgentRun(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
 	runID := r.PathValue("run_id")
-	run, err := s.store.GetAgentRun(r.Context(), p.TenantID, runID)
-	if err != nil {
+	if _, err := s.store.GetAgentRun(r.Context(), p.TenantID, runID); err != nil {
 		writeError(w, http.StatusNotFound, "agent run not found")
 		return
 	}
@@ -663,14 +663,14 @@ func (s *Server) handleStreamAgentRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var lastID int64
+	var lastSentID int64
 	if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
 		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
-			lastID = n
+			lastSentID = n
 		}
 	}
 
-	// Subscribe BEFORE loading backlog so no live events are missed in the gap.
+	// Subscribe BEFORE initial DB replay so any event committed concurrently triggers a wakeup.
 	liveCh, unsub := s.orch.Broker.Subscribe(runID)
 	defer unsub()
 
@@ -681,16 +681,33 @@ func (s *Server) handleStreamAgentRun(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	sendEvent := func(ev store.AgentEvent) (done bool, writeErr error) {
-		if ev.ID <= lastID {
-			return false, nil
+	const replayPageSize = 100
+	// DB-cursor-driven replay loop: SQLite is the single source of ordering and completeness.
+	// Broker signals act strictly as wakeups so dropped live channel pushes never cause gaps or reordering.
+	replayFromDB := func() (sawDone bool, ok bool) {
+		for {
+			page, err := s.store.ListAgentEventsAfterPaginated(r.Context(), p.TenantID, runID, lastSentID, replayPageSize)
+			if err != nil {
+				s.logger.Warn("sse db cursor replay failed", "run_id", runID, "after_id", lastSentID, "err", err)
+				return false, false
+			}
+			for _, ev := range page {
+				if ev.ID <= lastSentID {
+					continue
+				}
+				if _, werr := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.EventType, ev.PayloadJSON); werr != nil {
+					return false, false
+				}
+				flusher.Flush()
+				lastSentID = ev.ID
+				if ev.EventType == "done" {
+					return true, true
+				}
+			}
+			if len(page) < replayPageSize {
+				return false, true
+			}
 		}
-		lastID = ev.ID
-		if _, werr := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.EventType, ev.PayloadJSON); werr != nil {
-			return false, werr
-		}
-		flusher.Flush()
-		return ev.EventType == "done", nil
 	}
 
 	checkTerminalAndFinish := func() (finished bool) {
@@ -698,16 +715,12 @@ func (s *Server) handleStreamAgentRun(w http.ResponseWriter, r *http.Request) {
 		if ferr != nil || !isTerminalRunStatus(freshRun.Status) {
 			return false
 		}
-		more, merr := s.store.ListAgentEventsAfter(r.Context(), p.TenantID, runID, lastID)
-		if merr == nil {
-			for _, ev := range more {
-				done, werr := sendEvent(ev)
-				if werr != nil || done {
-					return true
-				}
-			}
+		// Always replay persisted DB events first so the authoritative committed "done" event (with quota) is delivered.
+		sawDone, ok := replayFromDB()
+		if !ok || sawDone {
+			return true
 		}
-		// Synthesize terminal done event if absent after Last-Event-ID
+		// Fallback only if the terminal run somehow lacks a persisted "done" event after Last-Event-ID.
 		donePayload, _ := json.Marshal(map[string]any{
 			"run_id":             freshRun.ID,
 			"status":             freshRun.Status,
@@ -720,41 +733,41 @@ func (s *Server) handleStreamAgentRun(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
-	// 1. Replay persisted events after Last-Event-ID (abort immediately if replay fails!)
-	backlog, err := s.store.ListAgentEventsAfter(r.Context(), p.TenantID, runID, lastID)
-	if err != nil {
-		s.logger.Warn("sse backlog replay failed", "run_id", runID, "err", err)
+	// 1. Initial paginated replay after Last-Event-ID.
+	if sawDone, ok := replayFromDB(); !ok || sawDone {
 		return
 	}
-	for _, ev := range backlog {
-		done, werr := sendEvent(ev)
-		if werr != nil || done {
-			return
-		}
-	}
-
-	// P1-6 Race Fix: ALWAYS re-query GetAgentRun AFTER Subscribe + backlog replay.
 	if checkTerminalAndFinish() {
 		return
 	}
-	_ = run
 
-	// 2. Stream live events with keepalive + periodic terminal-state recheck
+	// 2. Wakeup-driven cursor loop with keepalive & periodic terminal-state recheck.
 	keepalive := time.NewTicker(15 * time.Second)
 	defer keepalive.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case ev, ok := <-liveCh:
-			if !ok {
+		case _, open := <-liveCh:
+			if !open {
 				return
 			}
-			if ev.TenantID != p.TenantID {
-				continue
+			// Coalesce burst wakeups before querying SQLite once.
+		drainWakeups:
+			for {
+				select {
+				case _, stillOpen := <-liveCh:
+					if !stillOpen {
+						break drainWakeups
+					}
+				default:
+					break drainWakeups
+				}
 			}
-			done, werr := sendEvent(ev)
-			if werr != nil || done {
+			if sawDone, ok := replayFromDB(); !ok || sawDone {
+				return
+			}
+			if checkTerminalAndFinish() {
 				return
 			}
 		case <-keepalive.C:
@@ -762,6 +775,9 @@ func (s *Server) handleStreamAgentRun(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
+			if sawDone, ok := replayFromDB(); !ok || sawDone {
+				return
+			}
 			if checkTerminalAndFinish() {
 				return
 			}

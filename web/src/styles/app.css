@@ -192,6 +192,36 @@ button:disabled {
   background-color: var(--kr-status-pass);
 }
 
+.kr-quota-pill {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--kr-radius-sm);
+  background-color: var(--kr-bg-inset);
+  border: 1px solid var(--kr-border-subtle);
+  color: var(--kr-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.kr-quota-label {
+  color: var(--kr-text-tertiary);
+}
+
+.kr-quota-pill.is-low {
+  border-color: var(--kr-status-warn);
+  background-color: var(--kr-status-warn-bg);
+  color: var(--kr-status-warn);
+}
+
+.kr-quota-pill.is-empty {
+  border-color: var(--kr-status-fail);
+  background-color: var(--kr-status-fail-bg);
+  color: var(--kr-status-fail);
+}
+
 .kr-divider-v {
   width: 1px;
   height: 16px;
@@ -1938,6 +1968,26 @@ button:disabled {
   gap: 6px;
 }
 
+.kr-composer-cost-hint {
+  padding: 4px 10px 6px;
+  border-top: 1px solid var(--kr-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--kr-text-tertiary);
+}
+
+.kr-quota-error-hint {
+  padding: 6px 8px;
+  border-radius: var(--kr-radius-xs);
+  background-color: var(--kr-status-fail-bg);
+  border: 1px solid var(--kr-status-fail);
+  color: var(--kr-status-fail);
+  font-size: 12px;
+}
+
 /* ============================================================================
  * Right Grading Panel, Live Histogram, Dual-State Critic & Accordions
  * ============================================================================ */
@@ -2838,7 +2888,17 @@ button:disabled {
 }
 
 .kr-batch-card.is-selected {
-  box-shadow: var(--kr-focus-ring);
+  border-color: var(--kr-text-primary);
+  background-color: var(--kr-bg-raised);
+}
+
+.kr-anchor-pinned-note {
+  padding: 2px 8px;
+  border-radius: var(--kr-radius-xs);
+  background-color: var(--kr-bg-inset);
+  border: 1px solid var(--kr-border-subtle);
+  color: var(--kr-text-tertiary);
+  font-size: 12px;
 }
 
 .kr-batch-thumb-btn {

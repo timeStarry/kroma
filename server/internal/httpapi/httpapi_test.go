@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -815,5 +816,114 @@ func TestRound4ProductionAuthBatchSafetyAndHardening(t *testing.T) {
 	closedOps.ServeHTTP(rrH, reqH)
 	if rrH.Code != http.StatusServiceUnavailable || !strings.Contains(rrH.Body.String(), `"engine":"uninitialized"`) {
 		t.Fatalf("unexpected degraded /healthz: %d %s", rrH.Code, rrH.Body.String())
+	}
+}
+
+func TestRound5CSPValidateCubeDelegationAndCursorSSEReplay(t *testing.T) {
+	env := newAPITestEnv(t)
+	ctx := context.Background()
+	tok := env.devLogin(t, "ten_r5", "r5@studio.local")
+
+	// 1. CSP header emitted on responses
+	reqMe := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+	reqMe.Header.Set("Authorization", "Bearer "+tok)
+	rrMe := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrMe, reqMe)
+	csp := rrMe.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("missing or weakened Content-Security-Policy header: %q", csp)
+	}
+
+	// 2. Multipart .cube upload delegates validation to engine.ValidateCube
+	var badCubeBuf bytes.Buffer
+	badMW := multipart.NewWriter(&badCubeBuf)
+	bfw, _ := badMW.CreateFormFile("file", "bad.cube")
+	_, _ = bfw.Write([]byte("LUT_1D_SIZE 17\n0 0 0\n"))
+	_ = badMW.Close()
+	reqBadCube := httptest.NewRequest(http.MethodPost, "/api/v1/looks", &badCubeBuf)
+	reqBadCube.Header.Set("Authorization", "Bearer "+tok)
+	reqBadCube.Header.Set("Content-Type", badMW.FormDataContentType())
+	rrBadCube := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrBadCube, reqBadCube)
+	if rrBadCube.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid 1D .cube LUT via ValidateCube, got %d %s", rrBadCube.Code, rrBadCube.Body.String())
+	}
+
+	// Build valid 17^3 identity .cube file
+	var cubeText strings.Builder
+	cubeText.WriteString("TITLE \"Test 17 Cube\"\nLUT_3D_SIZE 17\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n")
+	for b := 0; b < 17; b++ {
+		for g := 0; g < 17; g++ {
+			for r := 0; r < 17; r++ {
+				cubeText.WriteString("0.5 0.5 0.5\n")
+			}
+		}
+	}
+	var goodCubeBuf bytes.Buffer
+	goodMW := multipart.NewWriter(&goodCubeBuf)
+	gfw, _ := goodMW.CreateFormFile("file", "studio17.cube")
+	_, _ = gfw.Write([]byte(cubeText.String()))
+	_ = goodMW.Close()
+	reqGoodCube := httptest.NewRequest(http.MethodPost, "/api/v1/looks", &goodCubeBuf)
+	reqGoodCube.Header.Set("Authorization", "Bearer "+tok)
+	reqGoodCube.Header.Set("Content-Type", goodMW.FormDataContentType())
+	rrGoodCube := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrGoodCube, reqGoodCube)
+	if rrGoodCube.Code != http.StatusCreated || !strings.Contains(rrGoodCube.Body.String(), `"lut_size":17`) {
+		t.Fatalf("expected 201 for valid 17^3 .cube LUT via ValidateCube, got %d %s", rrGoodCube.Code, rrGoodCube.Body.String())
+	}
+
+	// 3. Cursor-driven SSE replay paginates >120 events in strict order & honors Last-Event-ID!
+	proj, _ := env.st.CreateProject(ctx, store.Project{TenantID: "ten_r5", Name: "SSE Proj"})
+	ast, rev0, _ := env.st.CreateAssetWithInitialRevision(ctx, store.Asset{
+		TenantID: "ten_r5", ProjectID: proj.ID, Filename: "s.jpg",
+	}, store.Revision{RecipeJSON: `{"version":2}`})
+	run, err := env.st.CreateAgentRunWithQuota(ctx, store.AgentRun{
+		ID: "run_sse_paginated", TenantID: "ten_r5", AssetID: ast.ID, BaseRevisionID: rev0.ID,
+		Mode: "standard", Route: "standard", Status: "running",
+	}, 5)
+	if err != nil {
+		t.Fatalf("CreateAgentRunWithQuota: %v", err)
+	}
+	var midEventID int64
+	for i := 1; i <= 125; i++ {
+		ev, err := env.st.AppendAgentEvent(ctx, "ten_r5", run.ID, "step", `{"n":`+strings.TrimSpace(string(rune('0'+(i%10))))+`}`)
+		if err != nil {
+			t.Fatalf("AppendAgentEvent %d: %v", i, err)
+		}
+		if i == 110 {
+			midEventID = ev.ID
+		}
+	}
+	if _, _, err := env.st.FinalizeAgentRun(ctx, "ten_r5", run.ID, "standard", "committed", rev0.ID, `{}`, "", 3, map[string]any{
+		"run_id": run.ID, "status": "committed",
+	}); err != nil {
+		t.Fatalf("FinalizeAgentRun: %v", err)
+	}
+
+	// Full paginated replay from 0 -> receives all 125 step events + 1 done event with quota!
+	reqFull := httptest.NewRequest(http.MethodGet, "/api/v1/agent/runs/"+run.ID+"/stream", nil)
+	reqFull.Header.Set("Authorization", "Bearer "+tok)
+	rrFull := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrFull, reqFull)
+	if rrFull.Code != http.StatusOK {
+		t.Fatalf("SSE stream failed: %d", rrFull.Code)
+	}
+	fullBody := rrFull.Body.String()
+	if gotSteps := strings.Count(fullBody, "event: step\n"); gotSteps != 125 {
+		t.Fatalf("expected 125 paginated step events, got %d", gotSteps)
+	}
+	if !strings.Contains(fullBody, "event: done\n") || !strings.Contains(fullBody, `"remaining_quota_units"`) {
+		t.Fatalf("expected persisted done event with quota in SSE body")
+	}
+
+	// Resume from Last-Event-ID = midEventID (110th event) -> receives exactly 15 step events + done!
+	reqRes := httptest.NewRequest(http.MethodGet, "/api/v1/agent/runs/"+run.ID+"/stream", nil)
+	reqRes.Header.Set("Authorization", "Bearer "+tok)
+	reqRes.Header.Set("Last-Event-ID", fmt.Sprintf("%d", midEventID))
+	rrRes := httptest.NewRecorder()
+	env.pubHandler.ServeHTTP(rrRes, reqRes)
+	if gotSteps := strings.Count(rrRes.Body.String(), "event: step\n"); gotSteps != 15 {
+		t.Fatalf("expected 15 resumed step events after Last-Event-ID=%d, got %d", midEventID, gotSteps)
 	}
 }

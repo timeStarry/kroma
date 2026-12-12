@@ -1637,7 +1637,370 @@ fn apply_film_grain(buf: &mut [f32], w: usize, h: usize, grain: &GrainEdit) {
     });
 }
 
-/// Complete 14-stage render starting from a `LinearImageF32` (Linear Rec.709 / sRGB).
+/// Execution flags for the owning linear pipeline entry (`render_linear_pipeline_owned`).
+#[derive(Debug, Clone, Copy)]
+pub struct OwnedRenderMode {
+    /// Optional longest-edge cap applied right after Stage 2 geometry in linear light
+    /// so Stages 3..=14 peak memory and CPU scale with target export dimensions.
+    /// `None` (or `>= max(geom_w, geom_h)`) preserves full-resolution processing.
+    pub max_edge: Option<u32>,
+    /// Whether to materialize the full-resolution Stage 14 `srgb_f32` Critic check frame.
+    /// Set `false` for `render_export` to skip allocating 12 bytes/pixel (~960 MB at 80MP).
+    pub produce_srgb_f32: bool,
+}
+
+impl Default for OwnedRenderMode {
+    fn default() -> Self {
+        Self {
+            max_edge: None,
+            produce_srgb_f32: true,
+        }
+    }
+}
+
+impl OwnedRenderMode {
+    pub fn export(max_edge: Option<u32>) -> Self {
+        Self {
+            max_edge: max_edge.filter(|&v| v > 0),
+            produce_srgb_f32: false,
+        }
+    }
+}
+
+fn compute_capped_dims(w: usize, h: usize, max_edge: Option<u32>) -> (usize, usize) {
+    let Some(me) = max_edge.filter(|&v| v > 0) else {
+        return (w, h);
+    };
+    let me = me as usize;
+    let long = w.max(h);
+    if long <= me {
+        return (w, h);
+    }
+    let scale = me as f64 / long as f64;
+    let nw = ((w as f64) * scale).round().max(1.0) as usize;
+    let nh = ((h as f64) * scale).round().max(1.0) as usize;
+    (nw, nh)
+}
+
+fn build_triangle_taps(src_len: usize, dst_len: usize) -> Vec<(usize, Vec<f32>)> {
+    let scale = (src_len as f32 / dst_len.max(1) as f32).max(1.0);
+    let support = scale;
+    let max_idx = src_len.saturating_sub(1);
+    let mut taps = Vec::with_capacity(dst_len);
+    for d in 0..dst_len {
+        let center = (d as f32 + 0.5) * scale - 0.5;
+        let left = (center - support).floor().max(0.0) as usize;
+        let right = (center + support).ceil().min(max_idx as f32) as usize;
+        let mut weights = Vec::with_capacity(right.saturating_sub(left) + 1);
+        let mut sum = 0.0_f32;
+        for s in left..=right {
+            let w = (1.0 - (s as f32 - center).abs() / support).max(0.0);
+            weights.push(w);
+            sum += w;
+        }
+        if sum > 1e-8 {
+            let inv = 1.0 / sum;
+            for w in &mut weights {
+                *w *= inv;
+            }
+        } else if !weights.is_empty() {
+            weights[0] = 1.0;
+        }
+        taps.push((left, weights));
+    }
+    taps
+}
+
+/// Anti-aliased separable Triangle downscaler in `f32` linear light (strictly non-negative,
+/// zero ringing, preserves flat linear fields identically).
+fn downscale_linear_rgb(
+    src: &[f32],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f32> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let x_taps = build_triangle_taps(src_w, dst_w);
+    let y_taps = build_triangle_taps(src_h, dst_h);
+
+    // Pass 1: Horizontal shrink (src_w -> dst_w) at height src_h
+    let mut tmp = vec![0.0_f32; dst_w * src_h * 3];
+    par_rows_mut(&mut tmp, dst_w * 3, |y, dst_row| {
+        let s_row = &src[y * src_w * 3..(y + 1) * src_w * 3];
+        for (dx, (left, weights)) in x_taps.iter().enumerate() {
+            let mut ar = 0.0_f32;
+            let mut ag = 0.0_f32;
+            let mut ab = 0.0_f32;
+            for (k, &w) in weights.iter().enumerate() {
+                if w == 0.0 {
+                    continue;
+                }
+                let o = (left + k) * 3;
+                ar += s_row[o] * w;
+                ag += s_row[o + 1] * w;
+                ab += s_row[o + 2] * w;
+            }
+            let o = dx * 3;
+            dst_row[o] = ar.max(0.0);
+            dst_row[o + 1] = ag.max(0.0);
+            dst_row[o + 2] = ab.max(0.0);
+        }
+    });
+
+    // Pass 2: Vertical shrink (src_h -> dst_h) at width dst_w
+    let mut out = vec![0.0_f32; dst_w * dst_h * 3];
+    par_rows_mut(&mut out, dst_w * 3, |dy, dst_row| {
+        let (top, weights) = &y_taps[dy];
+        for (k, &w) in weights.iter().enumerate() {
+            if w == 0.0 {
+                continue;
+            }
+            let t_row = &tmp[(top + k) * dst_w * 3..(top + k + 1) * dst_w * 3];
+            for (dst_val, &src_val) in dst_row.iter_mut().zip(t_row.iter()) {
+                *dst_val += src_val * w;
+            }
+        }
+        for v in dst_row.iter_mut() {
+            *v = v.max(0.0);
+        }
+    });
+    out
+}
+
+/// Combined Stage 2 inverse geometry + linear-light supersampled downscale directly into
+/// `(target_w, target_h)` so full-resolution Stage 2 intermediates are never allocated when
+/// `max_edge` caps export size.
+fn resample_geometry_downscaled(
+    src: &[f32],
+    src_w: usize,
+    src_h: usize,
+    g: &GeometryEdit,
+    target_w: usize,
+    target_h: usize,
+) -> Vec<f32> {
+    let (geom_w, geom_h) = output_dimensions(src_w, src_h, g);
+    let nx = ((geom_w as f32 / target_w.max(1) as f32).ceil() as usize).clamp(1, 4);
+    let ny = ((geom_h as f32 / target_h.max(1) as f32).ceil() as usize).clamp(1, 4);
+    let inv_samples = 1.0 / (nx * ny) as f32;
+    let inv_w = 1.0 / target_w.max(1) as f32;
+    let inv_h = 1.0 / target_h.max(1) as f32;
+    let inv_nx = 1.0 / nx as f32;
+    let inv_ny = 1.0 / ny as f32;
+
+    let mut out = vec![0.0_f32; target_w * target_h * 3];
+    par_rows_mut(&mut out, target_w * 3, |oy, row| {
+        for ox in 0..target_w {
+            let mut ar = 0.0_f32;
+            let mut ag = 0.0_f32;
+            let mut ab = 0.0_f32;
+            for sy_i in 0..ny {
+                let v_out = (oy as f32 + (sy_i as f32 + 0.5) * inv_ny) * inv_h;
+                for sx_i in 0..nx {
+                    let u_out = (ox as f32 + (sx_i as f32 + 0.5) * inv_nx) * inv_w;
+                    let (sx, sy) = inv_geometry_uv(u_out, v_out, src_w, src_h, g);
+                    if (0.0..=1.0).contains(&sx) && (0.0..=1.0).contains(&sy) {
+                        let px = sample_rgb_bilinear(src, src_w, src_h, sx, sy);
+                        ar += px[0];
+                        ag += px[1];
+                        ab += px[2];
+                    }
+                }
+            }
+            let o = ox * 3;
+            row[o] = (ar * inv_samples).max(0.0);
+            row[o + 1] = (ag * inv_samples).max(0.0);
+            row[o + 2] = (ab * inv_samples).max(0.0);
+        }
+    });
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_stages_3_to_14(
+    mut work: Vec<f32>,
+    width: usize,
+    height: usize,
+    src_w: usize,
+    src_h: usize,
+    recipe: &EditRecipe,
+    opts: &RenderOptions<'_>,
+    produce_srgb_f32: bool,
+) -> RenderOutput {
+    // Stages 3..=12 (in-place on `work`)
+    run_linear_stages_3_to_12(
+        &mut work,
+        width,
+        height,
+        src_w,
+        src_h,
+        recipe,
+        opts.masks,
+        opts.custom_lut,
+    );
+
+    // Stage 13 (C1 Highlight Roll-off in working Rec.709, in-place)
+    // Applied BEFORE converting to Display P3 / Adobe RGB so sRGB check frame and wide-gamut
+    // exports share strictly identical Stage 13 -> Stage 14 ordering.
+    par_rows_mut(&mut work, width * 3, |_, w_row| {
+        for v in w_row.iter_mut() {
+            *v = soft_highlight_rolloff(*v);
+        }
+    });
+
+    // Stage 14 (Gamut Convert & Encode)
+    let out_mat = (opts.target_gamut != KnownGamut::Srgb)
+        .then(|| gamut_matrix(KnownGamut::Srgb, opts.target_gamut));
+    let mut out_raw = vec![0_u8; width * height * 3];
+
+    let srgb_f32 = if produce_srgb_f32 {
+        let mut srgb = vec![0.0_f32; width * height * 3];
+        par_rows_mut(&mut srgb, width * 3, |y, s_row| {
+            let w_row = &work[y * width * 3..(y + 1) * width * 3];
+            for x in 0..width {
+                let o = x * 3;
+                s_row[o] = linear_to_srgb(w_row[o]);
+                s_row[o + 1] = linear_to_srgb(w_row[o + 1]);
+                s_row[o + 2] = linear_to_srgb(w_row[o + 2]);
+            }
+        });
+        if let Some(m) = out_mat {
+            par_rows_mut(&mut out_raw, width * 3, |y, dst_row| {
+                let w_row = &work[y * width * 3..(y + 1) * width * 3];
+                for x in 0..width {
+                    let o = x * 3;
+                    let [tr, tg, tb] =
+                        apply_gamut_matrix_safe(&m, w_row[o], w_row[o + 1], w_row[o + 2]);
+                    let er = linear_to_gamut(tr.clamp(0.0, 1.0), opts.target_gamut);
+                    let eg = linear_to_gamut(tg.clamp(0.0, 1.0), opts.target_gamut);
+                    let eb = linear_to_gamut(tb.clamp(0.0, 1.0), opts.target_gamut);
+                    dst_row[o] = (er * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[o + 1] = (eg * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[o + 2] = (eb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            });
+        } else {
+            par_rows_mut(&mut out_raw, width * 3, |y, dst_row| {
+                let s_row = &srgb[y * width * 3..(y + 1) * width * 3];
+                for (dst, &sv) in dst_row.iter_mut().zip(s_row.iter()) {
+                    *dst = (sv * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            });
+        }
+        srgb
+    } else {
+        // Export fast-path: skip allocating/computing the full-res sRGB f32 Critic check frame
+        // (saves 12 bytes/pixel = ~960 MB on 80MP exports).
+        if let Some(m) = out_mat {
+            par_rows_mut(&mut out_raw, width * 3, |y, dst_row| {
+                let w_row = &work[y * width * 3..(y + 1) * width * 3];
+                for x in 0..width {
+                    let o = x * 3;
+                    let [tr, tg, tb] =
+                        apply_gamut_matrix_safe(&m, w_row[o], w_row[o + 1], w_row[o + 2]);
+                    let er = linear_to_gamut(tr.clamp(0.0, 1.0), opts.target_gamut);
+                    let eg = linear_to_gamut(tg.clamp(0.0, 1.0), opts.target_gamut);
+                    let eb = linear_to_gamut(tb.clamp(0.0, 1.0), opts.target_gamut);
+                    dst_row[o] = (er * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[o + 1] = (eg * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[o + 2] = (eb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            });
+        } else {
+            par_rows_mut(&mut out_raw, width * 3, |y, dst_row| {
+                let w_row = &work[y * width * 3..(y + 1) * width * 3];
+                for (dst, &lv) in dst_row.iter_mut().zip(w_row.iter()) {
+                    *dst = (linear_to_srgb(lv) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            });
+        }
+        Vec::new()
+    };
+
+    let rgb = RgbImage::from_raw(width as u32, height as u32, out_raw)
+        .expect("output dimensions match buffer");
+    RenderOutput {
+        rgb,
+        srgb_f32,
+        width,
+        height,
+    }
+}
+
+/// Owning 14-stage render consuming a `LinearImageF32` (Linear Rec.709 / sRGB).
+///
+/// Memory optimizations for high-megapixel (up to 80MP) exports:
+/// - When Stage 2 geometry is identity and no `max_edge` downscale is needed, mutates
+///   `src.data` **in-place** with zero cloning (saves ~960 MB at 80MP).
+/// - When Stage 2 geometry or `max_edge` downscale allocates a new working buffer, drops
+///   `src.data` immediately BEFORE Stages 3..=14 execute.
+/// - When `mode.produce_srgb_f32 == false`, skips allocating the full-resolution `srgb_f32`
+///   Critic buffer (saves another ~960 MB at 80MP).
+/// - When `mode.max_edge` is smaller than Stage 2 output dimensions, resizes in linear light
+///   right at Stage 2 BEFORE Stages 3..=14 (denoise, USM, grain) so peak memory and CPU scale
+///   with target export dimensions.
+pub fn render_linear_pipeline_owned(
+    src: LinearImageF32,
+    recipe: &EditRecipe,
+    opts: &RenderOptions<'_>,
+    mode: OwnedRenderMode,
+) -> RenderOutput {
+    let src_w = src.width;
+    let src_h = src.height;
+    if src_w == 0 || src_h == 0 {
+        return RenderOutput {
+            rgb: RgbImage::new(0, 0),
+            srgb_f32: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+    }
+
+    let (geom_w, geom_h) = output_dimensions(src_w, src_h, &recipe.geometry);
+    let (target_w, target_h) = compute_capped_dims(geom_w, geom_h, mode.max_edge);
+    let needs_downscale = target_w < geom_w || target_h < geom_h;
+
+    let (work, width, height) = if recipe.geometry.is_identity() {
+        if needs_downscale {
+            let scaled = downscale_linear_rgb(&src.data, src_w, src_h, target_w, target_h);
+            drop(src);
+            (scaled, target_w, target_h)
+        } else {
+            // Zero-copy in-place ownership transfer
+            (src.data, src_w, src_h)
+        }
+    } else if needs_downscale {
+        let scaled = resample_geometry_downscaled(
+            &src.data,
+            src_w,
+            src_h,
+            &recipe.geometry,
+            target_w,
+            target_h,
+        );
+        drop(src);
+        (scaled, target_w, target_h)
+    } else {
+        let (resampled, rw, rh) = resample_geometry(&src.data, src_w, src_h, &recipe.geometry);
+        drop(src);
+        (resampled, rw, rh)
+    };
+
+    finish_stages_3_to_14(
+        work,
+        width,
+        height,
+        src_w,
+        src_h,
+        recipe,
+        opts,
+        mode.produce_srgb_f32,
+    )
+}
+
+/// Complete 14-stage render starting from a borrowed `LinearImageF32` (Linear Rec.709 / sRGB).
 pub fn render_linear_pipeline(
     src: &LinearImageF32,
     recipe: &EditRecipe,
@@ -1652,81 +2015,15 @@ pub fn render_linear_pipeline(
         };
     }
 
-    // Stage 2: Geometry
-    let (mut work, width, height) = if recipe.geometry.is_identity() {
+    let (work, width, height) = if recipe.geometry.is_identity() {
         (src.data.clone(), src.width, src.height)
     } else {
         resample_geometry(&src.data, src.width, src.height, &recipe.geometry)
     };
 
-    // Stages 3..=12
-    run_linear_stages_3_to_12(
-        &mut work,
-        width,
-        height,
-        src.width,
-        src.height,
-        recipe,
-        opts.masks,
-        opts.custom_lut,
-    );
-
-    // Stage 13 (C1 Highlight Roll-off in working Rec.709) + Stage 14 (Gamut Convert & Encode)
-    let out_mat = (opts.target_gamut != KnownGamut::Srgb)
-        .then(|| gamut_matrix(KnownGamut::Srgb, opts.target_gamut));
-    let mut srgb_f32 = vec![0.0_f32; width * height * 3];
-    let mut out_raw = vec![0_u8; width * height * 3];
-
-    // Apply Stage 13 soft shoulder in working Rec.709 BEFORE converting to Display P3 / Adobe RGB
-    // so sRGB check frame and wide-gamut exports share strictly identical Stage 13 -> Stage 14 order.
-    par_rows_mut(&mut work, width * 3, |_, w_row| {
-        for v in w_row.iter_mut() {
-            *v = soft_highlight_rolloff(*v);
-        }
-    });
-
-    par_rows_mut(&mut srgb_f32, width * 3, |y, s_row| {
-        let w_row = &work[y * width * 3..(y + 1) * width * 3];
-        for x in 0..width {
-            let o = x * 3;
-            s_row[o] = linear_to_srgb(w_row[o]);
-            s_row[o + 1] = linear_to_srgb(w_row[o + 1]);
-            s_row[o + 2] = linear_to_srgb(w_row[o + 2]);
-        }
-    });
-
-    if let Some(m) = out_mat {
-        par_rows_mut(&mut out_raw, width * 3, |y, dst_row| {
-            let w_row = &work[y * width * 3..(y + 1) * width * 3];
-            for x in 0..width {
-                let o = x * 3;
-                let [tr, tg, tb] =
-                    apply_gamut_matrix_safe(&m, w_row[o], w_row[o + 1], w_row[o + 2]);
-                let er = linear_to_gamut(tr.clamp(0.0, 1.0), opts.target_gamut);
-                let eg = linear_to_gamut(tg.clamp(0.0, 1.0), opts.target_gamut);
-                let eb = linear_to_gamut(tb.clamp(0.0, 1.0), opts.target_gamut);
-                dst_row[o] = (er * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[o + 1] = (eg * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[o + 2] = (eb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            }
-        });
-    } else {
-        par_rows_mut(&mut out_raw, width * 3, |y, dst_row| {
-            let s_row = &srgb_f32[y * width * 3..(y + 1) * width * 3];
-            for i in 0..width * 3 {
-                dst_row[i] = (s_row[i] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            }
-        });
-    }
-
-    let rgb = RgbImage::from_raw(width as u32, height as u32, out_raw)
-        .expect("output dimensions match buffer");
-    RenderOutput {
-        rgb,
-        srgb_f32,
-        width,
-        height,
-    }
+    finish_stages_3_to_14(
+        work, width, height, src.width, src.height, recipe, opts, true,
+    )
 }
 
 /// Complete 14-stage render from a Stage-0 oriented 8-bit `RgbImage`.
@@ -1736,7 +2033,7 @@ pub fn render_pipeline(
     opts: &RenderOptions<'_>,
 ) -> RenderOutput {
     let linear = LinearImageF32::from_rgb_image(src, opts.source_gamut);
-    render_linear_pipeline(&linear, recipe, opts)
+    render_linear_pipeline_owned(linear, recipe, opts, OwnedRenderMode::default())
 }
 
 /// Bake all point-wise global color stages of an `EditRecipe` (Stages 3, 4, 6, 7, 8, 9, 11, 13, 14)
@@ -2643,5 +2940,191 @@ mod tests {
         let exp_b = (linear_to_gamut(eb.clamp(0.0, 1.0), KnownGamut::DisplayP3) * 255.0 + 0.5)
             .clamp(0.0, 255.0) as u8;
         assert_eq!(*out_p3.rgb.get_pixel(0, 0), Rgb([exp_r, exp_g, exp_b]));
+    }
+
+    #[test]
+    fn render_linear_pipeline_owned_matches_render_pipeline_identity_and_rotated_cropped() {
+        let img = RgbImage::from_fn(96, 72, |x, y| {
+            let r = ((x * 2 + y) % 210 + 25) as u8;
+            let g = ((x + y * 3) % 190 + 30) as u8;
+            let b = ((220 - (x + y)) % 200 + 20) as u8;
+            Rgb([r, g, b])
+        });
+
+        let mut masks = MaskSet::default();
+        masks.masks.insert(
+            "sky".into(),
+            MaskPlane {
+                width: 48,
+                height: 36,
+                data: (0..48 * 36)
+                    .map(|i| if (i / 48) < 18 { 1.0 } else { 0.0 })
+                    .collect(),
+            },
+        );
+
+        let mut base_recipe = EditRecipe::default();
+        base_recipe.wb.mode = "custom".into();
+        base_recipe.wb.temp = 6100.0;
+        base_recipe.wb.tint = 8.0;
+        base_recipe.tone.exposure = 0.35;
+        base_recipe.tone.contrast = 18.0;
+        base_recipe.tone.highlights = -25.0;
+        base_recipe.tone.shadows = 20.0;
+        base_recipe.presence.clarity = 22.0;
+        base_recipe.presence.dehaze = 12.0;
+        base_recipe.curve.rgb = vec![[0.0, 0.02], [0.5, 0.54], [1.0, 0.98]];
+        base_recipe.color_grading.shadows.hue = 210.0;
+        base_recipe.color_grading.shadows.sat = 16.0;
+        base_recipe.hsl.blue.s = 15.0;
+        base_recipe.color.vibrance = 14.0;
+        base_recipe.local_ops.push(LocalOp {
+            id: "sky_op".into(),
+            name: "Sky".into(),
+            enabled: true,
+            opacity: 85.0,
+            invert: false,
+            target: LocalTarget::Region {
+                region: "sky".into(),
+                subtract_region: None,
+                feather: 0.15,
+            },
+            adjust: LocalAdjust {
+                exposure: -0.45,
+                clarity: 10.0,
+                ..LocalAdjust::default()
+            },
+        });
+        base_recipe.look.look_id = Some("fuji_classic_neg".into());
+        base_recipe.look.strength = 65.0;
+        base_recipe.detail.denoise_chroma = 20.0;
+        base_recipe.detail.denoise_luma = 15.0;
+        base_recipe.detail.sharpness = 25.0;
+        base_recipe.grain.amount = 16.0;
+
+        let mut geom_recipe = base_recipe.clone();
+        geom_recipe.geometry.rotate_90 = 90;
+        geom_recipe.geometry.angle = 7.5;
+        geom_recipe.geometry.flip_h = true;
+        geom_recipe.geometry.crop = Some(Crop {
+            x: 0.08,
+            y: 0.06,
+            width: 0.84,
+            height: 0.88,
+        });
+
+        for target_gamut in [KnownGamut::Srgb, KnownGamut::DisplayP3] {
+            for (label, recipe) in [
+                ("identity", &base_recipe),
+                ("rotated_cropped", &geom_recipe),
+            ] {
+                let opts = RenderOptions {
+                    source_gamut: KnownGamut::Srgb,
+                    target_gamut,
+                    masks: Some(&masks),
+                    custom_lut: None,
+                };
+                let ref_out = render_pipeline(&img, recipe, &opts);
+                let ref_lin = render_linear_pipeline(
+                    &LinearImageF32::from_rgb_image(&img, KnownGamut::Srgb),
+                    recipe,
+                    &opts,
+                );
+
+                // 1. Owned full mode (with srgb_f32) must match bit-identically
+                let owned_full = render_linear_pipeline_owned(
+                    LinearImageF32::from_rgb_image(&img, KnownGamut::Srgb),
+                    recipe,
+                    &opts,
+                    OwnedRenderMode::default(),
+                );
+                assert_eq!(owned_full.width, ref_out.width, "{label}");
+                assert_eq!(owned_full.height, ref_out.height, "{label}");
+                assert_eq!(owned_full.rgb.as_raw(), ref_out.rgb.as_raw(), "{label}");
+                assert_eq!(owned_full.rgb.as_raw(), ref_lin.rgb.as_raw(), "{label}");
+                let max_f32_diff = owned_full
+                    .srgb_f32
+                    .iter()
+                    .zip(ref_lin.srgb_f32.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_f32_diff < 1e-6,
+                    "{label}: srgb_f32 drift {max_f32_diff}"
+                );
+
+                // 2. Owned export mode skips srgb_f32 allocation while staying bit-identical in rgb
+                let owned_export = render_linear_pipeline_owned(
+                    LinearImageF32::from_rgb_image(&img, KnownGamut::Srgb),
+                    recipe,
+                    &opts,
+                    OwnedRenderMode::export(None),
+                );
+                assert!(
+                    owned_export.srgb_f32.is_empty(),
+                    "{label}: export mode must skip allocating srgb_f32"
+                );
+                assert_eq!(
+                    owned_export.rgb.as_raw(),
+                    ref_out.rgb.as_raw(),
+                    "{label} {target_gamut:?}: export rgb drifted from render_pipeline"
+                );
+
+                // 3. Export mode with max_edge >= max(w, h) preserves full-res bit-identical output
+                let owned_large_cap = render_linear_pipeline_owned(
+                    LinearImageF32::from_rgb_image(&img, KnownGamut::Srgb),
+                    recipe,
+                    &opts,
+                    OwnedRenderMode::export(Some(512)),
+                );
+                assert!(owned_large_cap.srgb_f32.is_empty());
+                assert_eq!(owned_large_cap.rgb.as_raw(), ref_out.rgb.as_raw());
+            }
+        }
+    }
+
+    #[test]
+    fn render_linear_pipeline_owned_export_max_edge_downscales_cleanly() {
+        let img = RgbImage::from_fn(200, 100, |x, y| {
+            let v = ((x + y) % 180 + 40) as u8;
+            Rgb([v, v.saturating_sub(15), v.saturating_add(10)])
+        });
+
+        let mut rec_id = EditRecipe::default();
+        rec_id.tone.exposure = 0.2;
+        rec_id.detail.denoise_luma = 20.0;
+        rec_id.detail.sharpness = 25.0;
+        rec_id.grain.amount = 15.0;
+
+        let out_id = render_linear_pipeline_owned(
+            LinearImageF32::from_rgb_image(&img, KnownGamut::Srgb),
+            &rec_id,
+            &RenderOptions::default(),
+            OwnedRenderMode::export(Some(64)),
+        );
+        assert_eq!((out_id.width, out_id.height), (64, 32));
+        assert!(out_id.srgb_f32.is_empty());
+
+        // Rotated 90 deg (100x200) -> max_edge 64 => 32x64
+        let mut rec_rot = rec_id.clone();
+        rec_rot.geometry.rotate_90 = 90;
+        rec_rot.geometry.angle = 5.0;
+        let out_rot = render_linear_pipeline_owned(
+            LinearImageF32::from_rgb_image(&img, KnownGamut::Srgb),
+            &rec_rot,
+            &RenderOptions::default(),
+            OwnedRenderMode::export(Some(64)),
+        );
+        assert_eq!((out_rot.width, out_rot.height), (32, 64));
+        assert!(out_rot.srgb_f32.is_empty());
+
+        // Flat linear gray field stays invariant under downscale_linear_rgb
+        let flat = vec![0.18_f32; 160 * 120 * 3];
+        let shrunk = downscale_linear_rgb(&flat, 160, 120, 40, 30);
+        let max_err = shrunk
+            .iter()
+            .map(|&v| (v - 0.18_f32).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err < 1e-6, "Flat downscale drifted by {max_err}");
     }
 }

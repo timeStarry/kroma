@@ -26,16 +26,24 @@ jobs:
     defaults:
       run:
         working-directory: server
-    env:
-      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
           cache-dependency-path: server/go.sum
-      - run: go vet ./...
-      - run: go test ./...
+      - name: Go vet (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+      - name: Go test (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+      - name: Go race test (CGO_ENABLED=1)
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
 
   web-studio:
     runs-on: ubuntu-latest

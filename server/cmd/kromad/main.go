@@ -223,19 +223,63 @@ func runSandboxGC(ctx context.Context, st *store.Store, objStore storage.ObjectS
 			return
 		case now := <-ticker.C:
 			gcRunCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			objs, err := st.DeleteExpiredSandboxCandidates(gcRunCtx, now.UTC())
-			if err != nil {
-				logger.Warn("sandbox gc db sweep failed", "err", err)
-			} else if len(objs) > 0 {
-				removed := 0
-				for _, o := range objs {
-					if err := objStore.Delete(gcRunCtx, o.TenantID, o.Key); err == nil {
-						removed++
-					}
-				}
-				logger.Info("sandbox gc completed", "expired_objects", len(objs), "deleted", removed)
+			swept, removedRows, objFailures := sweepExpiredSandboxCandidates(gcRunCtx, st, objStore, now.UTC(), logger)
+			if swept > 0 || objFailures > 0 {
+				logger.Info("sandbox gc completed", "expired_candidates", swept, "deleted_rows", removedRows, "object_delete_failures", objFailures)
 			}
 			cancel()
 		}
 	}
+}
+
+// sweepExpiredSandboxCandidates deletes object files FIRST and deletes the DB row ONLY when
+// all associated objects are removed (or already absent), so transient storage errors retry automatically.
+func sweepExpiredSandboxCandidates(ctx context.Context, st *store.Store, objStore storage.ObjectStore, before time.Time, logger *slog.Logger) (swept, removedRows, objFailures int) {
+	const batchLimit = 200
+	const maxBatches = 5
+	for batch := 0; batch < maxBatches; batch++ {
+		if ctx.Err() != nil {
+			break
+		}
+		cands, err := st.ListExpiredSandboxCandidates(ctx, before, batchLimit)
+		if err != nil {
+			logger.Warn("sandbox gc list failed", "err", err)
+			break
+		}
+		if len(cands) == 0 {
+			break
+		}
+		batchRemoved := 0
+		for _, cand := range cands {
+			swept++
+			allDeleted := true
+			if cand.PreviewKey != "" {
+				if err := objStore.Delete(ctx, cand.TenantID, cand.PreviewKey); err != nil {
+					allDeleted = false
+					objFailures++
+					logger.Warn("sandbox gc preview delete failed; retaining row for retry", "candidate_id", cand.ID, "err", err)
+				}
+			}
+			if allDeleted && cand.CompareKey != "" {
+				if err := objStore.Delete(ctx, cand.TenantID, cand.CompareKey); err != nil {
+					allDeleted = false
+					objFailures++
+					logger.Warn("sandbox gc compare delete failed; retaining row for retry", "candidate_id", cand.ID, "err", err)
+				}
+			}
+			if allDeleted {
+				if err := st.DeleteSandboxCandidateByID(ctx, cand.TenantID, cand.ID); err != nil {
+					logger.Warn("sandbox gc db row delete failed", "candidate_id", cand.ID, "err", err)
+				} else {
+					removedRows++
+					batchRemoved++
+				}
+			}
+		}
+		// Avoid spinning forever on a batch whose objects all failed to delete.
+		if len(cands) < batchLimit || batchRemoved == 0 {
+			break
+		}
+	}
+	return swept, removedRows, objFailures
 }

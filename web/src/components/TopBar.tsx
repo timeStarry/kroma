@@ -3,7 +3,7 @@
  * [Brand Emblem + Project/Upload] | [单图精修 / 批量墙 Segmented] | [Undo/Redo · Panel Toggles · Export]
  */
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import type { ProjectSummary } from "../api/client";
+import type { ProjectSummary, QuotaStatus } from "../api/client";
 import {
   ChevronDownIcon,
   DownloadIcon,
@@ -27,6 +27,7 @@ export interface TopBarProps {
   serverOnline: boolean;
   serverReachable: boolean;
   authenticatedEmail: string | null;
+  quota: QuotaStatus | null;
   workspaceMode: WorkspaceMode;
   canUndo: boolean;
   canRedo: boolean;
@@ -85,6 +86,15 @@ export function TopBar(props: TopBarProps) {
     props.onCreateProject(trimmed);
     setNewProjName("");
     setProjectMenuOpen(false);
+  };
+
+  const formatNum = (n: number) => new Intl.NumberFormat("en-US").format(Math.max(0, Math.round(n)));
+  const quotaState = () => {
+    const q = props.quota;
+    if (!q || q.monthly_quota_units <= 0) return "normal";
+    if (q.remaining_quota_units <= 0) return "empty";
+    if (q.remaining_quota_units / q.monthly_quota_units <= 0.1) return "low";
+    return "normal";
   };
 
   return (
@@ -257,6 +267,25 @@ export function TopBar(props: TopBarProps) {
             <PanelRightIcon size={15} />
           </button>
         </div>
+
+        <Show when={props.serverOnline && props.quota}>
+          {(q) => (
+            <div
+              class="kr-quota-pill"
+              classList={{
+                "is-low": quotaState() === "low",
+                "is-empty": quotaState() === "empty",
+              }}
+              title={`月度额度明细：剩余 ${formatNum(q().remaining_quota_units)} · 已用 ${formatNum(q().used_quota_units)} · 运行预留 ${formatNum(q().reserved_quota_units)} / 总额 ${formatNum(q().monthly_quota_units)}（规则直通 Tier 0a 消耗 0 额度）`}
+              aria-label={`剩余额度 ${formatNum(q().remaining_quota_units)}，月度总额 ${formatNum(q().monthly_quota_units)}`}
+            >
+              <span class="kr-quota-label">额度</span>
+              <span class="kr-num">
+                {formatNum(q().remaining_quota_units)} / {formatNum(q().monthly_quota_units)}
+              </span>
+            </div>
+          )}
+        </Show>
 
         <button
           type="button"
